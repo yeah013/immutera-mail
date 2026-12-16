@@ -1,0 +1,31 @@
+[Unit]
+Description=Immutera Mail Gateway (Go control plane)
+Documentation=https://gitee.com/l-zhiyuan/immutera-mail
+After=network-online.target immutera-mail-engine.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=immutera
+Group=immutera
+EnvironmentFile=/etc/immutera-mail/gateway.env
+ExecStart=/opt/immutera-mail/bin/immutera-mail-gateway
+WorkingDirectory=/opt/immutera-mail
+Restart=always
+RestartSec=2
+
+# 收敛权限：只允许写自己的运行时目录
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/immutera-mail
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

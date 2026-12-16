@@ -1,0 +1,15 @@
+Immutera Mail · 立言邮
+Copyright (c) 2026 深圳市优思迪科技有限公司. All rights reserved.
+
+专有许可（Proprietary License）
+
+本仓库（含 cmd/、internal/、web/、docs/、deploy/ 下的全部内容）为深圳市优思迪科技有限公司的专有软件。
+未经书面授权，不得复制、修改、分发、再许可或用于商业交付。
+
+获得书面授权（含渠道伙伴授权、OEM/白标授权）的实体，可在授权范围内：
+  1. 部署与运营本软件；
+  2. 按 docs/BRAND.md 的约定进行品牌定制；
+  3. 为客户提供托管或私有化交付。
+
+第三方组件不适用本许可，其许可与义务见 NOTICE.md。对外交付时须随包附带 NOTICE.md
+及由其生成的第三方许可清单。

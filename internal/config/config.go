@@ -1,0 +1,35 @@
+// Package config 读取网关运行参数：全部来自环境变量，便于 systemd 与私有化交付。
+package config
+
+import (
+	"os"
+	"strings"
+)
+
+// Config 是网关的最小配置集。引擎地址为空时网关仍可启动，只提供静态前端与健康检查。
+type Config struct {
+	Listen    string // 监听地址，如 :8443
+	EngineURL string // Stalwart 根地址，如 http://127.0.0.1:8080
+	Brand     string // 品牌标识：决定前端读取的品牌包
+	Version   string // 构建版本
+	Secret    string // 会话签名密钥；为空则启动时随机生成（重启后会话失效）
+	DevMode   bool   // 开发模式：放宽静态资源缓存
+}
+
+func Load() Config {
+	return Config{
+		Listen:    env("IM_LISTEN", ":8443"),
+		EngineURL: strings.TrimRight(env("IM_ENGINE_URL", ""), "/"),
+		Brand:     env("IM_BRAND", "immutera"),
+		Version:   env("IM_VERSION", "0.1.0-m0"),
+		Secret:    env("IM_SECRET", ""),
+		DevMode:   env("IM_DEV", "") == "1",
+	}
+}
+
+func env(k, def string) string {
+	if v, ok := os.LookupEnv(k); ok && v != "" {
+		return v
+	}
+	return def
+}

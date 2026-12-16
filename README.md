@@ -1,0 +1,82 @@
+# Immutera Mail · 立言邮
+
+> 白标邮件系统：Rust 引擎（Stalwart）+ Go 控制面 + 自研 Webmail。
+> 交付形态为单一租户可私有化部署，面向政企内网与自有品牌邮件服务。
+
+**一句话定位**：把工业级邮件协议栈交给引擎，把品牌、权限、审计与业务集成握在自己手里。
+
+---
+
+## 1. 为什么是这套架构
+
+| 决策 | 结论 | 理由 |
+|---|---|---|
+| 协议引擎 | **Stalwart v1.3+**（Rust，单二进制） | SMTP/IMAP/POP3/JMAP/CalDAV/CardDAV/Sieve/ACME/MTA-STS 全内置，经过第三方渗透测试，schema 已冻结 |
+| 控制面 | **Go**（本仓库 `cmd/gateway`） | 与 Immutera CMS 同栈，部署为单二进制；负责认证、会话、品牌、审计、配额、业务集成 |
+| Webmail | **自研前端**（本仓库 `web/`） | 白标所需：品牌可换、界面可改、不携带上游 UI 资产 |
+| 边界 | 进程隔离，协议调用 | 控制面**不链接**引擎代码，只通过 JMAP / LMTP / HTTP 调用，隔离双方许可与升级节奏 |
+| 部署 | systemd 双进程，不用 Docker | 政企机房常见：单机、无容器运行时、需可审计的进程清单 |
+
+数据流：
+
+```
+浏览器 ──HTTPS──> gateway(Go, :8443) ──/jmap 反代──> engine(Stalwart, :8080)
+                      │                                  │
+                      ├── 静态前端 web/                   ├── SMTP 25 / submission 587
+                      ├── 会话与 RBAC                     ├── IMAP 143/993  POP3 110/995
+                      └── 审计与配额                       └── PostgreSQL(元数据) + 本地/S3(Blob)
+```
+
+## 2. 当前状态
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M0 | 仓库、品牌、白标前端壳、网关骨架、健康检查与 JMAP 反代 | ✅ 本次 |
+| M1 | 会话与登录走 JMAP（Basic → 会话票据）、域名/账号管理 API | ⏳ 待做 |
+| M2 | Webmail 三栏接 JMAP（Email/query + Email/get + EmailSubmission） | ⏳ 待做 |
+| M3 | 数据迁移（旧 IMAP → imapsync；地址簿/日历 → CardDAV/CalDAV） | ⏳ 待做 |
+| M4 | 审计、配额、品牌包（logo/色板/域名）、安装器与升级通道 | ⏳ 待做 |
+
+## 3. 快速开始
+
+```bash
+# 1) 起引擎（示例：单机 systemd 或直接运行二进制）
+./stalwart --config /etc/immutera-mail/engine.toml
+
+# 2) 起控制面
+export IM_ENGINE_URL=http://127.0.0.1:8080
+export IM_LISTEN=:8443
+export IM_BRAND=immutera
+go run ./cmd/gateway
+
+# 3) 打开 http://127.0.0.1:8443
+```
+
+健康检查：`GET /healthz` 返回引擎可达性与版本。JMAP 反代：`/jmap/*` 与 `/api/*`（引擎管理 API 走 JMAP 对象）。
+
+## 4. 目录
+
+```
+cmd/gateway/          Go 入口（HTTP 服务、静态前端、JMAP 反代）
+internal/config/      环境变量配置
+internal/httpapi/     路由与处理器
+internal/jmap/        引擎会话探测与 JMAP 客户端
+web/                  白标前端（无构建步骤，原生 ESM）
+docs/BRAND.md         品牌规范：命名、色板、字体、文案语气
+docs/ARCHITECTURE.md  组件、端口、数据流、故障域
+deploy/               systemd unit、nginx 反代示例
+```
+
+## 5. 许可与合规
+
+- 本仓库自有代码：**专有许可**（见 `LICENSE`），可用于商业交付与私有化部署。
+- 运行时依赖 Stalwart：**AGPL-3.0 / 商业双许可**（见 `NOTICE.md`）。控制面与其保持进程与协议边界，不打包、不链接、不修改其源码；如需集群、SCIM、法务留存等企业能力，须购买 Enterprise 许可。
+- 历史项目 OpenMail（MIT）的代码**未纳入本仓库**，仅在迁移文档中作为数据来源被引用。
+- 对客户交付时随包提供 `THIRD_PARTY_NOTICES.md` 生成的清单。
+
+## 6. 命名
+
+- 产品名：**Immutera Mail**
+- 中文名：**立言邮**（取「立言」——写在纸上的话要能立得住）
+- 命名空间：进程 `immutera-mail-gateway` / `immutera-mail-engine`；配置 `/etc/immutera-mail/`；数据 `/var/lib/immutera-mail/`
+- 代码与仓库标识统一 `immutera-mail`，代码内不出现上游产品名

@@ -1,0 +1,64 @@
+# 架构说明
+
+## 1. 组件与职责边界
+
+| 组件 | 语言 | 进程 | 职责 | 不做什么 |
+|---|---|---|---|---|
+| engine | Rust（Stalwart） | `immutera-mail-engine` | SMTP/IMAP/POP3/JMAP/CalDAV/CardDAV/Sieve、DKIM/DMARC/ARC、ACME、反垃圾、投递队列、Blob 存储 | 不做品牌、不做业务逻辑、不面向终端用户暴露 UI |
+| gateway | Go（本仓库） | `immutera-mail-gateway` | 白标前端托管、会话与 RBAC、域名/账号管理、配额与审计、JMAP 反代、业务集成（ERP/工单） | 不实现邮件协议，不直接读写邮件表 |
+| web | 原生 ESM（本仓库） | 静态资源 | 登录、邮件三栏、通讯录、设置 | 不直连引擎，不做协议解析 |
+| 数据库 | PostgreSQL 16+ | 服务 | 引擎元数据 + 网关侧业务表（分库或分 schema） | — |
+
+**边界原则**：网关与引擎之间只有三种通道——JMAP（HTTP）、LMTP（投递注入）、管理 API（JMAP 对象）。禁止 Go 侧链接或改写引擎源码。这样既避免 AGPL 传染，也让引擎可以独立升级。
+
+## 2. 端口
+
+| 端口 | 归属 | 暴露面 | 说明 |
+|---|---|---|---|
+| 25 | engine | 公网 | MX 收信 |
+| 587 | engine | 公网（建议限源） | Submission，要求 STARTTLS + 认证 |
+| 465 / 993 / 995 | engine | 公网 | 隐式 TLS |
+| 143 / 110 | engine | 内网或关闭 | 明文协议，默认不对外 |
+| 8080 | engine | 127.0.0.1 | JMAP / 管理 API |
+| 8443 | gateway | 公网（前置 nginx 亦可） | 前端 + `/api/v1/*` + `/jmap/*` 反代 |
+
+## 3. 请求路径
+
+```
+浏览器
+  ├─ GET  /                → gateway 静态前端（web/）
+  ├─ POST /api/v1/session  → gateway 用 Basic 凭据向引擎 /.well-known/jmap 求证
+  │                          成功 → 签发 HMAC 会话 Cookie（12h）
+  ├─ GET  /jmap/*          → gateway 反代到 engine:8080（携带浏览器 Cookie 换取的令牌）
+  └─ GET  /healthz         → 引擎可达性 + 版本
+```
+
+会话设计取舍：
+
+- **不落库、不存密码**。Cookie = `base64(address|exp).hmac(sha256, IM_SECRET)`，无状态、可横向扩容；代价是改密后旧会话不失效，M1 增加 `sessionVersion` 字段解决。
+- **每次登录都向引擎求证**，网关不成为第二认证源，避免"网关密码"与"邮箱密码"两套真相。
+- 失败统一返回 `INVALID_CREDENTIALS`，不区分账号不存在与密码错误。
+
+## 4. 数据归属
+
+| 数据 | 存放 | 备份方式 |
+|---|---|---|
+| 邮件正文与附件 | 引擎 Blob（本地目录或 S3） | 引擎自带备份 + 对象存储版本化 |
+| 邮件索引/元数据 | 引擎 PG（独立 schema） | pg_dump |
+| 网关业务表（租户、配额、审计、品牌包） | 网关 PG schema | pg_dump（与引擎分开，便于单独迁移） |
+| 品牌包（logo/色板/文案） | `brands/<id>/` + DB 引用 | 随仓库与备份包 |
+
+## 5. 故障域
+
+| 故障 | 表现 | 处置 |
+|---|---|---|
+| engine 挂 | 前端可打开，登录提示"引擎暂不可用"；收信由对端 MX 重试 | systemd 自动重启；`/healthz` 为 degraded，接入探活告警 |
+| gateway 挂 | 邮件客户端（IMAP/SMTP）不受影响，仅 Web 不可用 | 重启 gateway；会话无状态，无需恢复 |
+| PG 挂 | 双进程均不可用 | 主从或定时快照恢复 |
+| IM_SECRET 丢失 | 所有 Web 会话失效，用户重登即可 | 密钥入库/配置管理，不随容器重建而丢失 |
+
+## 6. 升级策略
+
+- 引擎：跟随上游小版本，先在预发跑 `imapsync` 回归 + JMAP 冒烟，再滚动。
+- 网关：单二进制替换 + `systemctl restart`，无迁移脚本（业务表变更走 `migrations/`）。
+- 前端：静态资源带版本查询串，`immutable` 缓存；HTML 走 `no-cache`，发版即生效。

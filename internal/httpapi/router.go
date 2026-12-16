@@ -1,0 +1,288 @@
+// Package httpapi 组装网关路由：健康检查、品牌元信息、登录会话、JMAP 反代、静态前端。
+package httpapi
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"gitee.com/l-zhiyuan/immutera-mail/internal/config"
+	"gitee.com/l-zhiyuan/immutera-mail/internal/jmap"
+)
+
+const sessionCookie = "im_session"
+
+// Server 持有路由所需的依赖。
+type Server struct {
+	cfg    config.Config
+	engine *jmap.Client
+	secret []byte
+	webDir string
+}
+
+// New 构造 Server；webDir 为白标前端目录。
+func New(cfg config.Config, webDir string) *Server {
+	secret := []byte(cfg.Secret)
+	if len(secret) == 0 {
+		secret = make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			panic("cannot init secret: " + err.Error())
+		}
+		log.Println("[warn] IM_SECRET 未设置，本次启动随机生成；重启后所有会话失效")
+	}
+	return &Server{cfg: cfg, engine: jmap.New(cfg.EngineURL), secret: secret, webDir: webDir}
+}
+
+// Handler 返回完整路由。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/meta", s.handleMeta)
+	mux.HandleFunc("POST /api/v1/session", s.handleLogin)
+	mux.HandleFunc("DELETE /api/v1/session", s.handleLogout)
+	mux.HandleFunc("GET /api/v1/session", s.handleSession)
+
+	// 引擎 JMAP 端点反代：前端只认网关一个源，避免 CORS 与混合内容
+	if s.cfg.EngineURL != "" {
+		mux.Handle("/jmap/", s.proxy())
+		mux.Handle("/.well-known/jmap", s.proxy())
+	}
+
+	mux.Handle("/", s.static())
+	return logRequests(securityHeaders(mux))
+}
+
+// ---------- 健康与元信息 ----------
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ok, latency := s.engine.Reachable(r.Context())
+	status := "ok"
+	code := http.StatusOK
+	if !ok {
+		status = "degraded"
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, map[string]any{
+		"status":  status,
+		"version": s.cfg.Version,
+		"engine": map[string]any{
+			"url":        s.cfg.EngineURL,
+			"reachable":  ok,
+			"latency_ms": latency.Milliseconds(),
+		},
+	})
+}
+
+func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"product": "Immutera Mail",
+		"brand":   s.cfg.Brand,
+		"version": s.cfg.Version,
+		"engine":  s.cfg.EngineURL != "",
+	})
+}
+
+// ---------- 会话 ----------
+
+type loginReq struct {
+	Address  string `json:"address"`
+	Password string `json:"password"`
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var in loginReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "BAD_JSON", "请求体解析失败")
+		return
+	}
+	in.Address = strings.TrimSpace(strings.ToLower(in.Address))
+	if in.Address == "" || in.Password == "" {
+		writeErr(w, http.StatusBadRequest, "MISSING_FIELD", "请填写邮箱地址与密码")
+		return
+	}
+	if !strings.Contains(in.Address, "@") {
+		writeErr(w, http.StatusBadRequest, "BAD_ADDRESS", "请填写完整邮箱地址")
+		return
+	}
+
+	sess, err := s.engine.Authenticate(r.Context(), in.Address, in.Password)
+	if err != nil {
+		if errors.Is(err, jmap.ErrUnreachable) {
+			log.Printf("[login] 引擎不可达: %v", err)
+			writeErr(w, http.StatusServiceUnavailable, "ENGINE_UNAVAILABLE", "邮件引擎暂不可用，请稍后重试")
+			return
+		}
+		// 不区分"账号不存在"与"密码错误"，避免枚举账号
+		writeErr(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "邮箱或密码不正确")
+		return
+	}
+
+	token := s.sign(in.Address, 12*time.Hour)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil,
+		MaxAge:   int((12 * time.Hour).Seconds()),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"address": in.Address,
+		"state":   sess.State,
+		"apiUrl":  sess.APIURL,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "NO_SESSION", "未登录")
+		return
+	}
+	addr, exp, ok := s.verify(c.Value)
+	if !ok || time.Now().After(exp) {
+		writeErr(w, http.StatusUnauthorized, "SESSION_EXPIRED", "会话已过期")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"address": addr, "expiresAt": exp.Unix()})
+}
+
+// ---------- 会话签名 ----------
+
+func (s *Server) sign(address string, ttl time.Duration) string {
+	exp := time.Now().Add(ttl).Unix()
+	payload := address + "|" + strconv.FormatInt(exp, 10)
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." +
+		base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) verify(v string) (string, time.Time, bool) {
+	parts := strings.SplitN(v, ".", 2)
+	if len(parts) != 2 {
+		return "", time.Time{}, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write(payload)
+	if !hmac.Equal(sig, mac.Sum(nil)) {
+		return "", time.Time{}, false
+	}
+	f := strings.SplitN(string(payload), "|", 2)
+	if len(f) != 2 {
+		return "", time.Time{}, false
+	}
+	exp, err := strconv.ParseInt(f[1], 10, 64)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	return f[0], time.Unix(exp, 0), true
+}
+
+// ---------- 反代 ----------
+
+func (s *Server) proxy() http.Handler {
+	target, err := url.Parse(s.cfg.EngineURL)
+	if err != nil {
+		log.Printf("[proxy] 引擎地址非法: %v", err)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeErr(w, http.StatusBadGateway, "BAD_ENGINE_URL", "引擎地址配置错误")
+		})
+	}
+	rp := httputil.NewSingleHostReverseProxy(target)
+	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, e error) {
+		log.Printf("[proxy] %s: %v", r.URL.Path, e)
+		writeErr(w, http.StatusBadGateway, "ENGINE_UNAVAILABLE", "邮件引擎暂不可用")
+	}
+	return rp
+}
+
+// ---------- 静态前端 ----------
+
+func (s *Server) static() http.Handler {
+	fs := http.FileServer(http.Dir(s.webDir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := filepath.Join(s.webDir, filepath.Clean(r.URL.Path))
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			if !s.cfg.DevMode {
+				// 资源带版本查询串时长期缓存；其余交给协商缓存
+				if r.URL.RawQuery != "" {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				} else {
+					w.Header().Set("Cache-Control", "no-cache")
+				}
+			}
+			fs.ServeHTTP(w, r)
+			return
+		}
+		// SPA 兜底
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, filepath.Join(s.webDir, "index.html"))
+	})
+}
+
+// ---------- 中间件 ----------
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "SAMEORIGIN")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Content-Security-Policy",
+			"default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
+				"connect-src 'self'; font-src 'self'; frame-ancestors 'self'")
+		if r.TLS != nil {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, codeName, msg string) {
+	writeJSON(w, code, map[string]any{"error": msg, "code": codeName})
+}
