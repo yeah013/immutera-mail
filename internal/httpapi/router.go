@@ -20,16 +20,19 @@ import (
 
 	"gitee.com/l-zhiyuan/immutera-mail/internal/config"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/jmap"
+	"gitee.com/l-zhiyuan/immutera-mail/internal/store"
 )
 
 const sessionCookie = "im_session"
 
 // Server 持有路由所需的依赖。
 type Server struct {
-	cfg    config.Config
-	engine *jmap.Client
-	secret []byte
-	webDir string
+	cfg      config.Config
+	engine   *jmap.Client
+	admin    *jmap.Admin
+	registry *store.Registry
+	secret   []byte
+	webDir   string
 }
 
 // New 构造 Server；webDir 为白标前端目录。
@@ -42,7 +45,14 @@ func New(cfg config.Config, webDir string) *Server {
 		}
 		log.Println("[warn] IM_SECRET 未设置，本次启动随机生成；重启后所有会话失效")
 	}
-	return &Server{cfg: cfg, engine: jmap.New(cfg.EngineURL), secret: secret, webDir: webDir}
+	return &Server{
+		cfg:      cfg,
+		engine:   jmap.New(cfg.EngineURL),
+		admin:    jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount),
+		registry: store.New(500),
+		secret:   secret,
+		webDir:   webDir,
+	}
 }
 
 // Handler 返回完整路由。
@@ -54,6 +64,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/session", s.handleLogin)
 	mux.HandleFunc("DELETE /api/v1/session", s.handleLogout)
 	mux.HandleFunc("GET /api/v1/session", s.handleSession)
+
+	// 管理接口：域名、账号、留痕与同步重试，全部要求已登录
+	mux.Handle("GET /api/v1/domains", s.authed(s.handleDomainList))
+	mux.Handle("POST /api/v1/domains", s.authed(s.handleDomainCreate))
+	mux.Handle("DELETE /api/v1/domains/{name}", s.authed(s.handleDomainDelete))
+	mux.Handle("POST /api/v1/domains/{name}/verify", s.authed(s.handleDomainVerify))
+	mux.Handle("GET /api/v1/accounts", s.authed(s.handleAccountList))
+	mux.Handle("POST /api/v1/accounts", s.authed(s.handleAccountCreate))
+	mux.Handle("PATCH /api/v1/accounts/{address}", s.authed(s.handleAccountPatch))
+	mux.Handle("DELETE /api/v1/accounts/{address}", s.authed(s.handleAccountDelete))
+	mux.Handle("GET /api/v1/overview", s.authed(s.handleOverview))
+	mux.Handle("GET /api/v1/audit", s.authed(s.handleAudit))
+	mux.Handle("POST /api/v1/sync", s.authed(s.handleResync))
 
 	// 引擎 JMAP 端点反代：前端只认网关一个源，避免 CORS 与混合内容
 	if s.cfg.EngineURL != "" {

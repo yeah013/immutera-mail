@@ -1,0 +1,296 @@
+// Package jmap 的管理侧封装：通过 JMAP（而非私有 REST）驱动引擎的域名与账号对象。
+//
+// Stalwart 自 v0.16 起把配置与管理统一为 JMAP 对象，因此"管服务器"与"读邮件"
+// 共用同一个 /jmap 端点、同一套鉴权与同一份错误语义。本文件只封装管理侧需要的最小集合。
+package jmap
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// 管理侧可能出现的语义错误，供接口层映射状态码。
+var (
+	ErrConflict   = errors.New("jmap: object conflict")
+	ErrRejected   = errors.New("jmap: engine rejected the request")
+	ErrNoEngine   = errors.New("jmap: admin api not configured")
+	ErrBadPayload = errors.New("jmap: unexpected payload")
+)
+
+// Admin 绑定引擎的 JMAP 端点与管理账号。
+type Admin struct {
+	Base      string
+	AccountID string   // 管理对象所属的 accountId，由引擎会话给出
+	Using     []string // 能力集：core + 引擎的管理能力
+	HTTP      *http.Client
+}
+
+// NewAdmin 构造管理客户端；base 为空表示未配置引擎，所有调用返回 ErrNoEngine。
+func NewAdmin(base, accountID string) *Admin {
+	return &Admin{
+		Base:      strings.TrimRight(base, "/"),
+		AccountID: accountID,
+		Using:     []string{"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"},
+		HTTP:      &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+type methodCall struct {
+	name string
+	args map[string]any
+}
+
+type response struct {
+	MethodResponses []json.RawMessage `json:"methodResponses"`
+}
+
+// call 发送一次 JMAP 方法调用，返回方法名与结果体。
+// 只接受"单方法单响应"的调用形态，避免把批量语义泄漏到上层。
+func (a *Admin) call(ctx context.Context, m methodCall) (string, map[string]any, error) {
+	if a.Base == "" {
+		return "", nil, ErrNoEngine
+	}
+	body := map[string]any{
+		"using":       a.Using,
+		"methodCalls": [][]any{{m.name, m.args, "c0"}},
+	}
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return "", nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Base+"/jmap/", bytes.NewReader(buf))
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := a.HTTP.Do(req)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden:
+		return "", nil, fmt.Errorf("%w: admin credentials rejected", ErrRejected)
+	case resp.StatusCode >= 500:
+		return "", nil, fmt.Errorf("%w: engine returned %d", ErrUnreachable, resp.StatusCode)
+	case resp.StatusCode != http.StatusOK:
+		return "", nil, fmt.Errorf("%w: engine returned %d", ErrRejected, resp.StatusCode)
+	}
+
+	var out response
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", nil, fmt.Errorf("%w: %v", ErrBadPayload, err)
+	}
+	if len(out.MethodResponses) == 0 {
+		return "", nil, fmt.Errorf("%w: empty methodResponses", ErrBadPayload)
+	}
+	var tuple []json.RawMessage
+	if err := json.Unmarshal(out.MethodResponses[0], &tuple); err != nil || len(tuple) < 2 {
+		return "", nil, fmt.Errorf("%w: malformed response tuple", ErrBadPayload)
+	}
+	var name string
+	if err := json.Unmarshal(tuple[0], &name); err != nil {
+		return "", nil, fmt.Errorf("%w: missing method name", ErrBadPayload)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(tuple[1], &result); err != nil {
+		return "", nil, fmt.Errorf("%w: missing method result", ErrBadPayload)
+	}
+	if strings.HasSuffix(name, "/error") {
+		return name, result, fmt.Errorf("%w: %v", ErrRejected, result["type"])
+	}
+	return name, result, nil
+}
+
+// setResult 从 /set 响应里取出失败原因；成功时返回空串。
+func setResult(methodName string, result map[string]any) string {
+	for _, key := range []string{"notCreated", "notUpdated", "notDestroyed"} {
+		if v, ok := result[key].(map[string]any); ok && len(v) > 0 {
+			for _, detail := range v {
+				if d, ok := detail.(map[string]any); ok {
+					if desc, ok := d["description"].(string); ok && desc != "" {
+						return desc
+					}
+					if t, ok := d["type"].(string); ok && t != "" {
+						return t
+					}
+				}
+			}
+			return "引擎拒绝了该操作"
+		}
+	}
+	return ""
+}
+
+// CreateDomain 在引擎侧创建域名对象。
+func (a *Admin) CreateDomain(ctx context.Context, name string) error {
+	_, res, err := a.call(ctx, methodCall{
+		name: "x:Domain/set",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"create":    map[string]any{"d0": map[string]any{"name": name}},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("x:Domain/set", res); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}
+
+// DestroyDomain 在引擎侧删除域名对象。
+func (a *Admin) DestroyDomain(ctx context.Context, name string) error {
+	id, err := a.domainID(ctx, name)
+	if err != nil {
+		return err
+	}
+	_, res, err := a.call(ctx, methodCall{
+		name: "x:Domain/set",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"destroy":   []string{id},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("x:Domain/set", res); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}
+
+// domainID 按名称解析引擎侧的域名对象 id。
+func (a *Admin) domainID(ctx context.Context, name string) (string, error) {
+	_, res, err := a.call(ctx, methodCall{
+		name: "x:Domain/query",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"filter":    map[string]any{"name": name},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	ids, _ := res["ids"].([]any)
+	if len(ids) == 0 {
+		return "", fmt.Errorf("%w: domain %s not found on engine", ErrNotFoundOnEngine, name)
+	}
+	id, _ := ids[0].(string)
+	if id == "" {
+		return "", fmt.Errorf("%w: domain id is empty", ErrBadPayload)
+	}
+	return id, nil
+}
+
+// ErrNotFoundOnEngine 表示引擎侧不存在该对象，与本地登记簿不一致。
+var ErrNotFoundOnEngine = errors.New("jmap: object not found on engine")
+
+// CreateAccount 在引擎侧创建邮箱账号，并设置显示名与配额。
+func (a *Admin) CreateAccount(ctx context.Context, addr, displayName, password string, quotaBytes int64) error {
+	obj := map[string]any{
+		"name":     addr,
+		"password": password,
+		"email":    addr,
+		"roles":    []string{"user"},
+	}
+	if displayName != "" {
+		obj["description"] = displayName
+	}
+	if quotaBytes > 0 {
+		obj["quotas"] = map[string]any{"maxSize": quotaBytes}
+	}
+	_, res, err := a.call(ctx, methodCall{
+		name: "x:Account/set",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"create":    map[string]any{"a0": obj},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("x:Account/set", res); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}
+
+// DestroyAccount 在引擎侧删除邮箱账号。
+func (a *Admin) DestroyAccount(ctx context.Context, addr string) error {
+	_, res, err := a.call(ctx, methodCall{
+		name: "x:Account/query",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"filter":    map[string]any{"name": addr},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	ids, _ := res["ids"].([]any)
+	if len(ids) == 0 {
+		return fmt.Errorf("%w: account %s not found on engine", ErrNotFoundOnEngine, addr)
+	}
+	id, _ := ids[0].(string)
+	_, res2, err := a.call(ctx, methodCall{
+		name: "x:Account/set",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"destroy":   []string{id},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("x:Account/set", res2); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}
+
+// UpdateAccount 修改账号的显示名、配额或启用状态。
+func (a *Admin) UpdateAccount(ctx context.Context, addr string, patch map[string]any) error {
+	_, res, err := a.call(ctx, methodCall{
+		name: "x:Account/query",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"filter":    map[string]any{"name": addr},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	ids, _ := res["ids"].([]any)
+	if len(ids) == 0 {
+		return fmt.Errorf("%w: account %s not found on engine", ErrNotFoundOnEngine, addr)
+	}
+	id, _ := ids[0].(string)
+	_, res2, err := a.call(ctx, methodCall{
+		name: "x:Account/set",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"update":    map[string]any{id: patch},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("x:Account/set", res2); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}

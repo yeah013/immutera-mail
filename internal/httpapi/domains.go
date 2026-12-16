@@ -1,0 +1,226 @@
+// 域名管理接口：登记、查询、删除与 DNS 记录核对。
+// 控制面先写本地登记簿，再尝试推送到引擎；引擎不可达时登记项保留为待同步，
+// 由重试接口补齐，避免"引擎抖动即丢失管理员操作"。
+
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"gitee.com/l-zhiyuan/immutera-mail/internal/jmap"
+	"gitee.com/l-zhiyuan/immutera-mail/internal/store"
+	"gitee.com/l-zhiyuan/immutera-mail/internal/validate"
+)
+
+// authed 包一层会话校验，并把登录主体传给处理函数用于留痕。
+func (s *Server) authed(fn func(http.ResponseWriter, *http.Request, string)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := s.actor(r)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "NO_SESSION", "未登录或会话已过期")
+			return
+		}
+		fn(w, r, actor)
+	})
+}
+
+// actor 从 Cookie 中解出登录主体，供留痕与管理接口使用。
+func (s *Server) actor(r *http.Request) (string, bool) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return "", false
+	}
+	addr, exp, ok := s.verify(c.Value)
+	if !ok || time.Now().After(exp) {
+		return "", false
+	}
+	return addr, true
+}
+
+// apiError 把内部错误映射为稳定的状态码与错误码，前端据此展示。
+func apiError(w http.ResponseWriter, err error) {
+	var fe *validate.FieldError
+	switch {
+	case errors.As(err, &fe):
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": fe.Message,
+			"code":  "INVALID_FIELD",
+			"field": fe.Field,
+		})
+	case errors.Is(err, store.ErrExists):
+		writeErr(w, http.StatusConflict, "ALREADY_EXISTS", "该记录已存在")
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "记录不存在")
+	case errors.Is(err, store.ErrHasAccounts):
+		writeErr(w, http.StatusConflict, "DOMAIN_IN_USE", "该域名下仍有账号，请先删除账号")
+	case errors.Is(err, store.ErrDomainMissing):
+		writeErr(w, http.StatusBadRequest, "DOMAIN_MISSING", "所属域名尚未登记")
+	case errors.Is(err, jmap.ErrNoEngine):
+		writeErr(w, http.StatusServiceUnavailable, "ENGINE_NOT_CONFIGURED", "尚未配置邮件引擎地址")
+	case errors.Is(err, jmap.ErrUnreachable):
+		writeErr(w, http.StatusServiceUnavailable, "ENGINE_UNAVAILABLE", "邮件引擎暂不可用")
+	case errors.Is(err, jmap.ErrConflict):
+		writeErr(w, http.StatusConflict, "ENGINE_REJECTED", "引擎侧已存在同名对象或参数不被接受")
+	case errors.Is(err, jmap.ErrRejected):
+		writeErr(w, http.StatusBadGateway, "ENGINE_REJECTED", "引擎拒绝该请求，请检查管理员凭据")
+	default:
+		log.Printf("[api] %v", err)
+		writeErr(w, http.StatusInternalServerError, "INTERNAL", "服务内部错误")
+	}
+}
+
+// decodeJSON 读取并解析请求体，限制体积避免拖垮进程。
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeErr(w, http.StatusBadRequest, "BAD_JSON", "请求体格式不正确")
+		return false
+	}
+	return true
+}
+
+// ---------- 域名 ----------
+
+type domainCreateReq struct {
+	Name         string `json:"name"`
+	DKIMSelector string `json:"dkim_selector"`
+	SkipEngine   bool   `json:"skip_engine"`
+}
+
+// handleDomainList 返回全部域名及其同步状态。
+func (s *Server) handleDomainList(w http.ResponseWriter, r *http.Request, actor string) {
+	items := s.registry.ListDomains()
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
+}
+
+// handleDomainCreate 登记新域名：先落本地，再尝试推送引擎。
+func (s *Server) handleDomainCreate(w http.ResponseWriter, r *http.Request, actor string) {
+	var in domainCreateReq
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	name, err := validate.Domain(in.Name)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	if _, ok := s.registry.GetDomain(name); ok {
+		apiError(w, store.ErrExists)
+		return
+	}
+	selector := strings.TrimSpace(in.DKIMSelector)
+	if selector == "" {
+		selector = "im"
+	}
+
+	item, err := s.registry.UpsertDomain(store.Domain{
+		Name:         name,
+		DKIMSelector: selector,
+		State:        store.StatePending,
+	})
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+
+	if in.SkipEngine {
+		s.registry.AppendAudit(store.Audit{
+			Actor: actor, Action: "domain.register", Target: name, Result: "pending",
+			Detail: "跳过了引擎推送",
+		})
+		writeJSON(w, http.StatusCreated, item)
+		return
+	}
+
+	if err := s.admin.CreateDomain(r.Context(), name); err != nil {
+		item, _ = s.registry.UpsertDomain(store.Domain{
+			Name: name, State: store.StateFailed, LastError: describe(err),
+		})
+		s.registry.AppendAudit(store.Audit{
+			Actor: actor, Action: "domain.register", Target: name, Result: "failed",
+			Detail: describe(err),
+		})
+		writeJSON(w, http.StatusAccepted, item)
+		return
+	}
+
+	item, _ = s.registry.UpsertDomain(store.Domain{
+		Name: name, State: store.StateSynced, LastError: "",
+	})
+	s.registry.AppendAudit(store.Audit{
+		Actor: actor, Action: "domain.register", Target: name, Result: "synced",
+	})
+	writeJSON(w, http.StatusCreated, item)
+}
+
+// handleDomainDelete 删除域名：引擎删除成功后才移除本地登记。
+func (s *Server) handleDomainDelete(w http.ResponseWriter, r *http.Request, actor string) {
+	name := strings.ToLower(strings.TrimSpace(r.PathValue("name")))
+	if _, err := validate.Domain(name); err != nil {
+		apiError(w, err)
+		return
+	}
+	item, ok := s.registry.GetDomain(name)
+	if !ok {
+		apiError(w, store.ErrNotFound)
+		return
+	}
+	if err := s.admin.DestroyDomain(r.Context(), name); err != nil {
+		if !errors.Is(err, jmap.ErrNoEngine) {
+			apiError(w, err)
+			return
+		}
+	}
+	if err := s.registry.DeleteDomain(name); err != nil {
+		apiError(w, err)
+		return
+	}
+	s.registry.AppendAudit(store.Audit{
+		Actor: actor, Action: "domain.delete", Target: item.Name, Result: "ok",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
+}
+
+// handleDomainVerify 返回该域名应配置的 DNS 记录，供管理员核对。
+// 记录内容由选择器与域名推导，不猜测引擎未公开的密钥值。
+func (s *Server) handleDomainVerify(w http.ResponseWriter, r *http.Request, actor string) {
+	name := strings.ToLower(strings.TrimSpace(r.PathValue("name")))
+	item, ok := s.registry.GetDomain(name)
+	if !ok {
+		apiError(w, store.ErrNotFound)
+		return
+	}
+	records := []map[string]string{
+		{"type": "MX", "host": "@", "value": "10 mail." + name, "note": "指向邮件引擎的收信主机"},
+		{"type": "TXT", "host": "@", "value": "v=spf1 mx ~all", "note": "声明允许代发的主机"},
+		{"type": "TXT", "host": item.DKIMSelector + "._domainkey", "value": "<由引擎导出的公钥>", "note": "DKIM 公钥，导出后填入"},
+		{"type": "TXT", "host": "_dmarc", "value": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + name, "note": "聚合报告投递地址"},
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":          name,
+		"dkim_selector": item.DKIMSelector,
+		"records":       records,
+	})
+}
+
+// describe 把错误压成一句可展示的说明，避免把栈信息透给前端。
+func describe(err error) string {
+	switch {
+	case errors.Is(err, jmap.ErrNoEngine):
+		return "未配置引擎地址"
+	case errors.Is(err, jmap.ErrUnreachable):
+		return "引擎不可达"
+	case errors.Is(err, jmap.ErrConflict):
+		return "引擎侧已存在同名对象"
+	case errors.Is(err, jmap.ErrRejected):
+		return "引擎拒绝了该操作"
+	default:
+		return "同步失败"
+	}
+}

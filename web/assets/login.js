@@ -1,5 +1,9 @@
-// Immutera Mail 前端入口（M0）：登录 + 应用壳
+// Immutera Mail 前端入口：登录 + 应用壳 + 视图路由
 // 约定：只与网关 /api/v1/* 通信；JMAP 由网关反代，前端不直连引擎。
+
+import {
+  renderOverview, renderDomains, renderAccounts, renderAudit, renderSettings,
+} from './admin.js';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -13,6 +17,9 @@ const ICON = {
   eyeOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.9 4.24A9.1 9.1 0 0 1 12 4c6.4 0 10 7 10 7a17.6 17.6 0 0 1-2.16 3.19"/><path d="M6.61 6.61A17.6 17.6 0 0 0 2 11s3.6 7 10 7a9.1 9.1 0 0 0 4.24-1.03"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>',
   alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;flex:0 0 15px"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 20h16a2 2 0 0 0 1.73-2Z"/><path d="M12 9v4M12 17h.01"/></svg>',
   lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+  grid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.6 3.2 2.6 14.8 0 18"/><path d="M12 3c-2.6 3.2-2.6 14.8 0 18"/></svg>',
+  list: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1.2"/><circle cx="3.5" cy="12" r="1.2"/><circle cx="3.5" cy="18" r="1.2"/></svg>',
 };
 
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#0f5257"/><rect x="13" y="19" width="38" height="26" rx="4" fill="none" stroke="#f6f3ea" stroke-width="3.4"/><path d="M14.5 21.5 32 35l17.5-13.5" fill="none" stroke="#f6f3ea" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="47" cy="46" r="7" fill="#a9843f"/></svg>`;
@@ -91,7 +98,7 @@ function renderLogin() {
               <label class="check"><input type="checkbox" id="remember" ${last ? 'checked' : ''}>记住此账号</label>
               <span>忘记密码请联系管理员</span>
             </div>
-            <button class="btn" type="submit" id="submit">登 录</button>
+            <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
           <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v0.1.0</span></div>
         </div>
@@ -158,19 +165,36 @@ function renderLogin() {
     .catch(() => {});
 }
 
-/* ---------------- 应用壳 ---------------- */
+/* ---------------- 应用壳与路由 ---------------- */
+
+const VIEWS = {
+  mail: { label: '邮件', icon: ICON.mail, title: '收件箱' },
+  overview: { label: '概览', icon: ICON.grid, title: '概览', render: renderOverview },
+  domains: { label: '域名', icon: ICON.globe, title: '域名管理', render: renderDomains },
+  accounts: { label: '账号', icon: ICON.users, title: '账号管理', render: renderAccounts },
+  audit: { label: '留痕', icon: ICON.list, title: '操作留痕', render: renderAudit },
+  settings: { label: '设置', icon: ICON.gear, title: '设置', render: renderSettings },
+};
+
+let shellState = { address: '', view: 'mail' };
+
+function currentView() {
+  const raw = (location.hash || '').replace(/^#\/?/, '').trim();
+  return VIEWS[raw] ? raw : 'mail';
+}
+
 function renderShell(address) {
   document.title = `${address} · 立言邮`;
+  shellState.address = address;
   const name = address.split('@')[0];
+  const items = Object.entries(VIEWS).map(([key, v]) => `
+    <button class="nav-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`).join('');
+
   app.innerHTML = `
     <div class="shell">
       <nav class="nav">
         <div class="brand-lockup">${LOGO}<div class="brand-name">立言邮<small>IMMUTERA MAIL</small></div></div>
-        <div class="nav-items">
-          <button class="nav-item active">${ICON.mail}<span>邮件</span></button>
-          <button class="nav-item">${ICON.users}<span>通讯录</span></button>
-          <button class="nav-item">${ICON.gear}<span>设置</span></button>
-        </div>
+        <div class="nav-items">${items}</div>
         <div class="nav-foot">
           <div class="who">
             <span class="av">${esc(name.slice(0, 1).toUpperCase())}</span>
@@ -181,39 +205,90 @@ function renderShell(address) {
       </nav>
       <div class="main">
         <div class="topbar">
-          <h3>收件箱</h3>
+          <h3 id="view-title">${VIEWS.mail.title}</h3>
           <span class="chip" id="engine-chip"><span class="dot"></span><span>检测中</span></span>
         </div>
-        <div class="content">
-          <div class="placeholder">
-            <div class="mark">${LOGO}</div>
-            <h4>控制面已就绪，邮件视图待接入</h4>
-            <p>当前版本只完成白标外壳与网关会话。邮件列表、会话线程与写邮件<br>将在 M2 阶段通过 JMAP 接入引擎。</p>
-            <div class="steps">
-              <div>· M1 账号与域名管理：<code>/api/v1/accounts</code></div>
-              <div>· M2 邮件三栏：<code>Email/query</code> + <code>Email/get</code></div>
-              <div>· M3 数据迁移：imapsync + CardDAV/CalDAV 导入</div>
-            </div>
-          </div>
-        </div>
+        <div class="content" id="view"></div>
       </div>
+      <div class="toasts" id="toasts"></div>
     </div>`;
 
+  app.querySelectorAll('.nav-item[data-view]').forEach((b) => {
+    b.addEventListener('click', () => { location.hash = '#/' + b.dataset.view; });
+  });
   app.querySelector('#logout').addEventListener('click', async () => {
     try { await fetch('/api/v1/session', { method: 'DELETE' }); } catch {}
     renderLogin();
   });
 
+  window.removeEventListener('hashchange', route);
+  window.addEventListener('hashchange', route);
+  route();
+  refreshChip();
+}
+
+function route() {
+  const view = currentView();
+  shellState.view = view;
+  app.querySelectorAll('.nav-item[data-view]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === view);
+  });
+  const title = app.querySelector('#view-title');
+  if (title) title.textContent = VIEWS[view].title;
+
+  const root = app.querySelector('#view');
+  if (!root) return;
+  root.innerHTML = '';
+
+  if (view === 'mail') { renderMailPlaceholder(root); return; }
+  const ctx = { api, toast };
+  VIEWS[view].render(root, ctx).catch((e) => {
+    root.innerHTML = `<div class="empty"><div class="empty-title">页面加载失败</div>
+      <div class="empty-hint">${esc(e.message)}</div></div>`;
+  });
+}
+
+function renderMailPlaceholder(root) {
+  root.innerHTML = `
+    <div class="placeholder">
+      <div class="mark">${LOGO}</div>
+      <h4>控制面已就绪，邮件视图待接入</h4>
+      <p>当前版本完成白标外壳、网关会话、域名与账号管理。邮件列表、会话线程与写邮件<br>
+      将在 M2 阶段通过 JMAP 接入引擎。</p>
+      <div class="steps">
+        <div>· 已完成：域名登记、账号开设、同步重试、操作留痕</div>
+        <div>· 待接入：<code>Email/query</code> + <code>Email/get</code> 三栏视图</div>
+        <div>· 待接入：会话线程、附件预览、规则与自动回复</div>
+      </div>
+    </div>`;
+}
+
+/* ---------------- 轻提示 ---------------- */
+
+function toast(message, kind = 'ok') {
+  const box = app.querySelector('#toasts');
+  if (!box) return;
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.innerHTML = `<span class="tdot"></span><span>${esc(message)}</span>`;
+  box.appendChild(el);
+  setTimeout(() => {
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 220);
+  }, 3200);
+}
+
+/* ---------------- 引擎状态 ---------------- */
+
+function refreshChip() {
   fetch('/healthz')
-    .then(r => r.json())
-    .then(h => {
+    .then((r) => r.json())
+    .then((h) => {
       const chip = app.querySelector('#engine-chip');
       if (!chip) return;
       const ok = h.engine?.reachable;
       chip.classList.toggle('bad', !ok);
-      chip.lastElementChild.textContent = ok
-        ? `引擎在线 · v${h.version}`
-        : '引擎未连接';
+      chip.lastElementChild.textContent = ok ? `引擎在线 · v${h.version}` : '引擎未连接';
     })
     .catch(() => {});
 }
