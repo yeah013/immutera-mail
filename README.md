@@ -63,6 +63,11 @@ M2 的 Webmail 能力：
 - **控制面鉴权修复**：管理侧 JMAP 客户端改为携带引擎管理员 Basic 凭据（`IM_ENGINE_USER` / `IM_ENGINE_PASS`），修复域名/账号/队列/中继等 `x:*` 管理对象在真实引擎上返回 401 的问题
 - **新增接口**：`GET /api/v1/queue?q=`、`POST /api/v1/queue/{id}/retry`、`DELETE /api/v1/queue/{id}`、`POST /api/v1/queue/pause`、`POST /api/v1/queue/resume`、`GET|PUT /api/v1/relay`、`POST /api/v1/relay/test`
 
+体验优化（v0.8.1）：
+
+- **域名管理 DNS 记录抽屉重构**：由拥挤的三列表格改为卡片列表，完整展示记录值与说明，长 DKIM/TXT 值不再逐字符换行；每条记录的主机记录、记录值均支持一键复制，并提供「复制全部记录」
+- **登记簿持久化**：域名、账号与操作留痕通过 `IM_STATE_FILE` 原子写入磁盘（生产为 `/var/lib/immutera-mail/registry.json`），控制面重启不再丢失域名/账号登记；引擎已存在同名域名时重新登记按幂等处理
+
 ## 3. 快速开始
 
 ```bash

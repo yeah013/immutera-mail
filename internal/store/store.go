@@ -5,7 +5,11 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
+	"log"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -64,24 +68,120 @@ type Audit struct {
 	Detail string    `json:"detail,omitempty"`
 }
 
-// Registry 是并发安全的登记簿，进程内存储，重启后由引擎侧数据重建。
+// Registry 是并发安全的登记簿；配置了状态文件时，域名、账号与留痕会
+// 原子写入磁盘并在重启后恢复，避免每次重启控制面都丢失登记信息。
 type Registry struct {
 	mu       sync.RWMutex
 	domains  map[string]*Domain
 	accounts map[string]*Account
 	audit    []Audit
 	auditMax int
+	path     string
 }
 
-// New 构造登记簿，auditMax 为留痕保留条数。
-func New(auditMax int) *Registry {
+type persistedState struct {
+	Domains  []Domain  `json:"domains"`
+	Accounts []Account `json:"accounts"`
+	Audit    []Audit   `json:"audit"`
+}
+
+// New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
+func New(auditMax int, statePath ...string) *Registry {
 	if auditMax <= 0 {
 		auditMax = 500
 	}
-	return &Registry{
+	r := &Registry{
 		domains:  make(map[string]*Domain),
 		accounts: make(map[string]*Account),
 		auditMax: auditMax,
+	}
+	if len(statePath) > 0 {
+		r.path = strings.TrimSpace(statePath[0])
+	}
+	if r.path != "" {
+		r.load()
+	}
+	return r
+}
+
+// load 读取状态文件；文件不存在或损坏时从空登记簿启动，不让控制面无法启动。
+func (r *Registry) load() {
+	raw, err := os.ReadFile(r.path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[store] 读取状态文件失败: %v", err)
+		}
+		return
+	}
+	var st persistedState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		log.Printf("[store] 状态文件损坏，已忽略: %v", err)
+		return
+	}
+	for i := range st.Domains {
+		d := st.Domains[i]
+		if d.Name == "" {
+			continue
+		}
+		d.Name = strings.ToLower(strings.TrimSpace(d.Name))
+		if d.State == "" {
+			d.State = StatePending
+		}
+		r.domains[d.Name] = &d
+	}
+	for i := range st.Accounts {
+		a := st.Accounts[i]
+		if a.Address == "" {
+			continue
+		}
+		a.Address = strings.ToLower(strings.TrimSpace(a.Address))
+		if a.State == "" {
+			a.State = StatePending
+		}
+		r.accounts[a.Address] = &a
+	}
+	r.audit = st.Audit
+	if len(r.audit) > r.auditMax {
+		r.audit = r.audit[len(r.audit)-r.auditMax:]
+	}
+}
+
+// saveLocked 原子写入状态文件；调用方必须已持有写锁。
+func (r *Registry) saveLocked() {
+	if r.path == "" {
+		return
+	}
+	st := persistedState{
+		Domains:  make([]Domain, 0, len(r.domains)),
+		Accounts: make([]Account, 0, len(r.accounts)),
+		Audit:    r.audit,
+	}
+	for _, d := range r.domains {
+		st.Domains = append(st.Domains, *d)
+	}
+	for _, a := range r.accounts {
+		st.Accounts = append(st.Accounts, *a)
+	}
+	sort.Slice(st.Domains, func(i, j int) bool { return st.Domains[i].Name < st.Domains[j].Name })
+	sort.Slice(st.Accounts, func(i, j int) bool { return st.Accounts[i].Address < st.Accounts[j].Address })
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		log.Printf("[store] 序列化状态失败: %v", err)
+		return
+	}
+	if dir := filepath.Dir(r.path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			log.Printf("[store] 创建状态目录失败: %v", err)
+			return
+		}
+	}
+	tmp := r.path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		log.Printf("[store] 写入状态文件失败: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, r.path); err != nil {
+		log.Printf("[store] 替换状态文件失败: %v", err)
 	}
 }
 
@@ -108,6 +208,7 @@ func (r *Registry) UpsertDomain(d Domain) (Domain, error) {
 		cur.LastError = d.LastError
 		cur.UpdatedAt = now
 		out := *cur
+		r.saveLocked()
 		return out, nil
 	}
 	item := &Domain{
@@ -122,6 +223,7 @@ func (r *Registry) UpsertDomain(d Domain) (Domain, error) {
 	}
 	r.domains[name] = item
 	out := *item
+	r.saveLocked()
 	return out, nil
 }
 
@@ -162,6 +264,7 @@ func (r *Registry) DeleteDomain(name string) error {
 		}
 	}
 	delete(r.domains, key)
+	r.saveLocked()
 	return nil
 }
 
@@ -193,6 +296,7 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 		cur.LastError = a.LastError
 		cur.UpdatedAt = now
 		out := *cur
+		r.saveLocked()
 		return out, nil
 	}
 	item := &Account{
@@ -208,6 +312,7 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 	}
 	r.accounts[addr] = item
 	out := *item
+	r.saveLocked()
 	return out, nil
 }
 
@@ -247,6 +352,7 @@ func (r *Registry) DeleteAccount(addr string) error {
 		return ErrNotFound
 	}
 	delete(r.accounts, key)
+	r.saveLocked()
 	return nil
 }
 
@@ -263,6 +369,7 @@ func (r *Registry) AppendAudit(e Audit) {
 	if len(r.audit) > r.auditMax {
 		r.audit = r.audit[len(r.audit)-r.auditMax:]
 	}
+	r.saveLocked()
 }
 
 // ListAudit 返回最近的留痕，最新在前。

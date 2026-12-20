@@ -195,6 +195,30 @@ function domainForm(root, ctx) {
   });
 }
 
+async function copyPlainText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  document.body.removeChild(ta);
+  return ok;
+}
+
+function dnsRecordLabel(type) {
+  const map = { MX: '邮件交换记录', TXT: '文本记录', CNAME: '别名记录', A: '地址记录', AAAA: 'IPv6 地址记录' };
+  return map[type] || 'DNS 记录';
+}
+
 async function dnsDrawer(root, ctx, name) {
   const box = root.querySelector('#drawer');
   let data;
@@ -204,21 +228,70 @@ async function dnsDrawer(root, ctx, name) {
     ctx.toast(e.message, 'bad');
     return;
   }
-  const rows = data.records.map((r) => `
-    <tr><td><code>${esc(r.type)}</code></td><td><code>${esc(r.host)}</code></td>
-    <td class="wrap"><code>${esc(r.value)}</code><div class="err">${esc(r.note)}</div></td></tr>`).join('');
+  const records = Array.isArray(data.records) ? data.records : [];
+  const cards = records.map((r, idx) => `
+    <article class="dns-card">
+      <div class="dns-card-head">
+        <div class="dns-card-title">
+          <span class="dns-type">${esc(r.type)}</span>
+          <span class="dns-kind">${esc(dnsRecordLabel(r.type))}</span>
+        </div>
+        <div class="dns-host-row">
+          <span class="dns-label">主机记录</span>
+          <code class="dns-host">${esc(r.host)}</code>
+          <button type="button" class="btn tiny dns-copy" data-copy="${esc(r.host)}">复制</button>
+        </div>
+      </div>
+      <div class="dns-value-block">
+        <div class="dns-value-head">
+          <span class="dns-label">记录值</span>
+          <button type="button" class="btn tiny dns-copy" data-copy="${esc(r.value)}">复制</button>
+        </div>
+        <pre class="dns-value"><code>${esc(r.value)}</code></pre>
+      </div>
+      ${r.note ? `<p class="dns-note">${esc(r.note)}</p>` : ''}
+    </article>`).join('');
+
   box.innerHTML = `<div class="drawer-mask"></div>
-    <div class="drawer wide">
-      <h3>${esc(name)} 的 DNS 记录</h3>
-      <p class="sub">在域名服务商处逐条添加，生效时间取决于 TTL 设置。</p>
-      <div class="table-wrap"><table class="grid">
-        <thead><tr><th>类型</th><th>主机记录</th><th>记录值</th></tr></thead>
-        <tbody>${rows}</tbody></table></div>
+    <div class="drawer wide dns-drawer" role="dialog" aria-modal="true" aria-label="${esc(name)} 的 DNS 记录">
+      <div class="dns-head">
+        <div>
+          <h3>${esc(name)} 的 DNS 记录</h3>
+          <p class="sub">共 ${records.length} 条记录。在域名服务商处逐条添加，生效时间取决于 TTL 设置。</p>
+        </div>
+        <button class="btn ghost tiny dns-copy-all" id="dk-copy-all">复制全部记录</button>
+      </div>
+      ${records.length === 0 ? empty('暂无 DNS 记录', '稍后重试或检查域名是否已同步到引擎')
+        : `<div class="dns-list">${cards}</div>`}
       <div class="drawer-ops"><button class="btn ghost" id="dk-close">关闭</button></div>
     </div>`;
+
   const close = () => { box.innerHTML = ''; };
   box.querySelector('.drawer-mask').addEventListener('click', close);
   box.querySelector('#dk-close').addEventListener('click', close);
+  const flashCopied = (btn, text = '已复制') => {
+    const old = btn.textContent;
+    btn.textContent = text;
+    btn.classList.add('copied');
+    setTimeout(() => { btn.textContent = old; btn.classList.remove('copied'); }, 1300);
+  };
+  box.querySelectorAll('.dns-copy').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ok = await copyPlainText(btn.dataset.copy || '');
+      if (ok) flashCopied(btn); else ctx.toast('复制失败，请手动选择文本复制', 'warn');
+    });
+  });
+  box.querySelector('#dk-copy-all')?.addEventListener('click', async () => {
+    const text = records.map((r) => `${r.type}\t${r.host}\t${r.value}`).join('\n');
+    const btn = box.querySelector('#dk-copy-all');
+    const ok = await copyPlainText(text);
+    if (ok) {
+      flashCopied(btn, '已复制全部');
+      ctx.toast('全部 DNS 记录已复制', 'ok');
+    } else {
+      ctx.toast('复制失败，请手动选择文本复制', 'warn');
+    }
+  });
 }
 
 /* ---------------- 账号 ---------------- */

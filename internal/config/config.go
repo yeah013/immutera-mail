@@ -20,7 +20,9 @@ type Config struct {
 	// 只通过进程环境注入，不落盘到代码仓库；为空时管理接口会收到引擎 401。
 	EngineUser string
 	EnginePass string
-	DevMode    bool // 开发模式：放宽静态资源缓存
+	// StateFile 是域名/账号登记簿的持久化文件路径；为空时仅保存在内存。
+	StateFile string
+	DevMode   bool // 开发模式：放宽静态资源缓存
 }
 
 func Load() Config {
@@ -33,6 +35,7 @@ func Load() Config {
 		EngineAccount: env("IM_ENGINE_ACCOUNT", ""),
 		EngineUser:    env("IM_ENGINE_USER", ""),
 		EnginePass:    env("IM_ENGINE_PASS", ""),
+		StateFile:     env("IM_STATE_FILE", ""),
 		DevMode:       env("IM_DEV", "") == "1",
 	}
 }

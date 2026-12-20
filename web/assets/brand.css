@@ -982,3 +982,65 @@ a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6)
   .relay-grid { grid-template-columns: 1fr; }
   .ops-search input { width: 150px; }
 }
+
+/* ================= 域名 DNS 记录抽屉 ================= */
+.drawer.dns-drawer { width: 740px; max-width: 96vw; }
+.dns-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 12px; margin-bottom: 16px;
+}
+.dns-head h3 { font-family: var(--serif); font-size: 19px; margin-bottom: 5px; }
+.dns-head .sub { color: var(--ink-3); font-size: 12.5px; margin: 0; line-height: 1.6; }
+.dns-copy-all { flex: 0 0 auto; margin-top: 2px; height: 32px; }
+.dns-list { display: flex; flex-direction: column; gap: 12px; }
+.dns-card {
+  border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--surface); box-shadow: var(--shadow-1); overflow: hidden;
+}
+.dns-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 11px 14px; border-bottom: 1px dashed var(--line); flex-wrap: wrap;
+  background: var(--surface-2);
+}
+.dns-card-title { display: flex; align-items: center; gap: 8px; }
+.dns-type {
+  display: inline-flex; min-width: 44px; justify-content: center;
+  padding: 2px 8px; border-radius: 6px; background: var(--brand-soft);
+  color: var(--brand); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px; font-weight: 700; letter-spacing: .5px;
+}
+.dns-kind { font-size: 12px; color: var(--ink-3); }
+.dns-host-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dns-label { font-size: 11.5px; color: var(--ink-3); letter-spacing: .2px; white-space: nowrap; }
+.dns-host {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); padding: 2px 7px; border-radius: 5px;
+  word-break: break-all;
+}
+.dns-value-block { padding: 11px 14px 0; }
+.dns-value-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.dns-value {
+  margin: 0; padding: 10px 12px; border-radius: var(--r-sm);
+  background: var(--paper-2); border: 1px solid var(--line);
+  max-height: 190px; overflow: auto;
+}
+.dns-value code {
+  display: block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.7; color: var(--ink);
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal;
+  background: none; padding: 0; border: 0;
+}
+.dns-note {
+  margin: 0; padding: 8px 14px 12px; font-size: 12px; line-height: 1.65; color: var(--ink-3);
+}
+.dns-copy { height: 26px; padding: 0 9px; font-size: 11.5px; border-radius: 6px; }
+.dns-copy.copied {
+  color: var(--ok); border-color: rgba(47, 107, 63, .35); background: rgba(47, 107, 63, .08);
+}
+.dns-drawer .drawer-ops { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--line); }
+@media (max-width: 760px) {
+  .drawer.dns-drawer { width: 100%; max-width: 100vw; padding: 18px 14px; }
+  .dns-head { flex-direction: column; }
+  .dns-card-head { align-items: flex-start; }
+}

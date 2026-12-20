@@ -141,7 +141,7 @@ function renderLogin() {
             </div>
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v0.8.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v0.8.2</span></div>
         </div>
       </main>
     </div>`;

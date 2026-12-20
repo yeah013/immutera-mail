@@ -64,7 +64,7 @@ func New(cfg config.Config, webDir string) *Server {
 		cfg:      cfg,
 		engine:   jmap.New(cfg.EngineURL),
 		admin:    jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount, cfg.EngineUser, cfg.EnginePass),
-		registry: store.New(500),
+		registry: store.New(500, cfg.StateFile),
 		creds:    creds,
 		limiter:  limiter,
 		revoked:  revoked,

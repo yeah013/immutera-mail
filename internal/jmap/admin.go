@@ -143,7 +143,8 @@ func setResult(methodName string, result map[string]any) string {
 	return ""
 }
 
-// CreateDomain 在引擎侧创建域名对象。
+// CreateDomain 在引擎侧创建域名对象；若引擎里已存在同名域名则视为成功，
+// 便于登记簿丢失后重新登记或同步重试时保持幂等。
 func (a *Admin) CreateDomain(ctx context.Context, name string) error {
 	_, res, err := a.call(ctx, methodCall{
 		name: "x:Domain/set",
@@ -156,6 +157,9 @@ func (a *Admin) CreateDomain(ctx context.Context, name string) error {
 		return err
 	}
 	if msg := setResult("x:Domain/set", res); msg != "" {
+		if _, qerr := a.domainID(ctx, name); qerr == nil {
+			return nil
+		}
 		return fmt.Errorf("%w: %s", ErrConflict, msg)
 	}
 	return nil
