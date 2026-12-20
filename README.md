@@ -31,11 +31,19 @@
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| M0 | 仓库、品牌、白标前端壳、网关骨架、健康检查与 JMAP 反代 | ✅ 本次 |
-| M1 | 会话与登录走 JMAP（Basic → 会话票据）、域名/账号管理 API | ⏳ 待做 |
-| M2 | Webmail 三栏接 JMAP（Email/query + Email/get + EmailSubmission） | ⏳ 待做 |
+| M0 | 仓库、品牌、白标前端壳、网关骨架、健康检查与 JMAP 反代 | ✅ 完成 |
+| M1 | 会话与登录走 JMAP（Basic → 会话票据）、域名/账号管理 API | ✅ 完成 |
+| M2 | Webmail 三栏接 JMAP（Email/query + Email/get + Email/set + EmailSubmission/set） | ✅ 完成 |
 | M3 | 数据迁移（旧 IMAP → imapsync；地址簿/日历 → CardDAV/CalDAV） | ⏳ 待做 |
 | M4 | 审计、配额、品牌包（logo/色板/域名）、安装器与升级通道 | ⏳ 待做 |
+
+M2 的 Webmail 能力：
+
+- 文件夹栏：按角色列出收件箱、草稿箱、已发送、归档、垃圾邮件、已删除，带未读角标
+- 邮件列表：时间倒序、未读/星标/附件标记、全文关键词搜索、分页上限 50 封
+- 阅读面板：发件人、收件人、时间、正文（纯文本原样，HTML 经白名单清洗）、附件清单
+- 操作：回复、转发、加星标、标记未读、移入已删除（无回收站时彻底删除）
+- 写信：收件人/抄送/主题/正文，Ctrl/⌘+Enter 发送；经 Email/set 建草稿再由 EmailSubmission/set 投递
 
 ## 3. 快速开始
 
@@ -54,13 +62,19 @@ go run ./cmd/gateway
 
 健康检查：`GET /healthz` 返回引擎可达性与版本。JMAP 反代：`/jmap/*` 与 `/api/*`（引擎管理 API 走 JMAP 对象）。
 
+邮件接口（均要求已登录）：`GET /api/v1/mail/mailboxes`、`GET /api/v1/mail/messages?mailbox=&q=`、
+`GET|PATCH|DELETE /api/v1/mail/messages/{id}`、`POST /api/v1/mail/send`。
+
+> 登录成功后，网关把该会话的邮箱口令暂存在进程内存（`internal/vault`），供后续以用户身份调用 engine 的 JMAP；不落盘、不写日志，退出登录或进程重启即失效。
+
 ## 4. 目录
 
 ```
 cmd/gateway/          Go 入口（HTTP 服务、静态前端、JMAP 反代）
 internal/config/      环境变量配置
 internal/httpapi/     路由与处理器
-internal/jmap/        引擎会话探测与 JMAP 客户端
+internal/jmap/        引擎会话探测、管理侧与用户侧 JMAP 客户端
+internal/vault/       会话凭据内存保管箱（不落盘、不写日志）
 web/                  白标前端（无构建步骤，原生 ESM）
 docs/BRAND.md         品牌规范：命名、色板、字体、文案语气
 docs/ARCHITECTURE.md  组件、端口、数据流、故障域

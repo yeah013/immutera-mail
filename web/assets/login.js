@@ -4,6 +4,7 @@
 import {
   renderOverview, renderDomains, renderAccounts, renderAudit, renderSettings,
 } from './admin.js';
+import { renderMail, teardownMail } from './mail.js';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -100,7 +101,7 @@ function renderLogin() {
             </div>
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v0.1.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v0.3.0</span></div>
         </div>
       </main>
     </div>`;
@@ -168,7 +169,7 @@ function renderLogin() {
 /* ---------------- 应用壳与路由 ---------------- */
 
 const VIEWS = {
-  mail: { label: '邮件', icon: ICON.mail, title: '收件箱' },
+  mail: { label: '邮件', icon: ICON.mail, title: '邮件', render: renderMail },
   overview: { label: '概览', icon: ICON.grid, title: '概览', render: renderOverview },
   domains: { label: '域名', icon: ICON.globe, title: '域名管理', render: renderDomains },
   accounts: { label: '账号', icon: ICON.users, title: '账号管理', render: renderAccounts },
@@ -229,6 +230,7 @@ function renderShell(address) {
 
 function route() {
   const view = currentView();
+  const prev = shellState.view;
   shellState.view = view;
   app.querySelectorAll('.nav-item[data-view]').forEach((b) => {
     b.classList.toggle('active', b.dataset.view === view);
@@ -238,29 +240,15 @@ function route() {
 
   const root = app.querySelector('#view');
   if (!root) return;
+  if (prev === 'mail' && view !== 'mail') teardownMail();
   root.innerHTML = '';
+  root.classList.toggle('fill', view === 'mail');
 
-  if (view === 'mail') { renderMailPlaceholder(root); return; }
   const ctx = { api, toast };
   VIEWS[view].render(root, ctx).catch((e) => {
     root.innerHTML = `<div class="empty"><div class="empty-title">页面加载失败</div>
       <div class="empty-hint">${esc(e.message)}</div></div>`;
   });
-}
-
-function renderMailPlaceholder(root) {
-  root.innerHTML = `
-    <div class="placeholder">
-      <div class="mark">${LOGO}</div>
-      <h4>控制面已就绪，邮件视图待接入</h4>
-      <p>当前版本完成白标外壳、网关会话、域名与账号管理。邮件列表、会话线程与写邮件<br>
-      将在 M2 阶段通过 JMAP 接入引擎。</p>
-      <div class="steps">
-        <div>· 已完成：域名登记、账号开设、同步重试、操作留痕</div>
-        <div>· 待接入：<code>Email/query</code> + <code>Email/get</code> 三栏视图</div>
-        <div>· 待接入：会话线程、附件预览、规则与自动回复</div>
-      </div>
-    </div>`;
 }
 
 /* ---------------- 轻提示 ---------------- */

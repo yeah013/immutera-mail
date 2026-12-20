@@ -1,0 +1,693 @@
+// Package jmap 的用户侧封装：以登录用户自己的凭据调用引擎的邮件接口。
+//
+// 全部走标准 JMAP（RFC 8620 / RFC 8621）：会话发现、邮箱列表、邮件查询、
+// 邮件读取、标记与移动、身份与投递。网关不碰引擎内部存储，只做协议转发
+// 与裁剪，保证更换引擎实现时上层无需改动。
+package jmap
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// 用户侧语义错误：由接口层翻译为状态码。
+var (
+	ErrMailAuth   = errors.New("jmap: user credentials rejected")
+	ErrNoIdentity = errors.New("jmap: no sending identity")
+)
+
+const (
+	capCore       = "urn:ietf:params:jmap:core"
+	capMail       = "urn:ietf:params:jmap:mail"
+	capSubmission = "urn:ietf:params:jmap:submission"
+)
+
+// Address 是 JMAP 的信箱地址对象。
+type Address struct {
+	Name  string `json:"name,omitempty"`
+	Email string `json:"email"`
+}
+
+// Mailbox 是邮箱文件夹。
+type Mailbox struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Role     string `json:"role"`
+	Total    int    `json:"total"`
+	Unread   int    `json:"unread"`
+	ParentID string `json:"parent_id,omitempty"`
+}
+
+// Attachment 是邮件附件的最小描述，正文内联不在此列。
+type Attachment struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Size int64  `json:"size"`
+}
+
+// MessageSummary 是邮件列表所需字段。
+type MessageSummary struct {
+	ID            string    `json:"id"`
+	Subject       string    `json:"subject"`
+	From          []Address `json:"from"`
+	To            []Address `json:"to"`
+	ReceivedAt    string    `json:"received_at"`
+	Preview       string    `json:"preview"`
+	Unread        bool      `json:"unread"`
+	Flagged       bool      `json:"flagged"`
+	Size          int64     `json:"size"`
+	HasAttachment bool      `json:"has_attachment"`
+}
+
+// MessageDetail 在摘要之上带正文与附件清单。
+type MessageDetail struct {
+	MessageSummary
+	Cc          []Address    `json:"cc,omitempty"`
+	TextBody    string       `json:"text_body"`
+	HTMLBody    string       `json:"html_body"`
+	Attachments []Attachment `json:"attachments,omitempty"`
+}
+
+// UserSession 是会话题发现端点里用户侧需要的字段。
+type UserSession struct {
+	APIURL          string                     `json:"apiUrl"`
+	State           string                     `json:"state"`
+	PrimaryAccounts map[string]string          `json:"primaryAccounts"`
+	Accounts        map[string]json.RawMessage `json:"accounts"`
+}
+
+// User 持有某个登录用户的引擎地址与凭据。
+type User struct {
+	Base     string
+	Address  string
+	Password string
+	HTTP     *http.Client
+}
+
+// NewUser 构造用户侧客户端。
+func NewUser(base, address, password string) *User {
+	return &User{
+		Base:     strings.TrimRight(base, "/"),
+		Address:  address,
+		Password: password,
+		HTTP:     &http.Client{Timeout: 12 * time.Second},
+	}
+}
+
+// methodResp 是一次 JMAP 方法调用的响应。
+type methodResp struct {
+	Name   string
+	Args   map[string]any
+	CallID string
+}
+
+// Discover 读取会话发现端点，拿到 apiUrl 与 mail 能力的 accountId。
+func (u *User) Discover(ctx context.Context) (*UserSession, error) {
+	if u.Base == "" {
+		return nil, fmt.Errorf("%w: engine url not configured", ErrUnreachable)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.Base+"/.well-known/jmap", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(u.Address, u.Password)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := u.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden:
+		return nil, ErrMailAuth
+	case resp.StatusCode >= 500:
+		return nil, fmt.Errorf("%w: engine returned %d", ErrUnreachable, resp.StatusCode)
+	case resp.StatusCode != http.StatusOK:
+		return nil, fmt.Errorf("%w: session discovery returned %d", ErrRejected, resp.StatusCode)
+	}
+	var s UserSession
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadPayload, err)
+	}
+	if s.APIURL == "" {
+		return nil, fmt.Errorf("%w: session has no apiUrl", ErrBadPayload)
+	}
+	return &s, nil
+}
+
+// do 发送一批 JMAP 方法调用并返回全部响应。
+func (u *User) do(ctx context.Context, using []string, calls [][]any) ([]methodResp, error) {
+	if u.Base == "" {
+		return nil, fmt.Errorf("%w: engine url not configured", ErrUnreachable)
+	}
+	body := map[string]any{"using": using, "methodCalls": calls}
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.Base+"/jmap/", bytes.NewReader(buf))
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(u.Address, u.Password)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := u.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden:
+		return nil, ErrMailAuth
+	case resp.StatusCode >= 500:
+		return nil, fmt.Errorf("%w: engine returned %d", ErrUnreachable, resp.StatusCode)
+	case resp.StatusCode != http.StatusOK:
+		return nil, fmt.Errorf("%w: engine returned %d", ErrRejected, resp.StatusCode)
+	}
+
+	var out struct {
+		MethodResponses []json.RawMessage `json:"methodResponses"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadPayload, err)
+	}
+	res := make([]methodResp, 0, len(out.MethodResponses))
+	for _, mr := range out.MethodResponses {
+		var tuple []json.RawMessage
+		if err := json.Unmarshal(mr, &tuple); err != nil || len(tuple) < 2 {
+			return nil, fmt.Errorf("%w: malformed response tuple", ErrBadPayload)
+		}
+		var name string
+		var args map[string]any
+		var callID string
+		if err := json.Unmarshal(tuple[0], &name); err != nil {
+			return nil, fmt.Errorf("%w: missing method name", ErrBadPayload)
+		}
+		if err := json.Unmarshal(tuple[1], &args); err != nil {
+			return nil, fmt.Errorf("%w: missing method result", ErrBadPayload)
+		}
+		if len(tuple) >= 3 {
+			_ = json.Unmarshal(tuple[2], &callID)
+		}
+		if strings.HasSuffix(name, "/error") {
+			return nil, fmt.Errorf("%w: %s %v", ErrRejected, name, args["type"])
+		}
+		res = append(res, methodResp{Name: name, Args: args, CallID: callID})
+	}
+	return res, nil
+}
+
+// MailService 绑定一个已发现的用户会话，供本次请求的多个方法复用。
+type MailService struct {
+	User      *User
+	APIURL    string
+	AccountID string
+	Using     []string
+}
+
+// NewMailService 发现会话并确定邮件能力的 accountId。
+func NewMailService(ctx context.Context, base, address, password string) (*MailService, error) {
+	u := NewUser(base, address, password)
+	sess, err := u.Discover(ctx)
+	if err != nil {
+		return nil, err
+	}
+	acct := sess.PrimaryAccounts[capMail]
+	if acct == "" {
+		acct = sess.PrimaryAccounts[capSubmission]
+	}
+	if acct == "" {
+		// 回退：取 accounts 里唯一的键
+		for id := range sess.Accounts {
+			acct = id
+			break
+		}
+	}
+	if acct == "" {
+		return nil, fmt.Errorf("%w: no mail account in session", ErrBadPayload)
+	}
+	return &MailService{
+		User:      u,
+		APIURL:    resolveURL(u.Base, sess.APIURL),
+		AccountID: acct,
+		Using:     []string{capCore, capMail, capSubmission},
+	}, nil
+}
+
+// resolveURL 允许会话返回相对 apiUrl，按引擎根地址补全。
+func resolveURL(base, api string) string {
+	if strings.HasPrefix(api, "http://") || strings.HasPrefix(api, "https://") {
+		return api
+	}
+	if strings.HasPrefix(api, "/") {
+		return base + api
+	}
+	return base + "/" + api
+}
+
+// call 发送单个方法调用并返回其参数。
+func (m *MailService) call(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
+	if m.AccountID != "" && args["accountId"] == nil {
+		args["accountId"] = m.AccountID
+	}
+	res, err := m.User.do(ctx, m.Using, [][]any{{name, args, "c0"}})
+	if err != nil {
+		return nil, err
+	}
+	if len(res) == 0 {
+		return nil, fmt.Errorf("%w: empty methodResponses", ErrBadPayload)
+	}
+	return res[0].Args, nil
+}
+
+// Mailboxes 列出全部邮箱文件夹。
+func (m *MailService) Mailboxes(ctx context.Context) ([]Mailbox, error) {
+	args, err := m.call(ctx, "Mailbox/get", map[string]any{
+		"ids":        nil,
+		"properties": []string{"id", "name", "role", "totalEmails", "unreadEmails", "parentId", "sortOrder"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, _ := args["list"].([]any)
+	out := make([]Mailbox, 0, len(list))
+	for _, item := range list {
+		o, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := o["role"].(string)
+		out = append(out, Mailbox{
+			ID:       str(o["id"]),
+			Name:     str(o["name"]),
+			Role:     role,
+			Total:    num(o["totalEmails"]),
+			Unread:   num(o["unreadEmails"]),
+			ParentID: str(o["parentId"]),
+		})
+	}
+	// 固定顺序：特殊文件夹在前，其余按名称
+	rank := map[string]int{"inbox": 1, "drafts": 2, "sent": 3, "archive": 4, "junk": 5, "trash": 6}
+	sortMailboxes(out, rank)
+	return out, nil
+}
+
+func sortMailboxes(ms []Mailbox, rank map[string]int) {
+	for i := 1; i < len(ms); i++ {
+		for j := i; j > 0; j-- {
+			a, b := ms[j-1], ms[j]
+			ra, rb := 99, 99
+			if r, ok := rank[a.Role]; ok {
+				ra = r
+			}
+			if r, ok := rank[b.Role]; ok {
+				rb = r
+			}
+			if ra > rb || (ra == rb && a.Name > b.Name) {
+				ms[j-1], ms[j] = b, a
+			} else {
+				break
+			}
+		}
+	}
+}
+
+// QueryEmails 在指定邮箱内按时间倒序查询，可带全文过滤词。
+func (m *MailService) QueryEmails(ctx context.Context, mailboxID, query string, limit, position int) ([]string, int, error) {
+	filter := map[string]any{}
+	if mailboxID != "" {
+		filter["inMailbox"] = mailboxID
+	}
+	if q := strings.TrimSpace(query); q != "" {
+		filter["text"] = q
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	args, err := m.call(ctx, "Email/query", map[string]any{
+		"filter":         filter,
+		"sort":           []any{map[string]any{"property": "receivedAt", "isAscending": false}},
+		"limit":          limit,
+		"position":       position,
+		"calculateTotal": true,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	raw, _ := args["ids"].([]any)
+	ids := make([]string, 0, len(raw))
+	for _, v := range raw {
+		if s, ok := v.(string); ok {
+			ids = append(ids, s)
+		}
+	}
+	return ids, num(args["total"]), nil
+}
+
+var summaryProps = []string{
+	"id", "subject", "from", "to", "receivedAt", "sentAt", "preview",
+	"keywords", "mailboxIds", "size", "hasAttachment",
+}
+
+// GetSummaries 按 id 批量取摘要；不存在的 id 会被引擎忽略。
+func (m *MailService) GetSummaries(ctx context.Context, ids []string) ([]MessageSummary, error) {
+	if len(ids) == 0 {
+		return []MessageSummary{}, nil
+	}
+	args, err := m.call(ctx, "Email/get", map[string]any{
+		"ids":        ids,
+		"properties": summaryProps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, _ := args["list"].([]any)
+	out := make([]MessageSummary, 0, len(list))
+	for _, item := range list {
+		o, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		out = append(out, toSummary(o))
+	}
+	return out, nil
+}
+
+// GetDetail 取单封邮件正文与附件。
+func (m *MailService) GetDetail(ctx context.Context, id string) (*MessageDetail, error) {
+	args, err := m.call(ctx, "Email/get", map[string]any{
+		"ids":                 []string{id},
+		"properties":          append(append([]string{}, summaryProps...), "cc", "textBody", "htmlBody", "bodyValues", "attachments"),
+		"fetchTextBodyValues": true,
+		"fetchHTMLBodyValues": true,
+		"maxBodyValueBytes":   262144,
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, _ := args["list"].([]any)
+	if len(list) == 0 {
+		return nil, ErrNotFoundOnEngine
+	}
+	o, ok := list[0].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: malformed email", ErrBadPayload)
+	}
+	d := &MessageDetail{MessageSummary: toSummary(o)}
+	d.Cc = parseAddrs(o["cc"])
+	d.TextBody = bodyText(o, "textBody")
+	d.HTMLBody = bodyText(o, "htmlBody")
+	if atts, ok := o["attachments"].([]any); ok {
+		for _, a := range atts {
+			am, ok := a.(map[string]any)
+			if !ok {
+				continue
+			}
+			d.Attachments = append(d.Attachments, Attachment{
+				Name: str(am["name"]),
+				Type: str(am["type"]),
+				Size: int64(fnum(am["size"])),
+			})
+		}
+	}
+	return d, nil
+}
+
+// bodyText 把 textBody/htmlBody 中引用的 part 从 bodyValues 里拼出文本。
+func bodyText(o map[string]any, key string) string {
+	parts, _ := o[key].([]any)
+	vals, _ := o["bodyValues"].(map[string]any)
+	if len(parts) == 0 || len(vals) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range parts {
+		pm, ok := p.(map[string]any)
+		if !ok {
+			continue
+		}
+		pid := str(pm["partId"])
+		if v, ok := vals[pid].(map[string]any); ok {
+			b.WriteString(str(v["value"]))
+			b.WriteString("\n")
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func toSummary(o map[string]any) MessageSummary {
+	kw, _ := o["keywords"].(map[string]any)
+	unread := kw["$seen"] != true
+	if _, hasSeen := kw["$seen"]; !hasSeen {
+		unread = true
+	}
+	flagged := kw["$flagged"] == true
+	at := str(o["receivedAt"])
+	if at == "" {
+		at = str(o["sentAt"])
+	}
+	return MessageSummary{
+		ID:            str(o["id"]),
+		Subject:       str(o["subject"]),
+		From:          parseAddrs(o["from"]),
+		To:            parseAddrs(o["to"]),
+		ReceivedAt:    at,
+		Preview:       str(o["preview"]),
+		Unread:        unread,
+		Flagged:       flagged,
+		Size:          int64(fnum(o["size"])),
+		HasAttachment: o["hasAttachment"] == true,
+	}
+}
+
+func parseAddrs(v any) []Address {
+	arr, _ := v.([]any)
+	out := make([]Address, 0, len(arr))
+	for _, a := range arr {
+		if am, ok := a.(map[string]any); ok {
+			out = append(out, Address{Name: str(am["name"]), Email: str(am["email"])})
+		}
+	}
+	return out
+}
+
+func str(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func fnum(v any) float64 {
+	f, _ := v.(float64)
+	return f
+}
+
+func num(v any) int {
+	return int(fnum(v))
+}
+
+// UpdateEmail 修改邮件的 keywords 或 mailboxIds。
+// patch 的键支持 JMAP 的 "keywords/$seen" 形式，值为 bool 或 null(删除)。
+func (m *MailService) UpdateEmail(ctx context.Context, id string, patch map[string]any) error {
+	args, err := m.call(ctx, "Email/set", map[string]any{
+		"update": map[string]any{id: patch},
+	})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("Email/set", args); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}
+
+// DestroyEmail 彻底删除邮件（不进回收站）。
+func (m *MailService) DestroyEmail(ctx context.Context, id string) error {
+	args, err := m.call(ctx, "Email/set", map[string]any{
+		"destroy": []string{id},
+	})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("Email/set", args); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}
+
+// Identity 是发件身份。
+type Identity struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
+// Identities 列出可用于发信的身份，优先返回与登录地址一致者。
+func (m *MailService) Identities(ctx context.Context) ([]Identity, error) {
+	args, err := m.call(ctx, "Identity/get", map[string]any{"ids": nil})
+	if err != nil {
+		return nil, err
+	}
+	list, _ := args["list"].([]any)
+	out := make([]Identity, 0, len(list))
+	for _, it := range list {
+		o, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		out = append(out, Identity{ID: str(o["id"]), Name: str(o["name"]), Email: str(o["email"])})
+	}
+	return out, nil
+}
+
+// Outgoing 是一封待发邮件。
+type Outgoing struct {
+	To      []string `json:"to"`
+	Cc      []string `json:"cc"`
+	Bcc     []string `json:"bcc"`
+	Subject string   `json:"subject"`
+	Text    string   `json:"text"`
+}
+
+// Send 通过 JMAP 提交一封信：
+//  1. Email/set 在草稿箱创建邮件（$draft）；
+//  2. EmailSubmission/set 以发件身份提交；
+//  3. 成功后引擎按 onSuccessUpdateEmail 把它移入已发送并去掉草稿标记。
+func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
+	if len(out.To)+len(out.Cc)+len(out.Bcc) == 0 {
+		return "", fmt.Errorf("%w: no recipients", ErrRejected)
+	}
+	// 1) 找草稿箱与已发送
+	boxes, err := m.Mailboxes(ctx)
+	if err != nil {
+		return "", err
+	}
+	var draftsID, sentID string
+	for _, b := range boxes {
+		if b.Role == "drafts" {
+			draftsID = b.ID
+		}
+		if b.Role == "sent" {
+			sentID = b.ID
+		}
+	}
+	if draftsID == "" {
+		return "", fmt.Errorf("%w: drafts mailbox not found", ErrRejected)
+	}
+
+	// 2) 发件身份
+	ids, err := m.Identities(ctx)
+	if err != nil {
+		return "", err
+	}
+	var identity Identity
+	found := false
+	for _, idn := range ids {
+		if strings.EqualFold(idn.Email, m.User.Address) {
+			identity, found = idn, true
+			break
+		}
+	}
+	if !found && len(ids) > 0 {
+		identity, found = ids[0], true
+	}
+	if !found {
+		return "", ErrNoIdentity
+	}
+
+	// 3) 正文与地址
+	email := map[string]any{
+		"mailboxIds": map[string]any{draftsID: true},
+		"keywords":   map[string]any{"$draft": true},
+		"from":       []any{map[string]any{"email": m.User.Address}},
+		"subject":    out.Subject,
+		"textBody":   []any{map[string]any{"partId": "body", "type": "text/plain"}},
+		"bodyValues": map[string]any{"body": map[string]any{"value": out.Text, "charset": "utf-8"}},
+	}
+	if len(out.To) > 0 {
+		email["to"] = addrList(out.To)
+	}
+	if len(out.Cc) > 0 {
+		email["cc"] = addrList(out.Cc)
+	}
+	if len(out.Bcc) > 0 {
+		email["bcc"] = addrList(out.Bcc)
+	}
+	args, err := m.call(ctx, "Email/set", map[string]any{
+		"create": map[string]any{"draft": email},
+	})
+	if err != nil {
+		return "", err
+	}
+	if msg := setResult("Email/set", args); msg != "" {
+		return "", fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	created, _ := args["created"].(map[string]any)
+	draft, _ := created["draft"].(map[string]any)
+	draftID := str(draft["id"])
+	if draftID == "" {
+		return "", fmt.Errorf("%w: engine did not return draft id", ErrBadPayload)
+	}
+
+	// 4) 提交
+	var rcpt []any
+	for _, a := range append(append(append([]string{}, out.To...), out.Cc...), out.Bcc...) {
+		rcpt = append(rcpt, map[string]any{"email": a})
+	}
+	sub := map[string]any{
+		"emailId":    draftID,
+		"identityId": identity.ID,
+		"envelope": map[string]any{
+			"mailFrom": map[string]any{"email": m.User.Address},
+			"rcptTo":   rcpt,
+		},
+	}
+	subArgs := map[string]any{"create": map[string]any{"sub": sub}}
+	if sentID != "" {
+		subArgs["onSuccessUpdateEmail"] = map[string]any{
+			"#sub": map[string]any{
+				"keywords/$draft": nil,
+				"keywords/$sent":  true,
+				"mailboxIds":      map[string]any{sentID: true},
+			},
+		}
+	}
+	// EmailSubmission 属于 submission 能力，单独发一次，确保 using 完整
+	using := []string{capCore, capMail, capSubmission}
+	callArgs := map[string]any{"accountId": m.AccountID}
+	for k, v := range subArgs {
+		callArgs[k] = v
+	}
+	res, err := m.User.do(ctx, using, [][]any{{"EmailSubmission/set", callArgs, "s0"}})
+	if err != nil {
+		return "", err
+	}
+	if len(res) == 0 {
+		return "", fmt.Errorf("%w: empty response", ErrBadPayload)
+	}
+	if msg := setResult("EmailSubmission/set", res[0].Args); msg != "" {
+		return "", fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return draftID, nil
+}
+
+func addrList(list []string) []any {
+	out := make([]any, 0, len(list))
+	for _, a := range list {
+		out = append(out, map[string]any{"email": strings.TrimSpace(a)})
+	}
+	return out
+}

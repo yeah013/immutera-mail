@@ -21,6 +21,7 @@ import (
 	"gitee.com/l-zhiyuan/immutera-mail/internal/config"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/jmap"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/store"
+	"gitee.com/l-zhiyuan/immutera-mail/internal/vault"
 )
 
 const sessionCookie = "im_session"
@@ -31,6 +32,7 @@ type Server struct {
 	engine   *jmap.Client
 	admin    *jmap.Admin
 	registry *store.Registry
+	creds    *vault.Vault
 	secret   []byte
 	webDir   string
 }
@@ -45,11 +47,19 @@ func New(cfg config.Config, webDir string) *Server {
 		}
 		log.Println("[warn] IM_SECRET 未设置，本次启动随机生成；重启后所有会话失效")
 	}
+	creds := vault.New()
+	go func() {
+		t := time.NewTicker(10 * time.Minute)
+		for range t.C {
+			creds.Sweep()
+		}
+	}()
 	return &Server{
 		cfg:      cfg,
 		engine:   jmap.New(cfg.EngineURL),
 		admin:    jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount),
 		registry: store.New(500),
+		creds:    creds,
 		secret:   secret,
 		webDir:   webDir,
 	}
@@ -77,6 +87,14 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/overview", s.authed(s.handleOverview))
 	mux.Handle("GET /api/v1/audit", s.authed(s.handleAudit))
 	mux.Handle("POST /api/v1/sync", s.authed(s.handleResync))
+
+	// 邮件接口：以当前登录用户的凭据访问引擎，供三栏视图与写信使用
+	mux.Handle("GET /api/v1/mail/mailboxes", s.authed(s.handleMailMailboxes))
+	mux.Handle("GET /api/v1/mail/messages", s.authed(s.handleMailList))
+	mux.Handle("GET /api/v1/mail/messages/{id}", s.authed(s.handleMailDetail))
+	mux.Handle("PATCH /api/v1/mail/messages/{id}", s.authed(s.handleMailPatch))
+	mux.Handle("DELETE /api/v1/mail/messages/{id}", s.authed(s.handleMailDelete))
+	mux.Handle("POST /api/v1/mail/send", s.authed(s.handleMailSend))
 
 	// 引擎 JMAP 端点反代：前端只认网关一个源，避免 CORS 与混合内容
 	if s.cfg.EngineURL != "" {
@@ -153,6 +171,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 登录成功：凭据暂存内存，供本次会话以用户身份调用引擎
+	s.creds.Put(in.Address, in.Password, 12*time.Hour)
 	token := s.sign(in.Address, 12*time.Hour)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
@@ -171,6 +191,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		if addr, _, ok := s.verify(c.Value); ok {
+			s.creds.Delete(addr)
+		}
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, SameSite: http.SameSiteLaxMode,

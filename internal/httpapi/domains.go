@@ -68,6 +68,12 @@ func apiError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, "ENGINE_REJECTED", "引擎侧已存在同名对象或参数不被接受")
 	case errors.Is(err, jmap.ErrRejected):
 		writeErr(w, http.StatusBadGateway, "ENGINE_REJECTED", "引擎拒绝该请求，请检查管理员凭据")
+	case errors.Is(err, jmap.ErrMailAuth):
+		writeErr(w, http.StatusUnauthorized, "MAIL_AUTH_FAILED", "邮箱凭据已失效，请重新登录")
+	case errors.Is(err, jmap.ErrNotFoundOnEngine):
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "邮件不存在或已被删除")
+	case errors.Is(err, jmap.ErrNoIdentity):
+		writeErr(w, http.StatusBadRequest, "NO_SENDER_IDENTITY", "引擎侧未配置发件身份")
 	default:
 		log.Printf("[api] %v", err)
 		writeErr(w, http.StatusInternalServerError, "INTERNAL", "服务内部错误")

@@ -28,14 +28,17 @@
 浏览器
   ├─ GET  /                → gateway 静态前端（web/）
   ├─ POST /api/v1/session  → gateway 用 Basic 凭据向引擎 /.well-known/jmap 求证
-  │                          成功 → 签发 HMAC 会话 Cookie（12h）
+  │                          成功 → 签发 HMAC 会话 Cookie（12h），口令暂存进程内存 vault
+  ├─ /api/v1/mail/*        → gateway 以会话所属用户的口令调引擎 JMAP
+  │                          （Mailbox/get、Email/query、Email/get、Email/set、EmailSubmission/set）
   ├─ GET  /jmap/*          → gateway 反代到 engine:8080（携带浏览器 Cookie 换取的令牌）
   └─ GET  /healthz         → 引擎可达性 + 版本
 ```
 
 会话设计取舍：
 
-- **不落库、不存密码**。Cookie = `base64(address|exp).hmac(sha256, IM_SECRET)`，无状态、可横向扩容；代价是改密后旧会话不失效，M1 增加 `sessionVersion` 字段解决。
+- **Cookie 不落库、无状态**。Cookie = `base64(address|exp).hmac(sha256, IM_SECRET)`，可校验不依赖服务端存储。
+- **口令只驻留内存**。登录成功后把口令放进 `internal/vault`（地址 → 口令，TTL 12h），用于以该用户身份调用 JMAP；退出登录即删，进程重启即清空，不写日志、不落盘。重启后旧 Cookie 仍能校验签名，但取不到口令，接口返回 `SESSION_STALE` 引导重登。
 - **每次登录都向引擎求证**，网关不成为第二认证源，避免"网关密码"与"邮箱密码"两套真相。
 - 失败统一返回 `INVALID_CREDENTIALS`，不区分账号不存在与密码错误。
 

@@ -1,0 +1,536 @@
+// Webmail 三栏视图：文件夹、邮件列表、阅读面板，以及写信抽屉。
+// 只调用网关 /api/v1/mail/*；凭据保存在网关会话里，前端不接触引擎口令。
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[c]));
+
+const ICON = {
+  inbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.7 4H7.3a2 2 0 0 0-1.8 1.1Z"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.2 3.9A2 2 0 0 0 7.5 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>',
+  star: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9Z"/></svg>',
+  starOn: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9Z"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>',
+  reply: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17 4 12l5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
+  forward: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m15 17 5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/></svg>',
+  mailOpen: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21.2 8.4c.5.4.8 1 .8 1.6v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-9c0-.6.3-1.2.8-1.6l8-6a2 2 0 0 1 2.4 0Z"/><path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10"/></svg>',
+  paperclip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m21.4 11.05-9.19 9.2a6 6 0 0 1-8.49-8.49l9.2-9.19a4 4 0 0 1 5.65 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
+  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+};
+
+/* ---------------- 状态 ---------------- */
+const state = {
+  mailbox: sessionStorage.getItem('im_mailbox') || 'inbox',
+  query: '',
+  mailboxes: [],
+  messages: [],
+  total: 0,
+  selected: null,
+  detail: null,
+  loading: false,
+};
+
+const ROLE_LABEL = {
+  inbox: '收件箱', drafts: '草稿箱', sent: '已发送', archive: '归档',
+  junk: '垃圾邮件', trash: '已删除',
+};
+
+function pad(n) { return String(n).padStart(2, '0'); }
+
+function fmtListTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay ? `${pad(d.getHours())}:${pad(d.getMinutes())}`
+    : `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function fmtFullTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const week = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())} 周${week}`;
+}
+
+function fmtSize(n) {
+  if (!n) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+function fromLabel(m) {
+  const f = (m.from || [])[0];
+  if (!f) return '（无发件人）';
+  return f.name || f.email || '（无发件人）';
+}
+
+function initialOf(s) {
+  const t = (s || '?').trim();
+  return t ? t.slice(0, 1).toUpperCase() : '?';
+}
+
+// 头像底色由地址首字母散列到固定色板，同一发件人颜色稳定。
+const AVATAR_TONES = ['#0f5257', '#8a5a2b', '#3b5f8a', '#6b4e8a', '#2f6b3f', '#8a3b3b'];
+function toneOf(s) {
+  let h = 0;
+  for (const ch of String(s || '')) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return AVATAR_TONES[h % AVATAR_TONES.length];
+}
+
+/* ---------------- 正文清洗 ---------------- */
+const ALLOWED_TAGS = new Set([
+  'P', 'BR', 'DIV', 'SPAN', 'B', 'STRONG', 'I', 'EM', 'U', 'S', 'UL', 'OL', 'LI',
+  'BLOCKQUOTE', 'A', 'H1', 'H2', 'H3', 'H4', 'PRE', 'CODE', 'HR',
+  'TABLE', 'THEAD', 'TBODY', 'TR', 'TD', 'TH',
+]);
+
+// sanitizeHTML 用白名单把邮件 HTML 收敛为无脚本、无外链资源的片段。
+// 只保留纯排版标签与 http/https/mailto 链接；样式、图片、事件一律丢弃。
+function sanitizeHTML(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const walk = (node) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.COMMENT_NODE) { child.remove(); continue; }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      walk(child);
+      if (!ALLOWED_TAGS.has(child.tagName)) {
+        // 未知标签去掉外壳，保留其中的文本
+        const frag = document.createDocumentFragment();
+        while (child.firstChild) frag.appendChild(child.firstChild);
+        child.replaceWith(frag);
+        continue;
+      }
+      for (const attr of Array.from(child.attributes)) {
+        if (child.tagName === 'A' && attr.name === 'href') {
+          const v = attr.value.trim();
+          if (!/^(https?:|mailto:)/i.test(v)) child.removeAttribute('href');
+        } else {
+          child.removeAttribute(attr.name);
+        }
+      }
+      if (child.tagName === 'A') {
+        child.setAttribute('target', '_blank');
+        child.setAttribute('rel', 'noopener noreferrer');
+      }
+    }
+  };
+  walk(doc.body);
+  return doc.body.innerHTML;
+}
+
+/* ---------------- 入口 ---------------- */
+export async function renderMail(root, ctx) {
+  root.innerHTML = `
+    <div class="mail-app">
+      <aside class="mb-pane">
+        <button class="btn primary block" id="m-compose">${ICON.edit}<span>写信</span></button>
+        <div class="mb-list" id="mb-list"></div>
+        <div class="mb-foot">邮件由网关会话代为收发</div>
+      </aside>
+      <section class="ml-pane">
+        <div class="ml-head">
+          <div class="ml-search">${ICON.search}
+            <input id="m-search" type="search" placeholder="搜索发件人、主题或正文" value="${esc(state.query)}" spellcheck="false">
+          </div>
+          <button class="btn tiny" id="m-refresh" title="刷新">${ICON.refresh}</button>
+        </div>
+        <div class="ml-scroll" id="ml-list"></div>
+        <div class="ml-foot" id="ml-count"></div>
+      </section>
+      <section class="mr-pane" id="mr-pane"></section>
+    </div>`;
+
+  root.querySelector('#m-compose').addEventListener('click', () => openCompose(root, ctx, {}));
+  root.querySelector('#m-refresh').addEventListener('click', () => refresh(root, ctx));
+
+  const search = root.querySelector('#m-search');
+  let timer = 0;
+  search.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      state.query = search.value.trim();
+      loadList(root, ctx);
+    }, 320);
+  });
+  search.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      clearTimeout(timer);
+      state.query = search.value.trim();
+      loadList(root, ctx);
+    }
+    if (e.key === 'Escape') { search.value = ''; state.query = ''; loadList(root, ctx); }
+  });
+
+  renderReaderPlaceholder(root);
+  root.querySelector('#mb-list').innerHTML = `<div class="mb-skeleton"></div><div class="mb-skeleton"></div><div class="mb-skeleton"></div>`;
+  await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
+}
+
+async function refresh(root, ctx) {
+  await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
+  if (state.selected) await openMessage(root, ctx, state.selected, { quiet: true });
+}
+
+/* ---------------- 文件夹 ---------------- */
+async function loadFolders(root, ctx) {
+  let data;
+  try {
+    data = await ctx.api('/mail/mailboxes');
+  } catch (e) {
+    root.querySelector('#mb-list').innerHTML =
+      `<div class="mb-err">邮箱列表读取失败<br><em>${esc(e.message)}</em></div>`;
+    return;
+  }
+  state.mailboxes = data.items || [];
+  // 若当前文件夹已不存在（如首次进入），回退到收件箱
+  if (!state.mailboxes.some((b) => (b.role && b.role === state.mailbox) || b.id === state.mailbox) &&
+      state.mailbox !== 'all') {
+    state.mailbox = 'inbox';
+  }
+  renderFolders(root, ctx);
+}
+
+function renderFolders(root, ctx) {
+  const box = root.querySelector('#mb-list');
+  if (!box) return;
+  box.innerHTML = state.mailboxes.map((b) => {
+    const key = b.role || b.id;
+    const label = b.role ? (ROLE_LABEL[b.role] || b.name) : b.name;
+    const icon = b.role && b.role !== 'inbox' && b.role !== 'sent' && b.role !== 'drafts' && b.role !== 'trash' && b.role !== 'junk'
+      ? ICON.folder : ICON.inbox;
+    const active = key === state.mailbox ? ' active' : '';
+    const unread = b.unread > 0 ? `<span class="mb-badge">${b.unread > 99 ? '99+' : b.unread}</span>` : '';
+    return `<button class="mb-item${active}" data-box="${esc(key)}" data-id="${esc(b.id)}">
+      ${icon}<span class="mb-name">${esc(label)}</span>${unread}</button>`;
+  }).join('');
+  box.querySelectorAll('.mb-item').forEach((el) => {
+    el.addEventListener('click', () => {
+      const key = el.dataset.box;
+      if (key === state.mailbox) return;
+      state.mailbox = key;
+      sessionStorage.setItem('im_mailbox', key);
+      state.selected = null; state.detail = null;
+      renderFolders(root, ctx);
+      renderReaderPlaceholder(root);
+      loadList(root, ctx);
+    });
+  });
+}
+
+/* ---------------- 列表 ---------------- */
+async function loadList(root, ctx) {
+  const listEl = root.querySelector('#ml-list');
+  const countEl = root.querySelector('#ml-count');
+  if (!listEl) return;
+  listEl.innerHTML = `<div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div>`;
+  state.loading = true;
+  let data;
+  try {
+    const p = new URLSearchParams({ mailbox: state.mailbox, limit: '50' });
+    if (state.query) p.set('q', state.query);
+    data = await ctx.api('/mail/messages?' + p.toString());
+  } catch (e) {
+    state.loading = false;
+    if (e.code === 'SESSION_STALE' || e.status === 401) {
+      listEl.innerHTML = `<div class="ml-empty"><b>会话已失效</b><span>${esc(e.message)}</span></div>`;
+    } else {
+      listEl.innerHTML = `<div class="ml-empty"><b>邮件列表读取失败</b><span>${esc(e.message)}</span></div>`;
+    }
+    if (countEl) countEl.textContent = '';
+    return;
+  }
+  state.loading = false;
+  state.messages = data.items || [];
+  state.total = data.total || 0;
+
+  if (!state.messages.length) {
+    listEl.innerHTML = state.query
+      ? `<div class="ml-empty"><b>没有匹配的邮件</b><span>试试更短的关键词，或清空搜索</span></div>`
+      : `<div class="ml-empty"><b>这里还没有邮件</b><span>收到的新邮件会出现在这里</span></div>`;
+  } else {
+    listEl.innerHTML = state.messages.map((m) => {
+      const unread = m.unread ? ' unread' : '';
+      const sel = m.id === state.selected ? ' selected' : '';
+      const who = fromLabel(m);
+      const subject = m.subject || '（无主题）';
+      const att = m.has_attachment ? `<span class="ml-att">${ICON.paperclip}</span>` : '';
+      const star = m.flagged ? `<span class="ml-star on">${ICON.starOn}</span>` : '';
+      return `<button class="ml-item${unread}${sel}" data-id="${esc(m.id)}">
+        <span class="ml-av" style="background:${toneOf(who)}">${esc(initialOf(who))}</span>
+        <span class="ml-main">
+          <span class="ml-row1"><b class="ml-from">${esc(who)}</b><time>${esc(fmtListTime(m.received_at))}</time></span>
+          <span class="ml-subj">${esc(subject)}</span>
+          <span class="ml-prev">${esc(m.preview || '')}</span>
+        </span>
+        <span class="ml-marks">${star}${att}${m.unread ? '<i class="ml-dot"></i>' : ''}</span>
+      </button>`;
+    }).join('');
+    listEl.querySelectorAll('.ml-item').forEach((el) => {
+      el.addEventListener('click', () => openMessage(root, ctx, el.dataset.id));
+    });
+  }
+  if (countEl) {
+    countEl.textContent = state.query
+      ? `匹配 ${state.total} 封`
+      : `共 ${state.total} 封${state.messages.length < state.total ? `，已显示前 ${state.messages.length} 封` : ''}`;
+  }
+}
+
+/* ---------------- 阅读 ---------------- */
+function renderReaderPlaceholder(root) {
+  const pane = root.querySelector('#mr-pane');
+  if (!pane) return;
+  pane.innerHTML = `
+    <div class="mr-empty">
+      <div class="mr-empty-icon">${ICON.mailOpen}</div>
+      <b>选择一封邮件阅读</b>
+      <span>左侧点选邮件，正文会显示在这里</span>
+    </div>`;
+}
+
+function renderReaderLoading(root) {
+  const pane = root.querySelector('#mr-pane');
+  if (!pane) return;
+  pane.innerHTML = `<div class="mr-body"><div class="mr-sk title"></div><div class="mr-sk line"></div>
+    <div class="mr-sk line short"></div><div class="mr-sk block"></div></div>`;
+}
+
+function markSelected(root, id) {
+  root.querySelectorAll('.ml-item').forEach((el) => {
+    el.classList.toggle('selected', el.dataset.id === id);
+  });
+}
+
+async function openMessage(root, ctx, id, { quiet = false } = {}) {
+  state.selected = id;
+  markSelected(root, id);
+  if (!quiet) renderReaderLoading(root);
+  let d;
+  try {
+    d = await ctx.api('/mail/messages/' + encodeURIComponent(id));
+  } catch (e) {
+    root.querySelector('#mr-pane').innerHTML =
+      `<div class="mr-empty"><b>邮件读取失败</b><span>${esc(e.message)}</span></div>`;
+    return;
+  }
+  if (state.selected !== id) return; // 用户已切换
+  state.detail = d;
+  renderReader(root, ctx, d);
+
+  // 打开未读邮件即标记已读，并同步列表与文件夹角标
+  if (d.unread) {
+    d.unread = false;
+    const m = state.messages.find((x) => x.id === id);
+    if (m) m.unread = false;
+    const itemEl = root.querySelector(`.ml-item[data-id="${CSS.escape(id)}"]`);
+    if (itemEl) {
+      itemEl.classList.remove('unread');
+      const dot = itemEl.querySelector('.ml-dot');
+      if (dot) dot.remove();
+    }
+    try {
+      await ctx.api('/mail/messages/' + encodeURIComponent(id), {
+        method: 'PATCH', body: JSON.stringify({ seen: true }),
+      });
+      loadFolders(root, ctx);
+    } catch { /* 标记失败不打断阅读 */ }
+  }
+}
+
+function addressLine(list) {
+  return (list || []).map((a) => (a.name ? `${a.name} <${a.email}>` : a.email)).join('，');
+}
+
+function renderReader(root, ctx, d) {
+  const pane = root.querySelector('#mr-pane');
+  if (!pane) return;
+  const from = (d.from || [])[0] || { email: '', name: '' };
+  const who = from.name || from.email;
+  const atts = (d.attachments || []).length
+    ? `<div class="mr-atts">${d.attachments.map((a) => `
+        <span class="mr-att">${ICON.paperclip}<span>${esc(a.name || '附件')}</span><em>${esc(fmtSize(a.size))}</em></span>`).join('')}</div>`
+    : '';
+
+  let bodyHtml;
+  if (d.html_body && d.html_body.trim()) {
+    const clean = sanitizeHTML(d.html_body);
+    bodyHtml = clean.trim() ? `<div class="mr-html">${clean}</div>` : `<pre class="mr-text">${esc(d.text_body || '')}</pre>`;
+  } else {
+    bodyHtml = `<pre class="mr-text">${esc(d.text_body || '（邮件没有正文）')}</pre>`;
+  }
+
+  pane.innerHTML = `
+    <div class="mr-toolbar">
+      <div class="mr-actions">
+        <button class="btn tiny" id="mr-reply">${ICON.reply}<span>回复</span></button>
+        <button class="btn tiny" id="mr-forward">${ICON.forward}<span>转发</span></button>
+      </div>
+      <div class="mr-actions">
+        <button class="btn tiny" id="mr-star" title="${d.flagged ? '取消星标' : '加星标'}">${d.flagged ? ICON.starOn : ICON.star}</button>
+        <button class="btn tiny" id="mr-unread" title="标记为未读">${ICON.mailOpen}</button>
+        <button class="btn tiny danger" id="mr-delete" title="删除">${ICON.trash}</button>
+      </div>
+    </div>
+    <div class="mr-scroll">
+      <article class="mr-article">
+        <h1 class="mr-subject">${esc(d.subject || '（无主题）')}</h1>
+        <div class="mr-sender">
+          <span class="ml-av big" style="background:${toneOf(who)}">${esc(initialOf(who))}</span>
+          <div class="mr-meta">
+            <div class="mr-from"><b>${esc(who)}</b><span>&lt;${esc(from.email || '')}&gt;</span></div>
+            <div class="mr-to">收件人：${esc(addressLine(d.to) || '—')}</div>
+            ${(d.cc || []).length ? `<div class="mr-to">抄送：${esc(addressLine(d.cc))}</div>` : ''}
+          </div>
+          <time class="mr-time">${esc(fmtFullTime(d.received_at))}</time>
+        </div>
+        ${atts}
+        <div class="mr-body">${bodyHtml}</div>
+      </article>
+    </div>`;
+
+  pane.querySelector('#mr-reply').addEventListener('click', () => openCompose(root, ctx, {
+    to: from.email || '',
+    subject: /^re:/i.test(d.subject || '') ? d.subject : `Re: ${d.subject || ''}`,
+    quote: `\n\n—— 原邮件 ——\n发件人：${who} <${from.email || ''}>\n时间：${fmtFullTime(d.received_at)}\n\n${d.text_body || ''}`,
+  }));
+  pane.querySelector('#mr-forward').addEventListener('click', () => openCompose(root, ctx, {
+    subject: /^fwd?:/i.test(d.subject || '') ? d.subject : `Fwd: ${d.subject || ''}`,
+    quote: `\n\n—— 转发的邮件 ——\n发件人：${who} <${from.email || ''}>\n收件人：${addressLine(d.to)}\n时间：${fmtFullTime(d.received_at)}\n主题：${d.subject || ''}\n\n${d.text_body || ''}`,
+  }));
+  pane.querySelector('#mr-star').addEventListener('click', async () => {
+    const flagged = !d.flagged;
+    try {
+      await ctx.api('/mail/messages/' + encodeURIComponent(d.id), {
+        method: 'PATCH', body: JSON.stringify({ flagged }),
+      });
+      d.flagged = flagged;
+      const m = state.messages.find((x) => x.id === d.id);
+      if (m) m.flagged = flagged;
+      const itemEl = root.querySelector(`.ml-item[data-id="${CSS.escape(d.id)}"] .ml-marks`);
+      if (itemEl) {
+        const star = itemEl.querySelector('.ml-star');
+        if (flagged && !star) itemEl.insertAdjacentHTML('afterbegin', `<span class="ml-star on">${ICON.starOn}</span>`);
+        if (!flagged && star) star.remove();
+      }
+      renderReader(root, ctx, d);
+      ctx.toast(flagged ? '已加星标' : '已取消星标');
+    } catch (e) { ctx.toast(e.message, 'bad'); }
+  });
+  pane.querySelector('#mr-unread').addEventListener('click', async () => {
+    try {
+      await ctx.api('/mail/messages/' + encodeURIComponent(d.id), {
+        method: 'PATCH', body: JSON.stringify({ seen: false }),
+      });
+      ctx.toast('已标记为未读');
+      await loadFolders(root, ctx);
+      await loadList(root, ctx);
+      state.selected = null; state.detail = null;
+      renderReaderPlaceholder(root);
+    } catch (e) { ctx.toast(e.message, 'bad'); }
+  });
+  pane.querySelector('#mr-delete').addEventListener('click', async () => {
+    try {
+      await ctx.api('/mail/messages/' + encodeURIComponent(d.id), { method: 'DELETE' });
+      ctx.toast('已移入已删除');
+      await loadFolders(root, ctx);
+      if (state.mailbox !== 'trash') await loadList(root, ctx);
+      state.selected = null; state.detail = null;
+      renderReaderPlaceholder(root);
+    } catch (e) { ctx.toast(e.message, 'bad'); }
+  });
+}
+
+/* ---------------- 写信 ---------------- */
+function openCompose(root, ctx, preset = {}) {
+  closeCompose();
+  const mask = document.createElement('div');
+  mask.className = 'compose-mask';
+  mask.id = 'compose-mask';
+  mask.innerHTML = `
+    <div class="compose" role="dialog" aria-label="写信">
+      <div class="compose-head">
+        <h3>写信</h3>
+        <button class="compose-x" id="c-close" aria-label="关闭">${ICON.close}</button>
+      </div>
+      <div class="compose-fields">
+        <div class="cf"><label for="c-to">收件人</label>
+          <input id="c-to" type="text" placeholder="name@example.com，多人用逗号分隔" value="${esc(preset.to || '')}" autocomplete="off">
+        </div>
+        <div class="cf"><label for="c-cc">抄送</label>
+          <input id="c-cc" type="text" placeholder="选填" value="${esc(preset.cc || '')}" autocomplete="off">
+        </div>
+        <div class="cf"><label for="c-subj">主题</label>
+          <input id="c-subj" type="text" placeholder="邮件主题" value="${esc(preset.subject || '')}" autocomplete="off">
+        </div>
+        <div class="cf grow"><label for="c-text">正文</label>
+          <textarea id="c-text" spellcheck="false" placeholder="写点什么…">${esc(preset.text || preset.quote || '')}</textarea>
+        </div>
+      </div>
+      <div class="compose-foot">
+        <span class="compose-hint">Ctrl/⌘ + Enter 发送</span>
+        <div class="compose-btns">
+          <button class="btn ghost" id="c-cancel">取消</button>
+          <button class="btn primary" id="c-send">${ICON.reply}<span>发送</span></button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  document.body.classList.add('compose-open');
+
+  const q = (sel) => mask.querySelector(sel);
+  const toEl = q('#c-to'), subjEl = q('#c-subj'), textEl = q('#c-text'), sendBtn = q('#c-send');
+
+  setTimeout(() => { (preset.to ? subjEl : toEl).focus(); }, 30);
+  q('#c-close').addEventListener('click', closeCompose);
+  q('#c-cancel').addEventListener('click', closeCompose);
+  mask.addEventListener('mousedown', (e) => { if (e.target === mask) closeCompose(); });
+
+  const split = (v) => v.split(/[,;，；\n]/).map((s) => s.trim()).filter(Boolean);
+
+  async function doSend() {
+    const to = split(toEl.value), cc = split(q('#c-cc').value);
+    if (!to.length) { ctx.toast('请填写收件人', 'warn'); toEl.focus(); return; }
+    if (!textEl.value.trim()) { ctx.toast('正文不能为空', 'warn'); textEl.focus(); return; }
+    sendBtn.disabled = true;
+    sendBtn.classList.add('loading');
+    try {
+      await ctx.api('/mail/send', {
+        method: 'POST',
+        body: JSON.stringify({ to, cc, bcc: [], subject: subjEl.value.trim(), text: textEl.value }),
+      });
+      closeCompose();
+      ctx.toast('邮件已发送');
+      await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
+    } catch (e) {
+      sendBtn.disabled = false;
+      sendBtn.classList.remove('loading');
+      ctx.toast(e.message, 'bad');
+    }
+  }
+  sendBtn.addEventListener('click', doSend);
+  mask.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); doSend(); }
+    if (e.key === 'Escape') closeCompose();
+  });
+}
+
+function closeCompose() {
+  const old = document.getElementById('compose-mask');
+  if (old) old.remove();
+  document.body.classList.remove('compose-open');
+}
+
+/* 导出给路由层用于清理 */
+export function teardownMail() {
+  closeCompose();
+  state.selected = null;
+  state.detail = null;
+  state.messages = [];
+}

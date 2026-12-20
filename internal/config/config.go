@@ -16,18 +16,18 @@ type Config struct {
 	// EngineAccount 是引擎侧管理对象所属的 accountId。为空时管理调用会被引擎拒绝，
 	// 但域名与账号的本地登记、界面展示不受影响。
 	EngineAccount string
-	DevMode   bool   // 开发模式：放宽静态资源缓存
+	DevMode       bool // 开发模式：放宽静态资源缓存
 }
 
 func Load() Config {
 	return Config{
-		Listen:    env("IM_LISTEN", ":8443"),
-		EngineURL: strings.TrimRight(env("IM_ENGINE_URL", ""), "/"),
-		Brand:     env("IM_BRAND", "immutera"),
-		Version:   env("IM_VERSION", "0.1.0-m0"),
+		Listen:        env("IM_LISTEN", ":8443"),
+		EngineURL:     strings.TrimRight(env("IM_ENGINE_URL", ""), "/"),
+		Brand:         env("IM_BRAND", "immutera"),
+		Version:       env("IM_VERSION", "0.3.0-m2"),
 		Secret:        env("IM_SECRET", ""),
 		EngineAccount: env("IM_ENGINE_ACCOUNT", ""),
-		DevMode:   env("IM_DEV", "") == "1",
+		DevMode:       env("IM_DEV", "") == "1",
 	}
 }
 

@@ -17,8 +17,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, actor st
 	domains, accounts, pending := s.registry.Stats()
 	reachable, latency := s.engine.Reachable(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"domains": domains,
-		"accounts": accounts,
+		"domains":      domains,
+		"accounts":     accounts,
 		"pending_sync": pending,
 		"engine": map[string]any{
 			"configured": s.cfg.EngineURL != "",
