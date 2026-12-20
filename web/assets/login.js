@@ -23,7 +23,39 @@ const ICON = {
   list: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1.2"/><circle cx="3.5" cy="12" r="1.2"/><circle cx="3.5" cy="18" r="1.2"/></svg>',
 };
 
-const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#0f5257"/><rect x="13" y="19" width="38" height="26" rx="4" fill="none" stroke="#f6f3ea" stroke-width="3.4"/><path d="M14.5 21.5 32 35l17.5-13.5" fill="none" stroke="#f6f3ea" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="47" cy="46" r="7" fill="#a9843f"/></svg>`;
+const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="var(--brand)"/><rect x="13" y="19" width="38" height="26" rx="4" fill="none" stroke="var(--surface)" stroke-width="3.4"/><path d="M14.5 21.5 32 35l17.5-13.5" fill="none" stroke="var(--surface)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="47" cy="46" r="7" fill="var(--seal)"/></svg>`;
+
+/* ---------------- 配色主题 ---------------- */
+const THEME_KEY = 'im_theme';
+const THEMES = [
+  { id: 'azure',  label: '清晓 · 蓝白', d1: '#2563eb', d2: '#f59e0b' },
+  { id: 'qingci', label: '青瓷 · 青白', d1: '#0f766e', d2: '#d97706' },
+  { id: 'muyu',   label: '暮紫 · 鸢尾', d1: '#6d4bd8', d2: '#e0628a' },
+  { id: 'paper',  label: '纸墨 · 原版', d1: '#0f5257', d2: '#a9843f' },
+];
+function currentTheme() {
+  const saved = localStorage.getItem(THEME_KEY);
+  return THEMES.some((t) => t.id === saved) ? saved : 'azure';
+}
+function applyTheme(id) {
+  if (!THEMES.some((t) => t.id === id)) id = 'azure';
+  document.documentElement.dataset.theme = id;
+  localStorage.setItem(THEME_KEY, id);
+  document.querySelectorAll('.theme-dot').forEach((b) => {
+    b.classList.toggle('active', b.dataset.theme === id);
+    b.setAttribute('aria-pressed', b.dataset.theme === id ? 'true' : 'false');
+  });
+}
+function themeDots() {
+  const cur = document.documentElement.dataset.theme || currentTheme();
+  return `<div class="theme-dots" role="group" aria-label="切换配色主题">${THEMES.map((t) =>
+    `<button type="button" class="theme-dot${t.id === cur ? ' active' : ''}" data-theme="${t.id}" title="${t.label}" aria-label="切换主题：${t.label}" aria-pressed="${t.id === cur}" style="--d1:${t.d1};--d2:${t.d2}"></button>`).join('')}</div>`;
+}
+applyTheme(currentTheme());
+app.addEventListener('click', (e) => {
+  const dot = e.target.closest('.theme-dot');
+  if (dot) applyTheme(dot.dataset.theme);
+});
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -75,6 +107,7 @@ function renderLogin() {
       </aside>
 
       <main class="auth-pane">
+        <div class="auth-tools"><span class="theme-pick"><span class="label">配色</span>${themeDots()}</span></div>
         <div class="card">
           <div class="brand-mobile">${LOGO}<div class="brand-name">立言邮<small>IMMUTERA MAIL</small></div></div>
           <h2>登录邮箱</h2>
@@ -207,7 +240,8 @@ function renderShell(address) {
       <div class="main">
         <div class="topbar">
           <h3 id="view-title">${VIEWS.mail.title}</h3>
-          <span class="chip" id="engine-chip"><span class="dot"></span><span>检测中</span></span>
+          <span class="theme-pick" style="margin-left:auto"><span class="label">配色</span>${themeDots()}</span>
+          <span class="chip" id="engine-chip" style="margin-left:0"><span class="dot"></span><span>检测中</span></span>
         </div>
         <div class="content" id="view"></div>
       </div>
