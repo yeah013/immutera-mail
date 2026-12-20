@@ -101,6 +101,21 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/mailing-lists", s.authed(s.handleMailingListCreate))
 	mux.Handle("PUT /api/v1/mailing-lists/{id}", s.authed(s.handleMailingListUpdate))
 	mux.Handle("DELETE /api/v1/mailing-lists/{id}", s.authed(s.handleMailingListDelete))
+	// 共享邮箱：独立引擎账号 + 成员角色矩阵（readonly / reply / send），发送留痕可查
+	mux.Handle("GET /api/v1/shared-mailboxes", s.authed(s.handleSharedMailboxList))
+	mux.Handle("POST /api/v1/shared-mailboxes", s.authed(s.handleSharedMailboxCreate))
+	mux.Handle("GET /api/v1/shared-mailboxes/mine", s.authed(s.handleSharedMailboxMine))
+	mux.Handle("PATCH /api/v1/shared-mailboxes/{address}", s.authed(s.handleSharedMailboxPatch))
+	mux.Handle("DELETE /api/v1/shared-mailboxes/{address}", s.authed(s.handleSharedMailboxDelete))
+	mux.Handle("GET /api/v1/shared-mailboxes/{address}/audit", s.authed(s.handleSharedMailboxAudit))
+
+	// 部门与动态邮件组：账号归属部门，活跃成员自动同步到引擎 MailingList
+	mux.Handle("GET /api/v1/departments", s.authed(s.handleDepartmentList))
+	mux.Handle("POST /api/v1/departments", s.authed(s.handleDepartmentCreate))
+	mux.Handle("POST /api/v1/departments/sync", s.authed(s.handleDepartmentSyncAll))
+	mux.Handle("PATCH /api/v1/departments/{name}", s.authed(s.handleDepartmentPatch))
+	mux.Handle("DELETE /api/v1/departments/{name}", s.authed(s.handleDepartmentDelete))
+
 	mux.Handle("GET /api/v1/overview", s.authed(s.handleOverview))
 	mux.Handle("GET /api/v1/audit", s.authed(s.handleAudit))
 	mux.Handle("POST /api/v1/sync", s.authed(s.handleResync))
@@ -239,9 +254,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int((12 * time.Hour).Seconds()),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"address": in.Address,
-		"state":   sess.State,
-		"apiUrl":  sess.APIURL,
+		"address":  in.Address,
+		"state":    sess.State,
+		"apiUrl":   sess.APIURL,
+		"is_admin": s.isAdmin(in.Address),
 	})
 }
 
@@ -270,7 +286,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "SESSION_EXPIRED", "会话已过期")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"address": addr, "expiresAt": exp.Unix()})
+	writeJSON(w, http.StatusOK, map[string]any{"address": addr, "expiresAt": exp.Unix(), "is_admin": s.isAdmin(addr)})
 }
 
 // ---------- 会话签名 ----------

@@ -368,13 +368,17 @@ function accountRisk(a) {
 }
 
 export async function renderAccounts(root, ctx) {
-  let data;
+  let data, deptData = { items: [] };
   try {
-    data = await ctx.api('/accounts');
+    [data, deptData] = await Promise.all([
+      ctx.api('/accounts'),
+      ctx.api('/departments').catch(() => ({ items: [] })),
+    ]);
   } catch (e) {
     root.innerHTML = empty('无法读取账号列表', e.message);
     return;
   }
+  const departments = deptData.items || [];
   const rows = data.items.map((a) => {
     const aliasChips = Array.isArray(a.aliases) && a.aliases.length
       ? `<div class="chip-line">${a.aliases.map((x) => `<span class="mini-chip">${esc(x)}</span>`).join('')}</div>` : '';
@@ -386,6 +390,7 @@ export async function renderAccounts(root, ctx) {
     return `
     <tr>
       <td><b>${esc(a.address)}</b>${a.display_name ? `<div class="err">${esc(a.display_name)}</div>` : ''}${aliasChips}</td>
+      <td>${a.department ? `<span class="badge info">${esc(a.department)}</span>` : '<span class="muted">未分配</span>'}</td>
       <td>${esc(a.domain)}</td>
       <td>${fmtSize(a.quota_bytes)}</td>
       <td>${accountRisk(a)}</td>
@@ -410,11 +415,11 @@ export async function renderAccounts(root, ctx) {
     </section>
     ${data.count === 0 ? empty('还没有邮箱账号', '先登记域名，再为使用者开设邮箱')
       : `<div class="table-wrap"><table class="grid">
-        <thead><tr><th>邮箱 / 别名</th><th>域名</th><th>容量</th><th>外发风控</th><th>状态</th><th>同步</th><th>操作</th></tr></thead>
+        <thead><tr><th>邮箱 / 别名</th><th>部门</th><th>域名</th><th>容量</th><th>外发风控</th><th>状态</th><th>同步</th><th>操作</th></tr></thead>
         <tbody>${rows}</tbody></table></div>`}
     <div id="drawer"></div>`;
 
-  root.querySelector('#a-new').addEventListener('click', () => accountForm(root, ctx));
+  root.querySelector('#a-new').addEventListener('click', () => accountForm(root, ctx, departments));
   root.querySelectorAll('[data-del]').forEach((b) => {
     b.addEventListener('click', async () => {
       if (!confirm(`删除账号 ${b.dataset.del}？邮件数据将一并清除。`)) return;
@@ -445,7 +450,7 @@ export async function renderAccounts(root, ctx) {
   });
   root.querySelectorAll('[data-edit]').forEach((b) => {
     const a = data.items.find((x) => x.address === b.dataset.edit);
-    b.addEventListener('click', () => accountEditForm(root, ctx, a));
+    b.addEventListener('click', () => accountEditForm(root, ctx, a, departments));
   });
   root.querySelectorAll('[data-offboard]').forEach((b) => {
     const a = data.items.find((x) => x.address === b.dataset.offboard);
@@ -470,7 +475,7 @@ function parseAddressLines(text) {
   return text.split(/[\n,，;；]+/).map((x) => x.trim()).filter(Boolean);
 }
 
-function accountEditForm(root, ctx, a) {
+function accountEditForm(root, ctx, a, departments = []) {
   const box = root.querySelector('#drawer');
   if (!a) return;
   const quotaGb = Math.max(1, Math.round((a.quota_bytes || 0) / (1024 ** 3)));
@@ -485,6 +490,13 @@ function accountEditForm(root, ctx, a) {
           <input id="ae-quota" type="number" min="1" max="1024" value="${quotaGb}">
         </label>
       </div>
+      <label class="field"><span>所属部门</span>
+        <select id="ae-dept">
+          <option value="">未分配</option>
+          ${departments.map((d) => `<option value="${esc(d.name)}" ${a.department === d.name ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}
+        </select>
+        <em>归属部门后会自动加入该部门的动态邮件组，调整部门会同时更新新旧两个组</em>
+      </label>
       <label class="field"><span>账号别名</span>
         <textarea id="ae-alias" rows="3" placeholder="每行一个地址，例如 sales@example.com">${esc((a.aliases || []).join('\n'))}</textarea>
         <em>别名与主邮箱共用同一收件箱，也可作为发件身份；域名需已登记</em>
@@ -514,6 +526,7 @@ function accountEditForm(root, ctx, a) {
     const aliases = parseAddressLines(box.querySelector('#ae-alias').value);
     const daily_send_limit = Number(box.querySelector('#ae-daily').value || 0);
     const max_recipients = Number(box.querySelector('#ae-max').value || 0);
+    const department = box.querySelector('#ae-dept').value;
     const btn = ev.target.querySelector('button[type=submit]');
     btn.disabled = true;
     try {
@@ -521,7 +534,7 @@ function accountEditForm(root, ctx, a) {
         method: 'PATCH',
         body: JSON.stringify({
           display_name, quota_bytes: Math.round(gb * 1024 ** 3), aliases,
-          daily_send_limit, max_recipients,
+          daily_send_limit, max_recipients, department,
         }),
       });
       close();
@@ -586,7 +599,7 @@ function offboardForm(root, ctx, a, items) {
   });
 }
 
-function accountForm(root, ctx) {
+function accountForm(root, ctx, departments = []) {
   const box = root.querySelector('#drawer');
   box.innerHTML = `<div class="drawer-mask"></div>
     <form class="drawer" id="af">
@@ -596,6 +609,12 @@ function accountForm(root, ctx) {
       </label>
       <label class="field"><span>显示名</span>
         <input id="af-name" placeholder="张三" autocomplete="off">
+      </label>
+      <label class="field"><span>所属部门（选填）</span>
+        <select id="af-dept">
+          <option value="">未分配</option>
+          ${departments.map((d) => `<option value="${esc(d.name)}">${esc(d.name)}</option>`).join('')}
+        </select>
       </label>
       <label class="field"><span>初始口令</span>
         <input id="af-pwd" type="password" placeholder="至少 10 位，含三类字符" required>
@@ -616,6 +635,7 @@ function accountForm(root, ctx) {
     ev.preventDefault();
     const address = box.querySelector('#af-addr').value.trim();
     const display_name = box.querySelector('#af-name').value.trim();
+    const department = box.querySelector('#af-dept').value;
     const password = box.querySelector('#af-pwd').value;
     const gb = Number(box.querySelector('#af-quota').value || 5);
     const btn = ev.target.querySelector('button[type=submit]');
@@ -624,7 +644,7 @@ function accountForm(root, ctx) {
       const r = await ctx.api('/accounts', {
         method: 'POST',
         body: JSON.stringify({
-          address, display_name, password, quota_bytes: Math.round(gb * 1024 ** 3),
+          address, display_name, password, quota_bytes: Math.round(gb * 1024 ** 3), department,
         }),
       });
       close();
@@ -995,14 +1015,17 @@ export async function renderMailingLists(root, ctx) {
   }
   const rows = data.items.map((m) => {
     const recips = (m.recipients || []).map((x) => `<span class="mini-chip">${esc(x)}</span>`).join('');
+    const dyn = m.dynamic
+      ? `<span class="badge info" style="margin-left:6px">部门动态组${m.department ? ` · ${esc(m.department)}` : ''}</span>` : '';
+    const ops = m.dynamic
+      ? '<span class="muted">由部门管理自动同步</span>'
+      : `<button class="btn tiny" data-ml-edit="${esc(m.id)}">编辑</button>
+        <button class="btn tiny danger" data-ml-del="${esc(m.id)}" data-addr="${esc(m.address)}">${ICONS.trash}</button>`;
     return `
     <tr>
-      <td><b>${esc(m.address)}</b>${m.description ? `<div class="err">${esc(m.description)}</div>` : ''}</td>
+      <td><b>${esc(m.address)}</b>${dyn}${m.description ? `<div class="err">${esc(m.description)}</div>` : ''}</td>
       <td><div class="chip-line">${recips || '<span class="muted">暂无成员</span>'}</div></td>
-      <td class="ops">
-        <button class="btn tiny" data-ml-edit="${esc(m.id)}">编辑</button>
-        <button class="btn tiny danger" data-ml-del="${esc(m.id)}" data-addr="${esc(m.address)}">${ICONS.trash}</button>
-      </td>
+      <td class="ops">${ops}</td>
     </tr>`;
   }).join('');
 
@@ -1087,6 +1110,331 @@ function mailingListForm(root, ctx, m = null) {
       }
       close();
       renderMailingLists(root, ctx);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
+  });
+}
+
+/* ---------------- 共享邮箱 ---------------- */
+const SHARED_ROLE_LABEL = { readonly: '只读', reply: '可回复', send: '可代发' };
+
+export async function renderSharedMailboxes(root, ctx) {
+  let data, acctData = { items: [] };
+  try {
+    [data, acctData] = await Promise.all([ctx.api('/shared-mailboxes'), ctx.api('/accounts')]);
+  } catch (e) {
+    root.innerHTML = empty('无法读取共享邮箱', e.message);
+    return;
+  }
+  const accounts = acctData.items || [];
+  const rows = (data.items || []).map((m) => {
+    const members = (m.members || []).map((x) =>
+      `<span class="mini-chip">${esc(x.address)} <b class="role-tag role-${esc(x.role)}">${SHARED_ROLE_LABEL[x.role] || esc(x.role)}</b></span>`).join('');
+    return `
+    <tr>
+      <td><b>${esc(m.address)}</b>${m.display_name ? `<div class="meta-line">${esc(m.display_name)}</div>` : ''}
+        ${m.description ? `<div class="err">${esc(m.description)}</div>` : ''}</td>
+      <td><div class="chip-line">${members || '<span class="muted">未委派成员</span>'}</div></td>
+      <td class="muted">${fmtTime(m.created_at)}</td>
+      <td class="ops">
+        <button class="btn tiny" data-sm-audit="${esc(m.address)}">发送记录</button>
+        <button class="btn tiny" data-sm-edit="${esc(m.address)}">编辑</button>
+        <button class="btn tiny danger" data-sm-del="${esc(m.address)}">${ICONS.trash}</button>
+      </td>
+    </tr>`;
+  }).join('');
+
+  root.innerHTML = `
+    <section class="page-head">
+      <div>
+        <h2>共享邮箱</h2>
+        <p class="sub">共 ${data.count} 个共享邮箱；sales@、support@ 等地址由多人按权限共同使用，无需共享密码</p>
+      </div>
+      <button class="btn primary" id="sm-new">${ICONS.plus}<span>新建共享邮箱</span></button>
+    </section>
+    <div class="notice-box" style="margin-bottom:14px">
+      权限矩阵：<b>只读</b> 仅可查看与下载附件；<b>可回复</b> 可查看、回复/转发已有邮件，不能新建邮件；
+      <b>可代发</b> 可新建、回复、整理邮件。所有发送都会记录实际操作人，并以「共享邮箱名义 + 操作人 Sender」发出。
+    </div>
+    ${data.count === 0 ? empty('还没有共享邮箱', '创建 sales@、support@ 等共享地址，并委派团队成员')
+      : `<div class="table-wrap"><table class="grid">
+        <thead><tr><th>共享邮箱</th><th>委派成员与权限</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`}
+    <div id="drawer"></div>`;
+
+  root.querySelector('#sm-new').addEventListener('click', () => sharedMailboxForm(root, ctx, accounts));
+  root.querySelectorAll('[data-sm-edit]').forEach((b) => {
+    const m = data.items.find((x) => x.address === b.dataset.smEdit);
+    b.addEventListener('click', () => sharedMailboxForm(root, ctx, accounts, m));
+  });
+  root.querySelectorAll('[data-sm-audit]').forEach((b) => {
+    const m = data.items.find((x) => x.address === b.dataset.smAudit);
+    b.addEventListener('click', () => sharedAuditDrawer(root, ctx, m));
+  });
+  root.querySelectorAll('[data-sm-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const addr = b.dataset.smDel;
+      if (!confirm(`删除共享邮箱 ${addr}？其引擎账号与全部邮件将一并删除，且不可恢复。`)) return;
+      try {
+        await ctx.api(`/shared-mailboxes/${encodeURIComponent(addr)}`, { method: 'DELETE' });
+        ctx.toast('共享邮箱已删除', 'ok');
+        renderSharedMailboxes(root, ctx);
+      } catch (e) {
+        ctx.toast(e.message, 'bad');
+      }
+    });
+  });
+}
+
+function sharedMemberRow(accounts, m = { address: '', role: 'readonly' }) {
+  const opts = accounts.map((a) =>
+    `<option value="${esc(a.address)}" ${a.address === m.address ? 'selected' : ''}>${esc(a.address)}${a.display_name ? ` · ${esc(a.display_name)}` : ''}${a.disabled ? '（已停用）' : ''}</option>`).join('');
+  const roles = Object.entries(SHARED_ROLE_LABEL).map(([v, label]) =>
+    `<option value="${v}" ${m.role === v ? 'selected' : ''}>${label}</option>`).join('');
+  return `<div class="sm-mrow">
+    <select class="sm-m-addr">${opts}</select>
+    <select class="sm-m-role">${roles}</select>
+    <button type="button" class="btn tiny danger sm-m-del" title="移除该成员">×</button>
+  </div>`;
+}
+
+function sharedMailboxForm(root, ctx, accounts, m = null) {
+  const box = root.querySelector('#drawer');
+  const editing = !!m;
+  const quotaGb = editing ? Math.max(1, Math.round((m.quota_bytes || 0) / (1024 ** 3))) : 5;
+  const memberRows = (m?.members || []).map((x) => sharedMemberRow(accounts, x)).join('');
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer wide" id="smf">
+      <h3>${editing ? '编辑共享邮箱' : '新建共享邮箱'}</h3>
+      <div class="form-grid">
+        <label class="field"><span>共享邮箱地址</span>
+          <input id="sm-addr" value="${editing ? esc(m.address) : ''}" placeholder="sales@example.com" autocomplete="off" ${editing ? 'disabled' : 'required'}>
+          <em>${editing ? '共享邮箱地址不可修改' : '将在引擎中创建独立账号，成员无需知道其密码'}</em>
+        </label>
+        <label class="field"><span>显示名</span>
+          <input id="sm-name" value="${editing ? esc(m.display_name || '') : ''}" placeholder="销售团队 / 客服邮箱" maxlength="64">
+        </label>
+      </div>
+      <label class="field"><span>说明</span>
+        <input id="sm-desc" value="${editing ? esc(m.description || '') : ''}" placeholder="例如：官网询盘与订单通知共用邮箱" maxlength="200">
+      </label>
+      <div class="field"><span>委派成员与权限</span>
+        <div id="sm-members" class="sm-members">${memberRows}</div>
+        <button type="button" class="btn tiny" id="sm-add-member" ${accounts.length === 0 ? 'disabled' : ''}>${ICONS.plus}<span>添加成员</span></button>
+        <em>${accounts.length === 0 ? '还没有普通邮箱账号，请先到「账号」页开设邮箱后再委派成员' : '同一成员只能出现一次；权限可选只读 / 可回复 / 可代发'}</em>
+      </div>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="sm-cancel">取消</button>
+        <button type="submit" class="btn primary">${editing ? '保存' : '创建'}</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  const listEl = box.querySelector('#sm-members');
+  const bindRows = () => {
+    listEl.querySelectorAll('.sm-m-del').forEach((b) => {
+      b.onclick = () => b.closest('.sm-mrow').remove();
+    });
+  };
+  bindRows();
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#sm-cancel').addEventListener('click', close);
+  box.querySelector('#sm-add-member').addEventListener('click', () => {
+    listEl.insertAdjacentHTML('beforeend', sharedMemberRow(accounts));
+    bindRows();
+  });
+  box.querySelector('#smf').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const address = box.querySelector('#sm-addr').value.trim();
+    const display_name = box.querySelector('#sm-name').value.trim();
+    const description = box.querySelector('#sm-desc').value.trim();
+    const members = [];
+    listEl.querySelectorAll('.sm-mrow').forEach((row) => {
+      const addr = row.querySelector('.sm-m-addr').value;
+      const role = row.querySelector('.sm-m-role').value;
+      if (addr) members.push({ address: addr, role });
+    });
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      if (editing) {
+        await ctx.api(`/shared-mailboxes/${encodeURIComponent(m.address)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ display_name, description, members }),
+        });
+        ctx.toast('共享邮箱已更新', 'ok');
+      } else {
+        await ctx.api('/shared-mailboxes', {
+          method: 'POST',
+          body: JSON.stringify({ address, display_name, description, members, quota_bytes: Math.round(quotaGb * 1024 ** 3) }),
+        });
+        ctx.toast('共享邮箱已创建并同步到引擎', 'ok');
+      }
+      close();
+      renderSharedMailboxes(root, ctx);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
+  });
+}
+
+function sharedAuditDrawer(root, ctx, m) {
+  const box = root.querySelector('#drawer');
+  if (!m) return;
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <div class="drawer wide">
+      <h3>发送记录 · ${esc(m.address)}</h3>
+      <p class="sub">记录通过该共享邮箱发出的邮件与操作人，最新在前</p>
+      <div id="sm-audit-body"><div class="skeleton-grid"><div class="sk-card"></div></div></div>
+      <div class="drawer-ops"><button type="button" class="btn ghost" id="sm-audit-close">关闭</button></div>
+    </div>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#sm-audit-close').addEventListener('click', close);
+  ctx.api(`/shared-mailboxes/${encodeURIComponent(m.address)}/audit`).then((data) => {
+    const body = box.querySelector('#sm-audit-body');
+    if (!body) return;
+    if (!data.items?.length) {
+      body.innerHTML = `<div class="empty"><div class="empty-title">暂无发送记录</div><div class="empty-hint">成员以该共享邮箱发出邮件后会出现在这里</div></div>`;
+      return;
+    }
+    body.innerHTML = `<div class="audit-list">${data.items.map((e) => `
+      <div class="audit-row">
+        <div class="audit-head"><b>${esc(e.actor)}</b><time>${fmtTime(e.at)}</time></div>
+        <div class="audit-detail">${esc(e.detail || '')}</div>
+      </div>`).join('')}</div>`;
+  }).catch((e) => {
+    const body = box.querySelector('#sm-audit-body');
+    if (body) body.innerHTML = `<div class="empty"><div class="empty-title">读取发送记录失败</div><div class="empty-hint">${esc(e.message)}</div></div>`;
+  });
+}
+
+/* ---------------- 部门与动态邮件组 ---------------- */
+export async function renderDepartments(root, ctx) {
+  let data;
+  try {
+    data = await ctx.api('/departments');
+  } catch (e) {
+    root.innerHTML = empty('无法读取部门列表', e.message);
+    return;
+  }
+  const rows = (data.items || []).map((d) => {
+    const members = (d.members || []).map((x) => `<span class="mini-chip">${esc(x)}</span>`).join('');
+    return `
+    <tr>
+      <td><b>${esc(d.name)}</b>${d.description ? `<div class="meta-line">${esc(d.description)}</div>` : ''}</td>
+      <td>${d.group_address ? `<code>${esc(d.group_address)}</code>` : '<span class="muted">未启用动态组</span>'}</td>
+      <td><div class="meta-line">活跃成员 ${d.member_count} 人</div><div class="chip-line">${members || '<span class="muted">暂无正常状态成员</span>'}</div></td>
+      <td class="ops">
+        <button class="btn tiny" data-dept-edit="${esc(d.name)}">编辑</button>
+        <button class="btn tiny danger" data-dept-del="${esc(d.name)}">${ICONS.trash}</button>
+      </td>
+    </tr>`;
+  }).join('');
+
+  root.innerHTML = `
+    <section class="page-head">
+      <div>
+        <h2>部门与动态邮件组</h2>
+        <p class="sub">共 ${data.count} 个部门；部门成员的入职、转岗、离职交接与恢复会自动同步到对应邮件组</p>
+      </div>
+      <div class="head-ops">
+        <button class="btn ghost" id="dept-sync">${ICONS.refresh}<span>同步全部动态组</span></button>
+        <button class="btn primary" id="dept-new">${ICONS.plus}<span>新建部门</span></button>
+      </div>
+    </section>
+    <div class="notice-box" style="margin-bottom:14px">
+      动态组成员由「账号」页的所属部门自动维护：仅包含已同步、未停用、未离职交接的账号。
+      成员变动后自动更新引擎邮件组；这里也可以手动触发全量同步进行修复。
+    </div>
+    ${data.count === 0 ? empty('还没有部门', '新建部门并设置动态组地址（如 dev@example.com），再把账号分配到部门')
+      : `<div class="table-wrap"><table class="grid">
+        <thead><tr><th>部门</th><th>动态组地址</th><th>活跃成员</th><th>操作</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`}
+    <div id="drawer"></div>`;
+
+  root.querySelector('#dept-new').addEventListener('click', () => departmentForm(root, ctx));
+  root.querySelector('#dept-sync').addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const r = await ctx.api('/departments/sync', { method: 'POST' });
+      ctx.toast(`动态组同步完成：成功 ${r.synced} 个，失败 ${r.failed} 个`, r.failed ? 'warn' : 'ok');
+      renderDepartments(root, ctx);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
+  });
+  root.querySelectorAll('[data-dept-edit]').forEach((b) => {
+    const d = data.items.find((x) => x.name === b.dataset.deptEdit);
+    b.addEventListener('click', () => departmentForm(root, ctx, d));
+  });
+  root.querySelectorAll('[data-dept-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const name = b.dataset.deptDel;
+      if (!confirm(`删除部门「${name}」？请先确保部门下没有账号。`)) return;
+      try {
+        await ctx.api(`/departments/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        ctx.toast('部门已删除', 'ok');
+        renderDepartments(root, ctx);
+      } catch (e) {
+        ctx.toast(e.message, 'bad');
+      }
+    });
+  });
+}
+
+function departmentForm(root, ctx, d = null) {
+  const box = root.querySelector('#drawer');
+  const editing = !!d;
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer" id="deptf">
+      <h3>${editing ? '编辑部门' : '新建部门'}</h3>
+      <label class="field"><span>部门名称</span>
+        <input id="dept-name" value="${editing ? esc(d.name) : ''}" placeholder="例如：研发部 / 客服部" maxlength="40" ${editing ? 'disabled' : 'required'}>
+        <em>${editing ? '部门名称创建后不可修改' : '账号编辑时可选择所属部门，名称将显示在账号与邮件组中'}</em>
+      </label>
+      <label class="field"><span>部门说明</span>
+        <input id="dept-desc" value="${editing ? esc(d.description || '') : ''}" placeholder="选填，例如：负责产品研发与发布" maxlength="200">
+      </label>
+      <label class="field"><span>动态邮件组地址</span>
+        <input id="dept-group" value="${editing ? esc(d.group_address || '') : ''}" placeholder="例如：dev@example.com（留空表示暂不启用）" autocomplete="off">
+        <em>创建或修改后立即按部门当前活跃成员同步到引擎 MailingList；地址所属域名需已登记，且不能与邮箱/共享邮箱冲突</em>
+      </label>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="dept-cancel">取消</button>
+        <button type="submit" class="btn primary">${editing ? '保存' : '创建'}</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#dept-cancel').addEventListener('click', close);
+  box.querySelector('#deptf').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const name = box.querySelector('#dept-name').value.trim();
+    const description = box.querySelector('#dept-desc').value.trim();
+    const group_address = box.querySelector('#dept-group').value.trim();
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      if (editing) {
+        await ctx.api(`/departments/${encodeURIComponent(d.name)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ description, group_address }),
+        });
+        ctx.toast('部门已更新并同步动态组', 'ok');
+      } else {
+        await ctx.api('/departments', {
+          method: 'POST',
+          body: JSON.stringify({ name, description, group_address }),
+        });
+        ctx.toast('部门已创建', 'ok');
+      }
+      close();
+      renderDepartments(root, ctx);
     } catch (e) {
       ctx.toast(e.message, 'bad');
       btn.disabled = false;

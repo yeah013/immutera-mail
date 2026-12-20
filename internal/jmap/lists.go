@@ -13,6 +13,8 @@ type MailingList struct {
 	Address     string   `json:"address"`
 	Description string   `json:"description,omitempty"`
 	Recipients  []string `json:"recipients"`
+	Dynamic     bool     `json:"dynamic,omitempty"`    // 由部门动态组托管时由接口层标注
+	Department  string   `json:"department,omitempty"` // 托管该动态组的部门名
 }
 
 func parseMailingList(o map[string]any) MailingList {

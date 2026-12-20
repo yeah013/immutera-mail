@@ -35,12 +35,46 @@ const state = {
   picked: new Set(),
   collapsed: sessionStorage.getItem('im_threads') === '1',
   threadItems: [],
+  shared: sessionStorage.getItem('im_shared_mb') || '',
+  sharedRole: '',
+  sharedList: [],
+  actor: '',
 };
 
 const ROLE_LABEL = {
   inbox: '收件箱', drafts: '草稿箱', sent: '已发送', archive: '归档',
   junk: '垃圾邮件', trash: '已删除',
 };
+
+const SHARED_ROLE_LABEL = { readonly: '只读', reply: '可回复', send: '可代发' };
+const SHARED_ROLE_HINT = {
+  readonly: '只读权限：可以查看邮件与下载附件，不能修改或发信。',
+  reply: '可回复权限：可以查看并回复/转发已有邮件，不能新建邮件。',
+  send: '可代发权限：可以新建、回复与整理邮件；发信时 From 为共享邮箱，Sender 显示实际操作人。',
+};
+
+function sharedCurrent() {
+  return state.shared ? (state.sharedList.find((x) => x.address === state.shared) || null) : null;
+}
+
+// canWrite：能否修改邮件状态（星标/已读/删除、批量操作）与整理共享邮箱。
+function canWrite() {
+  return !state.shared || state.sharedRole === 'send';
+}
+
+// canCompose：能否打开写信/回复抽屉（只读角色完全禁止）。
+function canCompose() {
+  return !state.shared || state.sharedRole === 'reply' || state.sharedRole === 'send';
+}
+
+function mailUrl(path) {
+  if (!state.shared) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'mb=' + encodeURIComponent(state.shared);
+}
+
+function mailApi(ctx, path, opts = {}) {
+  return ctx.api(mailUrl(path), opts);
+}
 
 function pad(n) { return String(n).padStart(2, '0'); }
 
@@ -134,6 +168,11 @@ export async function renderMail(root, ctx) {
   root.innerHTML = `
     <div class="mail-app">
       <aside class="mb-pane">
+        <div class="mb-switch-wrap">
+          <label class="mb-switch-label" for="mb-switch">当前邮箱</label>
+          <select id="mb-switch" class="mb-switch" aria-label="切换邮箱"></select>
+          <div id="mb-shared-note" class="mb-shared-note" hidden></div>
+        </div>
         <button class="btn primary block" id="m-compose">${ICON.edit}<span>写信</span></button>
         <div class="mb-list" id="mb-list"></div>
         <div class="mb-foot">邮件由网关会话代为收发</div>
@@ -154,7 +193,10 @@ export async function renderMail(root, ctx) {
       <section class="mr-pane" id="mr-pane"></section>
     </div>`;
 
-  root.querySelector('#m-compose').addEventListener('click', () => openCompose(root, ctx, {}));
+  root.querySelector('#m-compose').addEventListener('click', () => {
+    if (!canCompose()) { ctx.toast(state.sharedRole === 'reply' ? '当前为可回复权限，请在邮件工具栏中回复或转发' : '当前共享邮箱为只读权限，不能写信', 'warn'); return; }
+    openCompose(root, ctx, {});
+  });
   root.querySelector('#m-refresh').addEventListener('click', () => refresh(root, ctx));
   root.querySelector('#m-pick').addEventListener('click', () => {
     setPicking(root, ctx, !state.picking);
@@ -188,12 +230,130 @@ export async function renderMail(root, ctx) {
 
   renderReaderPlaceholder(root);
   root.querySelector('#mb-list').innerHTML = `<div class="mb-skeleton"></div><div class="mb-skeleton"></div><div class="mb-skeleton"></div>`;
+  await loadSharedMailboxes(root, ctx);
   await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
   const rawPreset = sessionStorage.getItem('im_compose_preset');
   if (rawPreset) {
     sessionStorage.removeItem('im_compose_preset');
     try { openCompose(root, ctx, JSON.parse(rawPreset)); } catch { /* 忽略损坏的预填数据 */ }
   }
+}
+
+/* ---------------- 共享邮箱切换 ---------------- */
+async function loadSharedMailboxes(root, ctx) {
+  let data = { actor: '', items: [] };
+  try {
+    data = await ctx.api('/shared-mailboxes/mine');
+  } catch { /* 共享邮箱列表读取失败不阻断个人邮箱使用 */ }
+  state.actor = data.actor || '';
+  state.sharedList = data.items || [];
+  if (state.shared && !state.sharedList.some((x) => x.address === state.shared)) {
+    state.shared = '';
+    sessionStorage.removeItem('im_shared_mb');
+  }
+  const cur = sharedCurrent();
+  state.sharedRole = cur ? cur.role : 'owner';
+  renderSwitcher(root, ctx);
+  applySharedChrome(root, ctx);
+}
+
+function renderSwitcher(root, ctx) {
+  const sel = root.querySelector('#mb-switch');
+  if (!sel) return;
+  const ownLabel = `${state.actor || '我的邮箱'} · 我的邮箱`;
+  sel.innerHTML = `<option value="">${esc(ownLabel)}</option>` + state.sharedList.map((m) =>
+    `<option value="${esc(m.address)}" ${m.address === state.shared ? 'selected' : ''}>${esc(m.address)}${m.display_name ? ' · ' + esc(m.display_name) : ''}（${SHARED_ROLE_LABEL[m.role] || esc(m.role)}）</option>`).join('');
+  sel.onchange = () => switchMailbox(root, ctx, sel.value);
+}
+
+function switchMailbox(root, ctx, addr) {
+  if (addr === state.shared) return;
+  closeCompose();
+  state.shared = addr;
+  if (addr) sessionStorage.setItem('im_shared_mb', addr);
+  else sessionStorage.removeItem('im_shared_mb');
+  const cur = sharedCurrent();
+  state.sharedRole = cur ? cur.role : 'owner';
+  state.mailbox = 'inbox';
+  sessionStorage.setItem('im_mailbox', 'inbox');
+  state.query = '';
+  state.messages = [];
+  state.total = 0;
+  state.selected = null;
+  state.detail = null;
+  state.threadItems = [];
+  state.picking = false;
+  state.picked.clear();
+  const search = root.querySelector('#m-search');
+  if (search) search.value = '';
+  applySharedChrome(root, ctx);
+  renderReaderPlaceholder(root);
+  root.querySelector('#ml-list').innerHTML = `<div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div>`;
+  loadFolders(root, ctx);
+  loadList(root, ctx);
+}
+
+function applySharedChrome(root, ctx) {
+  const note = root.querySelector('#mb-shared-note');
+  const composeBtn = root.querySelector('#m-compose');
+  const pickBtn = root.querySelector('#m-pick');
+  const foot = root.querySelector('.mb-foot');
+  const cur = sharedCurrent();
+  if (!state.shared) {
+    if (note) { note.hidden = true; note.innerHTML = ''; }
+    if (composeBtn) composeBtn.hidden = false;
+    if (pickBtn) pickBtn.hidden = false;
+    if (foot) foot.textContent = '邮件由网关会话代为收发';
+    return;
+  }
+  const role = state.sharedRole;
+  if (composeBtn) composeBtn.hidden = !canCompose();
+  if (pickBtn) pickBtn.hidden = !canWrite();
+  if (foot) foot.textContent = `共享邮箱 · 操作人：${state.actor || '当前用户'}`;
+  if (!note) return;
+  note.hidden = false;
+  note.innerHTML = `
+    <div class="mb-shared-title">
+      <b>${esc(cur?.display_name || state.shared)}</b>
+      <span class="role-tag role-${esc(role)}">${SHARED_ROLE_LABEL[role] || ''}</span>
+    </div>
+    <div class="mb-shared-desc">${esc(SHARED_ROLE_HINT[role] || '')}</div>
+    <button class="btn tiny" id="mb-audit-btn" type="button">查看发送记录</button>`;
+  note.querySelector('#mb-audit-btn')?.addEventListener('click', () => sharedAuditModal(root, ctx, state.shared));
+}
+
+function sharedAuditModal(root, ctx, address) {
+  const old = document.querySelector('.sm-audit-mask');
+  if (old) old.remove();
+  const mask = document.createElement('div');
+  mask.className = 'sm-audit-mask';
+  mask.innerHTML = `<div class="sm-audit-dialog" role="dialog" aria-label="共享邮箱发送记录">
+    <div class="sm-audit-head">
+      <h3>发送记录 · ${esc(address)}</h3>
+      <button class="compose-x" id="sm-audit-x" aria-label="关闭">${ICON.close}</button>
+    </div>
+    <div class="sm-audit-body" id="sm-audit-list"><div class="ml-skeleton"></div><div class="ml-skeleton"></div></div>
+  </div>`;
+  document.body.appendChild(mask);
+  const close = () => mask.remove();
+  mask.addEventListener('mousedown', (e) => { if (e.target === mask) close(); });
+  mask.querySelector('#sm-audit-x').addEventListener('click', close);
+  ctx.api(`/shared-mailboxes/${encodeURIComponent(address)}/audit`).then((data) => {
+    const body = mask.querySelector('#sm-audit-list');
+    if (!body) return;
+    if (!data.items?.length) {
+      body.innerHTML = `<div class="ml-empty"><b>暂无发送记录</b><span>成员以该共享邮箱发出邮件后会显示在这里</span></div>`;
+      return;
+    }
+    body.innerHTML = data.items.map((e) => `
+      <div class="sm-audit-item">
+        <div class="sm-audit-row"><b>${esc(e.actor)}</b><time>${esc(fmtFullTime(e.at))}</time></div>
+        <div class="sm-audit-detail">${esc(e.detail || '')}</div>
+      </div>`).join('');
+  }).catch((e) => {
+    const body = mask.querySelector('#sm-audit-list');
+    if (body) body.innerHTML = `<div class="ml-empty"><b>读取发送记录失败</b><span>${esc(e.message)}</span></div>`;
+  });
 }
 
 async function refresh(root, ctx) {
@@ -205,7 +365,7 @@ async function refresh(root, ctx) {
 async function loadFolders(root, ctx) {
   let data;
   try {
-    data = await ctx.api('/mail/mailboxes');
+    data = await mailApi(ctx, '/mail/mailboxes');
   } catch (e) {
     root.querySelector('#mb-list').innerHTML =
       `<div class="mb-err">邮箱列表读取失败<br><em>${esc(e.message)}</em></div>`;
@@ -261,7 +421,7 @@ async function loadList(root, ctx) {
     const p = new URLSearchParams({ mailbox: state.mailbox, limit: '50' });
     if (state.query) p.set('q', state.query);
     if (state.collapsed) p.set('collapse', '1');
-    data = await ctx.api('/mail/messages?' + p.toString());
+    data = await mailApi(ctx, '/mail/messages?' + p.toString());
   } catch (e) {
     state.loading = false;
     if (e.code === 'SESSION_STALE' || e.status === 401) {
@@ -300,6 +460,8 @@ function renderList(root, ctx) {
         ? `<span class="ml-thread" title="会话内共 ${m.thread_count} 封邮件">${m.thread_count}</span>` : '';
       const att = m.has_attachment ? `<span class="ml-att">${ICON.paperclip}</span>` : '';
       const star = m.flagged ? `<span class="ml-star on">${ICON.starOn}</span>` : '';
+      const proxy = (m.sender || []).length
+        ? `<span class="ml-proxy" title="代发人：${esc(m.sender[0].email || '')}">代发</span>` : '';
       const chk = state.picking
         ? `<input type="checkbox" class="ml-chk" ${state.picked.has(m.id) ? 'checked' : ''} aria-label="选择该邮件">`
         : '';
@@ -307,7 +469,7 @@ function renderList(root, ctx) {
         ${chk}
         <span class="ml-av" style="background:${toneOf(who)}">${esc(initialOf(who))}</span>
         <span class="ml-main">
-          <span class="ml-row1"><b class="ml-from">${esc(who)}</b>${thread}<time>${esc(fmtListTime(m.received_at))}</time></span>
+          <span class="ml-row1"><b class="ml-from">${esc(who)}</b>${proxy}${thread}<time>${esc(fmtListTime(m.received_at))}</time></span>
           <span class="ml-subj">${esc(subject)}</span>
           <span class="ml-prev">${esc(m.preview || '')}</span>
         </span>
@@ -354,7 +516,7 @@ async function loadMore(root, ctx) {
   if (state.collapsed) p.set('collapse', '1');
   let data;
   try {
-    data = await ctx.api('/mail/messages?' + p.toString());
+    data = await mailApi(ctx, '/mail/messages?' + p.toString());
   } catch (e) {
     ctx.toast(e.message, 'err');
     renderList(root, ctx);
@@ -413,7 +575,7 @@ async function runBatch(root, ctx, action) {
   if (!ids.length) return;
   if (action === 'trash' && !window.confirm(`确定删除选中的 ${ids.length} 封邮件？`)) return;
   try {
-    const r = await ctx.api('/mail/batch', { method: 'POST', body: JSON.stringify({ ids, action }) });
+    const r = await mailApi(ctx, '/mail/batch', { method: 'POST', body: JSON.stringify({ ids, action }) });
     ctx.toast(action === 'trash' ? `已删除 ${r.count} 封邮件` : `已将 ${r.count} 封邮件标为已读`);
     if (action === 'trash' && state.selected && ids.includes(state.selected)) {
       state.selected = null; state.detail = null;
@@ -456,7 +618,7 @@ async function openMessage(root, ctx, id, { quiet = false } = {}) {
   if (!quiet) renderReaderLoading(root);
   let d;
   try {
-    d = await ctx.api('/mail/messages/' + encodeURIComponent(id));
+    d = await mailApi(ctx, '/mail/messages/' + encodeURIComponent(id));
   } catch (e) {
     root.querySelector('#mr-pane').innerHTML =
       `<div class="mr-empty"><b>邮件读取失败</b><span>${esc(e.message)}</span></div>`;
@@ -466,7 +628,7 @@ async function openMessage(root, ctx, id, { quiet = false } = {}) {
   let thread = [];
   if (d.thread_id) {
     try {
-      const t = await ctx.api('/mail/threads/' + encodeURIComponent(d.thread_id));
+      const t = await mailApi(ctx, '/mail/threads/' + encodeURIComponent(d.thread_id));
       thread = t.items || [];
     } catch { /* 会话信息读取失败不阻断阅读 */ }
   }
@@ -475,8 +637,8 @@ async function openMessage(root, ctx, id, { quiet = false } = {}) {
   state.threadItems = thread;
   renderReader(root, ctx, d, thread);
 
-  // 打开未读邮件即标记已读，并同步列表与文件夹角标
-  if (d.unread) {
+  // 打开未读邮件即标记已读，并同步列表与文件夹角标；共享邮箱只读/可回复角色不修改邮件状态
+  if (d.unread && canWrite()) {
     d.unread = false;
     const m = state.messages.find((x) => x.id === id);
     if (m) m.unread = false;
@@ -487,7 +649,7 @@ async function openMessage(root, ctx, id, { quiet = false } = {}) {
       if (dot) dot.remove();
     }
     try {
-      await ctx.api('/mail/messages/' + encodeURIComponent(id), {
+      await mailApi(ctx, '/mail/messages/' + encodeURIComponent(id), {
         method: 'PATCH', body: JSON.stringify({ seen: true }),
       });
       loadFolders(root, ctx);
@@ -525,7 +687,8 @@ function renderReader(root, ctx, d, thread = []) {
         const nm = esc(a.name || '附件');
         const sz = `<em>${esc(fmtSize(a.size))}</em>`;
         if (!a.blob_id) return `<span class="mr-att">${ICON.paperclip}<span>${nm}</span>${sz}</span>`;
-        const href = `/api/v1/mail/attachments/${encodeURIComponent(a.blob_id)}?name=${encodeURIComponent(a.name || '附件')}&type=${encodeURIComponent(a.type || '')}`;
+        let href = `/api/v1/mail/attachments/${encodeURIComponent(a.blob_id)}?name=${encodeURIComponent(a.name || '附件')}&type=${encodeURIComponent(a.type || '')}`;
+        if (state.shared) href += `&mb=${encodeURIComponent(state.shared)}`;
         return `<a class="mr-att" href="${href}" download="${nm}" title="下载附件">${ICON.paperclip}<span>${nm}</span>${sz}</a>`;
       }).join('')}</div>`
     : '';
@@ -538,17 +701,21 @@ function renderReader(root, ctx, d, thread = []) {
     bodyHtml = `<pre class="mr-text">${esc(d.text_body || '（邮件没有正文）')}</pre>`;
   }
 
+  const canReply = canCompose();
+  const canEdit = canWrite();
+  const proxyAddr = (d.sender || [])[0];
   pane.innerHTML = `
     <div class="mr-toolbar">
       <div class="mr-actions">
-        <button class="btn tiny" id="mr-reply">${ICON.reply}<span>回复</span></button>
-        <button class="btn tiny" id="mr-forward">${ICON.forward}<span>转发</span></button>
-        ${d.draft ? `<button class="btn tiny" id="mr-edit">${ICON.edit}<span>继续编辑</span></button>` : ''}
+        ${canReply ? `<button class="btn tiny" id="mr-reply">${ICON.reply}<span>回复</span></button>
+        <button class="btn tiny" id="mr-forward">${ICON.forward}<span>转发</span></button>` : ''}
+        ${d.draft && canEdit ? `<button class="btn tiny" id="mr-edit">${ICON.edit}<span>继续编辑</span></button>` : ''}
+        ${!canReply ? '<span class="mr-readonly-tip">只读权限 · 不可回复</span>' : ''}
       </div>
       <div class="mr-actions">
-        <button class="btn tiny" id="mr-star" title="${d.flagged ? '取消星标' : '加星标'}">${d.flagged ? ICON.starOn : ICON.star}</button>
+        ${canEdit ? `<button class="btn tiny" id="mr-star" title="${d.flagged ? '取消星标' : '加星标'}">${d.flagged ? ICON.starOn : ICON.star}</button>
         <button class="btn tiny" id="mr-unread" title="标记为未读">${ICON.mailOpen}</button>
-        <button class="btn tiny danger" id="mr-delete" title="删除">${ICON.trash}</button>
+        <button class="btn tiny danger" id="mr-delete" title="删除">${ICON.trash}</button>` : ''}
       </div>
     </div>
     <div class="mr-scroll">
@@ -559,6 +726,7 @@ function renderReader(root, ctx, d, thread = []) {
           <span class="ml-av big" style="background:${toneOf(who)}">${esc(initialOf(who))}</span>
           <div class="mr-meta">
             <div class="mr-from"><b>${esc(who)}</b><span>&lt;${esc(from.email || '')}&gt;</span></div>
+            ${proxyAddr ? `<div class="mr-to mr-proxy-line">代发人：<b>${esc(proxyAddr.name || proxyAddr.email || '')}</b>${proxyAddr.email ? ` <span>&lt;${esc(proxyAddr.email)}&gt;</span>` : ''}</div>` : ''}
             <div class="mr-to">收件人：${esc(addressLine(d.to) || '—')}</div>
             ${(d.cc || []).length ? `<div class="mr-to">抄送：${esc(addressLine(d.cc))}</div>` : ''}
           </div>
@@ -574,13 +742,14 @@ function renderReader(root, ctx, d, thread = []) {
       if (btn.dataset.id !== d.id) openMessage(root, ctx, btn.dataset.id);
     });
   });
-  pane.querySelector('#mr-reply').addEventListener('click', () => openCompose(root, ctx, {
+  pane.querySelector('#mr-reply')?.addEventListener('click', () => openCompose(root, ctx, {
     to: from.email || '',
     subject: /^re:/i.test(d.subject || '') ? d.subject : `Re: ${d.subject || ''}`,
     quote: `\n\n—— 原邮件 ——\n发件人：${who} <${from.email || ''}>\n时间：${fmtFullTime(d.received_at)}\n\n${d.text_body || ''}`,
+    replyTo: state.shared ? d.id : '',
   }));
   if (d.draft) {
-    pane.querySelector('#mr-edit').addEventListener('click', () => openCompose(root, ctx, {
+    pane.querySelector('#mr-edit')?.addEventListener('click', () => openCompose(root, ctx, {
       draftId: d.id,
       to: (d.to || []).map((a) => a.email).join(', '),
       cc: (d.cc || []).map((a) => a.email).join(', '),
@@ -589,14 +758,15 @@ function renderReader(root, ctx, d, thread = []) {
       attachments: d.attachments || [],
     }));
   }
-  pane.querySelector('#mr-forward').addEventListener('click', () => openCompose(root, ctx, {
+  pane.querySelector('#mr-forward')?.addEventListener('click', () => openCompose(root, ctx, {
     subject: /^fwd?:/i.test(d.subject || '') ? d.subject : `Fwd: ${d.subject || ''}`,
     quote: `\n\n—— 转发的邮件 ——\n发件人：${who} <${from.email || ''}>\n收件人：${addressLine(d.to)}\n时间：${fmtFullTime(d.received_at)}\n主题：${d.subject || ''}\n\n${d.text_body || ''}`,
+    replyTo: state.shared ? d.id : '',
   }));
-  pane.querySelector('#mr-star').addEventListener('click', async () => {
+  pane.querySelector('#mr-star')?.addEventListener('click', async () => {
     const flagged = !d.flagged;
     try {
-      await ctx.api('/mail/messages/' + encodeURIComponent(d.id), {
+      await mailApi(ctx, '/mail/messages/' + encodeURIComponent(d.id), {
         method: 'PATCH', body: JSON.stringify({ flagged }),
       });
       d.flagged = flagged;
@@ -612,9 +782,9 @@ function renderReader(root, ctx, d, thread = []) {
       ctx.toast(flagged ? '已加星标' : '已取消星标');
     } catch (e) { ctx.toast(e.message, 'bad'); }
   });
-  pane.querySelector('#mr-unread').addEventListener('click', async () => {
+  pane.querySelector('#mr-unread')?.addEventListener('click', async () => {
     try {
-      await ctx.api('/mail/messages/' + encodeURIComponent(d.id), {
+      await mailApi(ctx, '/mail/messages/' + encodeURIComponent(d.id), {
         method: 'PATCH', body: JSON.stringify({ seen: false }),
       });
       ctx.toast('已标记为未读');
@@ -624,9 +794,9 @@ function renderReader(root, ctx, d, thread = []) {
       renderReaderPlaceholder(root);
     } catch (e) { ctx.toast(e.message, 'bad'); }
   });
-  pane.querySelector('#mr-delete').addEventListener('click', async () => {
+  pane.querySelector('#mr-delete')?.addEventListener('click', async () => {
     try {
-      await ctx.api('/mail/messages/' + encodeURIComponent(d.id), { method: 'DELETE' });
+      await mailApi(ctx, '/mail/messages/' + encodeURIComponent(d.id), { method: 'DELETE' });
       ctx.toast('已移入已删除');
       await loadFolders(root, ctx);
       if (state.mailbox !== 'trash') await loadList(root, ctx);
@@ -648,7 +818,8 @@ async function uploadAttachment(file) {
   fd.append('file', file, file.name);
   let res;
   try {
-    res = await fetch('/api/v1/mail/attachments', { method: 'POST', body: fd });
+    const upUrl = '/api/v1/mail/attachments' + (state.shared ? '?mb=' + encodeURIComponent(state.shared) : '');
+    res = await fetch(upUrl, { method: 'POST', body: fd });
   } catch {
     throw new Error('网络异常，附件上传失败');
   }
@@ -666,6 +837,10 @@ async function uploadAttachment(file) {
 function openCompose(root, ctx, preset = {}) {
   if (composeCtl) composeCtl.abort();
   else closeCompose();
+  const composeShared = state.shared;
+  const composeRole = state.sharedRole;
+  const composeActor = state.actor;
+  const replyTo = composeShared && preset.replyTo ? String(preset.replyTo) : '';
 
   const mask = document.createElement('div');
   mask.className = 'compose-mask';
@@ -673,9 +848,12 @@ function openCompose(root, ctx, preset = {}) {
   mask.innerHTML = `
     <div class="compose" role="dialog" aria-label="写信">
       <div class="compose-head">
-        <h3>写信</h3>
+        <h3>${composeShared ? (replyTo ? '回复 · 代发' : '写信 · 代发') : '写信'}</h3>
         <button class="compose-x" id="c-close" aria-label="关闭">${ICON.close}</button>
       </div>
+      ${composeShared ? `<div class="compose-proxy">
+        将以共享邮箱 <b>${esc(composeShared)}</b> 名义发出，Sender 显示实际操作人 <b>${esc(composeActor || '当前用户')}</b>${composeRole === 'reply' ? '（当前权限仅支持回复/转发已有邮件）' : ''}
+      </div>` : ''}
       <div class="compose-fields">
         <div class="cf"><label for="c-to">收件人</label>
           <input id="c-to" type="text" placeholder="name@example.com，多人用逗号分隔" value="${esc(preset.to || '')}" autocomplete="off">
@@ -762,9 +940,9 @@ function openCompose(root, ctx, preset = {}) {
     try {
       let r;
       if (draftId) {
-        r = await ctx.api('/mail/drafts/' + encodeURIComponent(draftId), { method: 'PUT', body: JSON.stringify(p) });
+        r = await mailApi(ctx, '/mail/drafts/' + encodeURIComponent(draftId), { method: 'PUT', body: JSON.stringify(p) });
       } else {
-        r = await ctx.api('/mail/drafts', { method: 'POST', body: JSON.stringify(p) });
+        r = await mailApi(ctx, '/mail/drafts', { method: 'POST', body: JSON.stringify(p) });
         draftId = r.id;
       }
       setStatus(`草稿已保存 ${clock(r.saved_at || Math.floor(Date.now() / 1000))}`);
@@ -860,9 +1038,9 @@ function openCompose(root, ctx, preset = {}) {
     clearTimeout(timer);
     try {
       await enqueueSave(); // 先把最新内容落到草稿，保证 draftId 可用
-      await ctx.api('/mail/send', {
+      await mailApi(ctx, '/mail/send', {
         method: 'POST',
-        body: JSON.stringify({ ...p, draft_id: draftId || '' }),
+        body: JSON.stringify({ ...p, draft_id: draftId || '', ...(replyTo ? { reply_to: replyTo } : {}) }),
       });
       closed = true;
       mask.remove();

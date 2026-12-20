@@ -41,7 +41,23 @@ func (s *Server) handleMailingListList(w http.ResponseWriter, r *http.Request, a
 		apiError(w, err)
 		return
 	}
+	for i := range items {
+		if dept, ok := s.departmentByGroupAddress(items[i].Address); ok {
+			items[i].Dynamic = true
+			items[i].Department = dept.Name
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
+}
+
+// rejectDepartmentManagedList 阻止通过邮件列表接口手工修改/删除部门动态组。
+func (s *Server) rejectDepartmentManagedList(w http.ResponseWriter, address string) bool {
+	if dept, ok := s.departmentByGroupAddress(address); ok {
+		writeErr(w, http.StatusConflict, "DEPARTMENT_MANAGED",
+			"该邮件列表由部门「"+dept.Name+"」的动态组自动托管，请在部门管理中调整成员或动态组地址")
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleMailingListCreate(w http.ResponseWriter, r *http.Request, actor string) {
@@ -52,6 +68,10 @@ func (s *Server) handleMailingListCreate(w http.ResponseWriter, r *http.Request,
 	addr, err := validate.Address(in.Address)
 	if err != nil {
 		apiError(w, err)
+		return
+	}
+	if _, ok := s.departmentByGroupAddress(addr); ok {
+		writeErr(w, http.StatusConflict, "DEPARTMENT_MANAGED", "该地址已被部门动态组占用，请先在部门管理中调整")
 		return
 	}
 	at := strings.LastIndex(addr, "@")
@@ -88,6 +108,16 @@ func (s *Server) handleMailingListUpdate(w http.ResponseWriter, r *http.Request,
 		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少邮件列表标识")
 		return
 	}
+	if lists, err := s.admin.ListMailingLists(r.Context()); err == nil {
+		for _, l := range lists {
+			if l.ID == id {
+				if s.rejectDepartmentManagedList(w, l.Address) {
+					return
+				}
+				break
+			}
+		}
+	}
 	var in mailingListReq
 	if !decodeJSON(w, r, &in) {
 		return
@@ -118,6 +148,16 @@ func (s *Server) handleMailingListDelete(w http.ResponseWriter, r *http.Request,
 	if !validRemoteID(id) {
 		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少邮件列表标识")
 		return
+	}
+	if lists, err := s.admin.ListMailingLists(r.Context()); err == nil {
+		for _, l := range lists {
+			if l.ID == id {
+				if s.rejectDepartmentManagedList(w, l.Address) {
+					return
+				}
+				break
+			}
+		}
 	}
 	if err := s.admin.DestroyMailingList(r.Context(), id); err != nil {
 		apiError(w, err)

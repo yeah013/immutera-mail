@@ -136,6 +136,13 @@ func (s *Server) handleResync(w http.ResponseWriter, r *http.Request, actor stri
 		_, _ = s.registry.UpsertAccount(cur)
 	}
 
+	// 账号状态修复后再刷新部门动态组，确保新同步的账号及时进组。
+	for _, d := range s.registry.ListDepartments() {
+		if d.GroupAddress != "" {
+			s.syncDepartmentBestEffort(ctx, d.Name)
+		}
+	}
+
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "sync.retry", Target: "all", Result: "ok",
 		Detail: "repaired=" + strconv.Itoa(repaired) + " failed=" + strconv.Itoa(failed),

@@ -20,20 +20,80 @@ import (
 	"gitee.com/l-zhiyuan/immutera-mail/internal/validate"
 )
 
+// mailAccess 是一次邮件请求的访问上下文：可能是自己的邮箱，也可能是被委派的共享邮箱。
+type mailAccess struct {
+	svc     *jmap.MailService
+	shared  bool
+	role    string // owner / readonly / reply / send
+	mailbox string // 实际访问的邮箱地址
+}
+
+func (a *mailAccess) canWrite() bool {
+	return !a.shared || a.role == "send"
+}
+
+func (a *mailAccess) canCompose() bool {
+	return !a.shared || a.role == "reply" || a.role == "send"
+}
+
+func (a *mailAccess) requireWrite(w http.ResponseWriter) bool {
+	if a.canWrite() {
+		return true
+	}
+	writeErr(w, http.StatusForbidden, "SHARED_READONLY", "当前共享邮箱为只读/可回复权限，不能修改邮件或删除邮件")
+	return false
+}
+
+func (a *mailAccess) requireCompose(w http.ResponseWriter) bool {
+	if a.canCompose() {
+		return true
+	}
+	writeErr(w, http.StatusForbidden, "SHARED_READONLY", "当前共享邮箱为只读权限，不能写信、回复或上传附件")
+	return false
+}
+
 // openMailbox 取出当前会话的邮箱口令并构造用户侧 JMAP 客户端。
-// 口令缺失说明会话来自重启前或已过期，要求重新登录。
-func (s *Server) openMailbox(w http.ResponseWriter, r *http.Request, actor string) (*jmap.MailService, bool) {
-	pwd, ok := s.creds.Get(actor)
+// 带查询参数 mb=<共享邮箱地址> 时，改为以共享账号凭据访问引擎，并校验当前用户的委派角色。
+func (s *Server) openMailbox(w http.ResponseWriter, r *http.Request, actor string) (*mailAccess, bool) {
+	mb := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mb")))
+	if mb == "" || mb == strings.ToLower(strings.TrimSpace(actor)) {
+		pwd, ok := s.creds.Get(actor)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "SESSION_STALE", "会话凭据已失效，请重新登录")
+			return nil, false
+		}
+		svc, err := jmap.NewMailService(r.Context(), s.cfg.EngineURL, actor, pwd)
+		if err != nil {
+			apiError(w, err)
+			return nil, false
+		}
+		return &mailAccess{svc: svc, shared: false, role: "owner", mailbox: strings.ToLower(strings.TrimSpace(actor))}, true
+	}
+	smb, ok := s.registry.GetSharedMailbox(mb)
 	if !ok {
-		writeErr(w, http.StatusUnauthorized, "SESSION_STALE", "会话凭据已失效，请重新登录")
+		writeErr(w, http.StatusNotFound, "SHARED_NOT_FOUND", "共享邮箱不存在")
 		return nil, false
 	}
-	svc, err := jmap.NewMailService(r.Context(), s.cfg.EngineURL, actor, pwd)
+	role, ok := s.registry.SharedRole(mb, actor)
+	if !ok {
+		writeErr(w, http.StatusForbidden, "SHARED_FORBIDDEN", "你未被委派访问该共享邮箱")
+		return nil, false
+	}
+	if strings.TrimSpace(smb.Secret) == "" {
+		writeErr(w, http.StatusInternalServerError, "SHARED_SECRET_MISSING", "共享邮箱凭据缺失，请联系管理员重建")
+		return nil, false
+	}
+	pwd, err := s.decryptSecret(smb.Secret)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "SHARED_SECRET_INVALID", "共享邮箱凭据无法解密，请联系管理员重置")
+		return nil, false
+	}
+	svc, err := jmap.NewMailService(r.Context(), s.cfg.EngineURL, mb, pwd)
 	if err != nil {
 		apiError(w, err)
 		return nil, false
 	}
-	return svc, true
+	return &mailAccess{svc: svc, shared: true, role: role, mailbox: mb}, true
 }
 
 // resolveMailbox 把角色（inbox/sent/...）或 id 解析为邮箱对象。
@@ -63,24 +123,28 @@ func resolveMailbox(boxes []jmap.Mailbox, ref string) *jmap.Mailbox {
 
 // handleMailMailboxes 返回当前用户的邮箱文件夹列表。
 func (s *Server) handleMailMailboxes(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	boxes, err := svc.Mailboxes(r.Context())
 	if err != nil {
 		apiError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": boxes, "account": actor})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": boxes, "account": acc.mailbox, "shared": acc.shared, "role": acc.role,
+	})
 }
 
 // handleMailList 返回指定邮箱的邮件摘要列表，支持关键词过滤与分页。
 func (s *Server) handleMailList(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	q := r.URL.Query()
 	ref := strings.TrimSpace(q.Get("mailbox"))
 	if ref == "" {
@@ -141,10 +205,11 @@ func (s *Server) handleMailList(w http.ResponseWriter, r *http.Request, actor st
 
 // handleMailDetail 返回单封邮件的正文与附件清单。
 func (s *Server) handleMailDetail(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少邮件标识")
@@ -160,10 +225,11 @@ func (s *Server) handleMailDetail(w http.ResponseWriter, r *http.Request, actor 
 
 // handleMailThread 返回同一会话线程下的全部邮件摘要。
 func (s *Server) handleMailThread(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	id := strings.TrimSpace(r.PathValue("id"))
 	if !validRemoteID(id) {
 		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少会话标识")
@@ -185,8 +251,12 @@ type mailPatchReq struct {
 
 // handleMailPatch 修改单封邮件的已读、星标或所在邮箱。
 func (s *Server) handleMailPatch(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
+		return
+	}
+	svc := acc.svc
+	if !acc.requireWrite(w) {
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -235,8 +305,12 @@ func (s *Server) handleMailPatch(w http.ResponseWriter, r *http.Request, actor s
 
 // handleMailDelete 把邮件移入回收站；没有回收站时彻底删除。
 func (s *Server) handleMailDelete(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
+		return
+	}
+	svc := acc.svc
+	if !acc.requireWrite(w) {
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -272,10 +346,11 @@ func (s *Server) handleMailDelete(w http.ResponseWriter, r *http.Request, actor 
 // 浏览器凭会话 Cookie 访问，网关以当前用户凭据向引擎取回内容后转发；
 // 响应头由网关重写（固定附件下载与防嗅探头），不原样透传引擎头部。
 func (s *Server) handleMailAttachment(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	blobID := strings.TrimSpace(r.PathValue("blobId"))
 	if blobID == "" || strings.ContainsAny(blobID, "/\r\n") {
 		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少附件标识")
@@ -385,8 +460,12 @@ func toJMAPAttachments(in []mailAttachmentIn) ([]jmap.Attachment, error) {
 // handleMailUpload 接收浏览器选中的附件并转存到引擎临时区，返回可被发信引用的 blob 描述。
 // 表单字段名固定为 file；单文件上限 10 MB。
 func (s *Server) handleMailUpload(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
+		return
+	}
+	svc := acc.svc
+	if !acc.requireCompose(w) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+(64<<10))
@@ -492,8 +571,12 @@ func validMailID(id string) bool {
 
 // handleDraftCreate 新建草稿，返回草稿标识供后续自动保存与发信复用。
 func (s *Server) handleDraftCreate(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
+		return
+	}
+	svc := acc.svc
+	if !acc.requireCompose(w) {
 		return
 	}
 	var in mailDraftReq
@@ -515,8 +598,12 @@ func (s *Server) handleDraftCreate(w http.ResponseWriter, r *http.Request, actor
 
 // handleDraftUpdate 覆盖已有草稿的内容，供自动保存反复调用。
 func (s *Server) handleDraftUpdate(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
+		return
+	}
+	svc := acc.svc
+	if !acc.requireCompose(w) {
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -543,8 +630,12 @@ func (s *Server) handleDraftUpdate(w http.ResponseWriter, r *http.Request, actor
 
 // handleDraftDelete 丢弃草稿。
 func (s *Server) handleDraftDelete(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
+		return
+	}
+	svc := acc.svc
+	if !acc.requireCompose(w) {
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -567,8 +658,12 @@ type mailBatchReq struct {
 // handleMailBatch 对多封邮件执行同一动作：一次请求、一次引擎调用，避免逐封往返。
 // 支持 mark_read / mark_unread / flag / unflag / trash。
 func (s *Server) handleMailBatch(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
+		return
+	}
+	svc := acc.svc
+	if !acc.requireWrite(w) {
 		return
 	}
 	var in mailBatchReq
@@ -643,6 +738,7 @@ type mailSendReq struct {
 	Subject     string             `json:"subject"`
 	Text        string             `json:"text"`
 	DraftID     string             `json:"draft_id"`
+	ReplyTo     string             `json:"reply_to"`
 	Attachments []mailAttachmentIn `json:"attachments"`
 }
 
@@ -663,16 +759,45 @@ func splitAddrs(list []string) []string {
 
 // handleMailSend 以当前用户身份发信。
 func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	var in mailSendReq
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "BAD_JSON", "请求体格式不正确")
 		return
+	}
+
+	replyTo := strings.TrimSpace(in.ReplyTo)
+	if acc.shared {
+		switch acc.role {
+		case "readonly":
+			writeErr(w, http.StatusForbidden, "SHARED_READONLY", "当前共享邮箱为只读权限，不能发信")
+			return
+		case "reply":
+			if replyTo == "" {
+				writeErr(w, http.StatusForbidden, "SHARED_REPLY_ONLY", "当前共享邮箱仅支持回复/转发已有邮件，不能新建邮件")
+				return
+			}
+		}
+		if replyTo != "" {
+			if !validMailID(replyTo) {
+				writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "原邮件标识不合法")
+				return
+			}
+			if _, err := svc.GetDetail(r.Context(), replyTo); err != nil {
+				if errors.Is(err, jmap.ErrNotFoundOnEngine) {
+					writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "回复的原邮件不在该共享邮箱中")
+					return
+				}
+				apiError(w, err)
+				return
+			}
+		}
 	}
 
 	out := jmap.Outgoing{Subject: strings.TrimSpace(in.Subject), Text: in.Text}
@@ -761,6 +886,11 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		reserved = true
 	}
 
+	// 共享邮箱代发：From 保持共享邮箱地址，Sender 与自定义头记录实际操作人。
+	if acc.shared {
+		out.Sender = actor
+		out.SharedActor = actor
+	}
 	draftID, err := svc.Send(r.Context(), out)
 	if err != nil {
 		if reserved {
@@ -769,10 +899,21 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		apiError(w, err)
 		return
 	}
-	s.registry.AppendAudit(store.Audit{
-		Actor: actor, Action: "mail.send", Target: strings.Join(out.To, ","),
-		Result: "ok", Detail: out.Subject,
-	})
+	if acc.shared {
+		detail := "发件人=" + acc.mailbox + "；主题=" + out.Subject + "；收件人=" + strings.Join(out.To, ",")
+		if replyTo != "" {
+			detail += "；回复原邮件=" + replyTo
+		}
+		s.registry.AppendAudit(store.Audit{
+			Actor: actor, Action: "shared_mail.send", Target: acc.mailbox,
+			Result: "ok", Detail: detail,
+		})
+	} else {
+		s.registry.AppendAudit(store.Audit{
+			Actor: actor, Action: "mail.send", Target: strings.Join(out.To, ","),
+			Result: "ok", Detail: out.Subject,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": draftID})
 }
 

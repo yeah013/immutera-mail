@@ -60,10 +60,38 @@ type Account struct {
 	MaxRecipients  int       `json:"max_recipients,omitempty"`   // 单封收件人上限，0 为默认 100
 	ForwardTo      string    `json:"forward_to,omitempty"`       // 离职交接的接手人
 	ForwardRuleID  string    `json:"forward_rule_id,omitempty"`  // 引擎侧转发规则 id
+	Department     string    `json:"department,omitempty"`       // 所属部门（用于动态邮件组）
 	State          SyncState `json:"sync_state"`
 	LastError      string    `json:"last_error,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// SharedMember 是共享邮箱的一名委派成员，Role 为 readonly / reply / send。
+type SharedMember struct {
+	Address string `json:"address"`
+	Role    string `json:"role"`
+}
+
+// SharedMailbox 是共享邮箱登记项。它是引擎里的独立账号，密码密文只保存在网关侧，
+// 成员通过网关代理访问并按角色获得只读 / 可回复 / 可代发权限。
+type SharedMailbox struct {
+	Address     string         `json:"address"`
+	DisplayName string         `json:"display_name"`
+	Description string         `json:"description,omitempty"`
+	Secret      string         `json:"secret,omitempty"` // AES-GCM 加密后的引擎密码，API 层绝不返回
+	Members     []SharedMember `json:"members,omitempty"`
+	CreatedAt   time.Time      `json:"created_at"`
+	UpdatedAt   time.Time      `json:"updated_at"`
+}
+
+// Department 是部门登记项；GroupAddress 非空时对应引擎里由网关托管的动态邮件列表。
+type Department struct {
+	Name         string    `json:"name"`
+	Description  string    `json:"description,omitempty"`
+	GroupAddress string    `json:"group_address,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // Audit 是一条操作留痕，用于界面展示与事后追责。
@@ -84,22 +112,26 @@ type sendCounter struct {
 // Registry 是并发安全的登记簿；配置了状态文件时，域名、账号与留痕会
 // 原子写入磁盘并在重启后恢复，避免每次重启控制面都丢失登记信息。
 type Registry struct {
-	mu            sync.RWMutex
-	domains       map[string]*Domain
-	accounts      map[string]*Account
-	audit         []Audit
-	auditMax      int
-	path          string
-	revokedBefore map[string]int64       // address -> 早于该 unix 秒签发的会话一律失效
-	sendCounts    map[string]sendCounter // address -> 当日外发计数（按北京时间）
+	mu              sync.RWMutex
+	domains         map[string]*Domain
+	accounts        map[string]*Account
+	audit           []Audit
+	auditMax        int
+	path            string
+	revokedBefore   map[string]int64       // address -> 早于该 unix 秒签发的会话一律失效
+	sendCounts      map[string]sendCounter // address -> 当日外发计数（按北京时间）
+	sharedMailboxes map[string]*SharedMailbox
+	departments     map[string]*Department // key 为 normalizeDeptName
 }
 
 type persistedState struct {
-	Domains       []Domain               `json:"domains"`
-	Accounts      []Account              `json:"accounts"`
-	Audit         []Audit                `json:"audit"`
-	RevokedBefore map[string]int64       `json:"session_revoked_before,omitempty"`
-	SendCounts    map[string]sendCounter `json:"send_counts,omitempty"`
+	Domains         []Domain               `json:"domains"`
+	Accounts        []Account              `json:"accounts"`
+	Audit           []Audit                `json:"audit"`
+	RevokedBefore   map[string]int64       `json:"session_revoked_before,omitempty"`
+	SendCounts      map[string]sendCounter `json:"send_counts,omitempty"`
+	SharedMailboxes []SharedMailbox        `json:"shared_mailboxes,omitempty"`
+	Departments     []Department           `json:"departments,omitempty"`
 }
 
 // New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
@@ -108,11 +140,13 @@ func New(auditMax int, statePath ...string) *Registry {
 		auditMax = 500
 	}
 	r := &Registry{
-		domains:       make(map[string]*Domain),
-		accounts:      make(map[string]*Account),
-		auditMax:      auditMax,
-		revokedBefore: make(map[string]int64),
-		sendCounts:    make(map[string]sendCounter),
+		domains:         make(map[string]*Domain),
+		accounts:        make(map[string]*Account),
+		auditMax:        auditMax,
+		revokedBefore:   make(map[string]int64),
+		sendCounts:      make(map[string]sendCounter),
+		sharedMailboxes: make(map[string]*SharedMailbox),
+		departments:     make(map[string]*Department),
 	}
 	if len(statePath) > 0 {
 		r.path = strings.TrimSpace(statePath[0])
@@ -169,6 +203,23 @@ func (r *Registry) load() {
 	if st.SendCounts != nil {
 		r.sendCounts = st.SendCounts
 	}
+	for i := range st.SharedMailboxes {
+		m := st.SharedMailboxes[i]
+		m.Address = strings.ToLower(strings.TrimSpace(m.Address))
+		if m.Address == "" {
+			continue
+		}
+		r.sharedMailboxes[m.Address] = &m
+	}
+	for i := range st.Departments {
+		d := st.Departments[i]
+		d.Name = strings.TrimSpace(d.Name)
+		if d.Name == "" {
+			continue
+		}
+		d.GroupAddress = strings.ToLower(strings.TrimSpace(d.GroupAddress))
+		r.departments[normalizeDeptName(d.Name)] = &d
+	}
 }
 
 // saveLocked 原子写入状态文件；调用方必须已持有写锁。
@@ -177,11 +228,13 @@ func (r *Registry) saveLocked() {
 		return
 	}
 	st := persistedState{
-		Domains:       make([]Domain, 0, len(r.domains)),
-		Accounts:      make([]Account, 0, len(r.accounts)),
-		Audit:         r.audit,
-		RevokedBefore: r.revokedBefore,
-		SendCounts:    r.sendCounts,
+		Domains:         make([]Domain, 0, len(r.domains)),
+		Accounts:        make([]Account, 0, len(r.accounts)),
+		Audit:           r.audit,
+		RevokedBefore:   r.revokedBefore,
+		SendCounts:      r.sendCounts,
+		SharedMailboxes: make([]SharedMailbox, 0, len(r.sharedMailboxes)),
+		Departments:     make([]Department, 0, len(r.departments)),
 	}
 	for _, d := range r.domains {
 		st.Domains = append(st.Domains, *d)
@@ -189,8 +242,16 @@ func (r *Registry) saveLocked() {
 	for _, a := range r.accounts {
 		st.Accounts = append(st.Accounts, *a)
 	}
+	for _, m := range r.sharedMailboxes {
+		st.SharedMailboxes = append(st.SharedMailboxes, *m)
+	}
+	for _, d := range r.departments {
+		st.Departments = append(st.Departments, *d)
+	}
 	sort.Slice(st.Domains, func(i, j int) bool { return st.Domains[i].Name < st.Domains[j].Name })
 	sort.Slice(st.Accounts, func(i, j int) bool { return st.Accounts[i].Address < st.Accounts[j].Address })
+	sort.Slice(st.SharedMailboxes, func(i, j int) bool { return st.SharedMailboxes[i].Address < st.SharedMailboxes[j].Address })
+	sort.Slice(st.Departments, func(i, j int) bool { return st.Departments[i].Name < st.Departments[j].Name })
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		log.Printf("[store] 序列化状态失败: %v", err)
@@ -314,6 +375,11 @@ func (r *Registry) DeleteDomain(name string) error {
 			return ErrHasAccounts
 		}
 	}
+	for _, m := range r.sharedMailboxes {
+		if strings.HasSuffix(m.Address, "@"+key) {
+			return ErrHasAccounts
+		}
+	}
 	delete(r.domains, key)
 	r.saveLocked()
 	return nil
@@ -345,6 +411,7 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 		cur.MaxRecipients = a.MaxRecipients
 		cur.ForwardTo = strings.ToLower(strings.TrimSpace(a.ForwardTo))
 		cur.ForwardRuleID = a.ForwardRuleID
+		cur.Department = strings.TrimSpace(a.Department)
 		if a.State != "" {
 			cur.State = a.State
 		}
@@ -365,6 +432,7 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 		MaxRecipients:  a.MaxRecipients,
 		ForwardTo:      strings.ToLower(strings.TrimSpace(a.ForwardTo)),
 		ForwardRuleID:  a.ForwardRuleID,
+		Department:     strings.TrimSpace(a.Department),
 		State:          orDefaultState(a.State, StatePending),
 		LastError:      a.LastError,
 		CreatedAt:      now,
@@ -480,6 +548,267 @@ func (r *Registry) SentToday(addr, day string) int {
 		return c.Count
 	}
 	return 0
+}
+
+// ---------- 共享邮箱 ----------
+
+// normalizeRole 把共享邮箱角色收敛到三个合法值；非法值返回空串。
+func normalizeRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "readonly", "reply", "send":
+		return strings.ToLower(strings.TrimSpace(role))
+	}
+	return ""
+}
+
+// SharedRole 返回某成员在共享邮箱上的角色；不是成员时 ok=false。
+func (r *Registry) SharedRole(address, member string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	m, ok := r.sharedMailboxes[strings.ToLower(strings.TrimSpace(address))]
+	if !ok {
+		return "", false
+	}
+	member = strings.ToLower(strings.TrimSpace(member))
+	for _, x := range m.Members {
+		if strings.EqualFold(x.Address, member) {
+			return x.Role, true
+		}
+	}
+	return "", false
+}
+
+// UpsertSharedMailbox 写入或更新共享邮箱登记项。
+func (r *Registry) UpsertSharedMailbox(in SharedMailbox) (SharedMailbox, error) {
+	addr := strings.ToLower(strings.TrimSpace(in.Address))
+	if addr == "" {
+		return SharedMailbox{}, ErrNotFound
+	}
+	members := make([]SharedMember, 0, len(in.Members))
+	seen := make(map[string]bool, len(in.Members))
+	for _, m := range in.Members {
+		a := strings.ToLower(strings.TrimSpace(m.Address))
+		role := normalizeRole(m.Role)
+		if a == "" || role == "" || seen[a] {
+			continue
+		}
+		seen[a] = true
+		members = append(members, SharedMember{Address: a, Role: role})
+	}
+	sort.Slice(members, func(i, j int) bool { return members[i].Address < members[j].Address })
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now().UTC()
+	if cur, ok := r.sharedMailboxes[addr]; ok {
+		cur.DisplayName = in.DisplayName
+		cur.Description = strings.TrimSpace(in.Description)
+		if in.Secret != "" {
+			cur.Secret = in.Secret
+		}
+		cur.Members = members
+		cur.UpdatedAt = now
+		out := *cur
+		r.saveLocked()
+		return out, nil
+	}
+	item := &SharedMailbox{
+		Address:     addr,
+		DisplayName: in.DisplayName,
+		Description: strings.TrimSpace(in.Description),
+		Secret:      in.Secret,
+		Members:     members,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	r.sharedMailboxes[addr] = item
+	out := *item
+	r.saveLocked()
+	return out, nil
+}
+
+// GetSharedMailbox 读取单个共享邮箱登记项。
+func (r *Registry) GetSharedMailbox(addr string) (SharedMailbox, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	m, ok := r.sharedMailboxes[strings.ToLower(strings.TrimSpace(addr))]
+	if !ok {
+		return SharedMailbox{}, false
+	}
+	return *m, true
+}
+
+// ListSharedMailboxes 按地址排序列出全部共享邮箱。
+func (r *Registry) ListSharedMailboxes() []SharedMailbox {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]SharedMailbox, 0, len(r.sharedMailboxes))
+	for _, m := range r.sharedMailboxes {
+		out = append(out, *m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
+	return out
+}
+
+// RemoveSharedMember 从所有共享邮箱的委派成员中移除指定账号（账号删除时清理残留授权）。
+func (r *Registry) RemoveSharedMember(addr string) {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := false
+	for _, m := range r.sharedMailboxes {
+		kept := make([]SharedMember, 0, len(m.Members))
+		for _, x := range m.Members {
+			if strings.EqualFold(x.Address, key) {
+				changed = true
+				continue
+			}
+			kept = append(kept, x)
+		}
+		m.Members = kept
+	}
+	if changed {
+		r.saveLocked()
+	}
+}
+
+// DeleteSharedMailbox 删除共享邮箱登记项。
+func (r *Registry) DeleteSharedMailbox(addr string) error {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.sharedMailboxes[key]; !ok {
+		return ErrNotFound
+	}
+	delete(r.sharedMailboxes, key)
+	r.saveLocked()
+	return nil
+}
+
+// ---------- 部门与动态邮件组 ----------
+
+func normalizeDeptName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// UpsertDepartment 写入或更新部门；名称重复时更新说明与动态组地址。
+func (r *Registry) UpsertDepartment(in Department) (Department, error) {
+	name := strings.TrimSpace(in.Name)
+	key := normalizeDeptName(name)
+	if key == "" {
+		return Department{}, ErrNotFound
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now().UTC()
+	group := strings.ToLower(strings.TrimSpace(in.GroupAddress))
+	if cur, ok := r.departments[key]; ok {
+		cur.Name = name
+		cur.Description = strings.TrimSpace(in.Description)
+		cur.GroupAddress = group
+		cur.UpdatedAt = now
+		out := *cur
+		r.saveLocked()
+		return out, nil
+	}
+	item := &Department{
+		Name:         name,
+		Description:  strings.TrimSpace(in.Description),
+		GroupAddress: group,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	r.departments[key] = item
+	out := *item
+	r.saveLocked()
+	return out, nil
+}
+
+// GetDepartment 按名称读取部门（忽略大小写与首尾空白）。
+func (r *Registry) GetDepartment(name string) (Department, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	d, ok := r.departments[normalizeDeptName(name)]
+	if !ok {
+		return Department{}, false
+	}
+	return *d, true
+}
+
+// ListDepartments 按名称排序列出全部部门。
+func (r *Registry) ListDepartments() []Department {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Department, 0, len(r.departments))
+	for _, d := range r.departments {
+		out = append(out, *d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// DeleteDepartment 删除部门登记项；调用方需先确认没有成员。
+func (r *Registry) DeleteDepartment(name string) error {
+	key := normalizeDeptName(name)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.departments[key]; !ok {
+		return ErrNotFound
+	}
+	delete(r.departments, key)
+	r.saveLocked()
+	return nil
+}
+
+// DepartmentMembers 返回部门下处于正常可用状态的成员地址（已同步、未停用、未离职交接）。
+func (r *Registry) DepartmentMembers(name string) []string {
+	key := normalizeDeptName(name)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0)
+	for _, a := range r.accounts {
+		if normalizeDeptName(a.Department) != key {
+			continue
+		}
+		if a.Disabled || a.ForwardTo != "" || a.State != StateSynced {
+			continue
+		}
+		out = append(out, a.Address)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AccountsInDepartment 返回归属该部门的全部账号（含停用/交接中），用于删除前校验。
+func (r *Registry) AccountsInDepartment(name string) []Account {
+	key := normalizeDeptName(name)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Account, 0)
+	for _, a := range r.accounts {
+		if normalizeDeptName(a.Department) == key {
+			out = append(out, *a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
+	return out
+}
+
+// ListAuditByTarget 按 action 与 target（忽略大小写）过滤留痕，最新在前。
+func (r *Registry) ListAuditByTarget(action, target string, limit int) []Audit {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if limit <= 0 {
+		limit = 200
+	}
+	target = strings.ToLower(strings.TrimSpace(target))
+	out := make([]Audit, 0, limit)
+	for i := len(r.audit) - 1; i >= 0 && len(out) < limit; i-- {
+		e := r.audit[i]
+		if e.Action == action && strings.EqualFold(e.Target, target) {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // ---------- 留痕与统计 ----------

@@ -57,10 +57,11 @@ func validRemoteID(id string) bool {
 }
 
 func (s *Server) handleContactList(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	items, err := svc.Contacts(r.Context(), r.URL.Query().Get("q"))
 	if err != nil {
 		apiError(w, err)
@@ -70,10 +71,11 @@ func (s *Server) handleContactList(w http.ResponseWriter, r *http.Request, actor
 }
 
 func (s *Server) handleContactCreate(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	var req contactReq
 	if !decodeJSON(w, r, &req) {
 		return
@@ -92,10 +94,11 @@ func (s *Server) handleContactCreate(w http.ResponseWriter, r *http.Request, act
 }
 
 func (s *Server) handleContactUpdate(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	id := strings.TrimSpace(r.PathValue("id"))
 	if !validRemoteID(id) {
 		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少联系人或标识不合法")
@@ -119,10 +122,11 @@ func (s *Server) handleContactUpdate(w http.ResponseWriter, r *http.Request, act
 }
 
 func (s *Server) handleContactDelete(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	id := strings.TrimSpace(r.PathValue("id"))
 	if !validRemoteID(id) {
 		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少联系人或标识不合法")
@@ -205,10 +209,11 @@ func (in *eventReq) normalize() (jmap.CalendarEventInput, string) {
 }
 
 func (s *Server) handleCalendarList(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	items, err := svc.Events(r.Context())
 	if err != nil {
 		apiError(w, err)
@@ -218,10 +223,11 @@ func (s *Server) handleCalendarList(w http.ResponseWriter, r *http.Request, acto
 }
 
 func (s *Server) handleCalendarCreate(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	var req eventReq
 	if !decodeJSON(w, r, &req) {
 		return
@@ -240,10 +246,11 @@ func (s *Server) handleCalendarCreate(w http.ResponseWriter, r *http.Request, ac
 }
 
 func (s *Server) handleCalendarUpdate(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	id := strings.TrimSpace(r.PathValue("id"))
 	if !validRemoteID(id) {
 		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少日程或标识不合法")
@@ -267,10 +274,11 @@ func (s *Server) handleCalendarUpdate(w http.ResponseWriter, r *http.Request, ac
 }
 
 func (s *Server) handleCalendarDelete(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMailbox(w, r, actor)
+	acc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
+	svc := acc.svc
 	id := strings.TrimSpace(r.PathValue("id"))
 	if !validRemoteID(id) {
 		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少日程或标识不合法")

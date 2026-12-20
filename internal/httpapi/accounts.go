@@ -21,6 +21,7 @@ type accountCreateReq struct {
 	DisplayName string `json:"display_name"`
 	Password    string `json:"password"`
 	QuotaBytes  int64  `json:"quota_bytes"`
+	Department  string `json:"department"`
 	SkipEngine  bool   `json:"skip_engine"`
 }
 
@@ -31,6 +32,7 @@ type accountPatchReq struct {
 	Aliases        *[]string `json:"aliases"`
 	DailySendLimit *int      `json:"daily_send_limit"`
 	MaxRecipients  *int      `json:"max_recipients"`
+	Department     *string   `json:"department"`
 }
 
 // handleAccountList 返回账号列表，可按 domain 查询参数过滤。
@@ -78,11 +80,25 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 		apiError(w, store.ErrExists)
 		return
 	}
+	if _, ok := s.registry.GetSharedMailbox(addr); ok {
+		apiError(w, store.ErrExists)
+		return
+	}
+	department := ""
+	if strings.TrimSpace(in.Department) != "" {
+		d, ok := s.registry.GetDepartment(in.Department)
+		if !ok {
+			apiError(w, &validate.FieldError{Field: "department", Message: "所属部门不存在，请先在部门管理中创建"})
+			return
+		}
+		department = d.Name
+	}
 
 	item, err := s.registry.UpsertAccount(store.Account{
 		Address:     addr,
 		DisplayName: name,
 		QuotaBytes:  quota,
+		Department:  department,
 		State:       store.StatePending,
 	})
 	if err != nil {
@@ -101,7 +117,7 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 
 	if err := s.admin.CreateAccount(r.Context(), addr, name, in.Password, quota); err != nil {
 		item, _ = s.registry.UpsertAccount(store.Account{
-			Address: addr, DisplayName: name, QuotaBytes: quota,
+			Address: addr, DisplayName: name, QuotaBytes: quota, Department: department,
 			State: store.StateFailed, LastError: describe(err),
 		})
 		s.registry.AppendAudit(store.Audit{
@@ -113,12 +129,13 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 	}
 
 	item, _ = s.registry.UpsertAccount(store.Account{
-		Address: addr, DisplayName: name, QuotaBytes: quota,
+		Address: addr, DisplayName: name, QuotaBytes: quota, Department: department,
 		State: store.StateSynced, LastError: "",
 	})
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "account.create", Target: addr, Result: "synced",
 	})
+	s.syncDepartmentBestEffort(r.Context(), department)
 	writeJSON(w, http.StatusCreated, item)
 }
 
@@ -142,6 +159,7 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 	patch := map[string]any{}
 	changed := false
 	wasForwarded := cur.ForwardTo != ""
+	oldDepartment := cur.Department
 	if in.DisplayName != nil {
 		name, err := validate.DisplayName(*in.DisplayName)
 		if err != nil {
@@ -213,6 +231,20 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 		cur.MaxRecipients = n
 		changed = true
 	}
+	if in.Department != nil {
+		dept := strings.TrimSpace(*in.Department)
+		if dept == "" {
+			cur.Department = ""
+		} else {
+			d, ok := s.registry.GetDepartment(dept)
+			if !ok {
+				apiError(w, &validate.FieldError{Field: "department", Message: "所属部门不存在，请先在部门管理中创建"})
+				return
+			}
+			cur.Department = d.Name
+		}
+		changed = true
+	}
 	if !changed {
 		writeJSON(w, http.StatusOK, cur)
 		return
@@ -260,6 +292,12 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "account.update", Target: addr, Result: "synced",
 	})
+	if out.Department != "" {
+		s.syncDepartmentBestEffort(r.Context(), out.Department)
+	}
+	if oldDepartment != "" && !strings.EqualFold(oldDepartment, out.Department) {
+		s.syncDepartmentBestEffort(r.Context(), oldDepartment)
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -399,6 +437,7 @@ func (s *Server) handleAccountOffboard(w http.ResponseWriter, r *http.Request, a
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "account.offboard", Target: addr, Result: "ok", Detail: detail,
 	})
+	s.syncDepartmentBestEffort(r.Context(), cur.Department)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -435,6 +474,7 @@ func (s *Server) handleAccountRestore(w http.ResponseWriter, r *http.Request, ac
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "account.restore", Target: addr, Result: "ok", Detail: "已解除冻结并清除离职转发规则",
 	})
+	s.syncDepartmentBestEffort(r.Context(), cur.Department)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -464,8 +504,12 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, act
 		apiError(w, err)
 		return
 	}
+	s.registry.RemoveSharedMember(addr)
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "account.delete", Target: addr, Result: "ok",
 	})
+	if cur.Department != "" {
+		s.syncDepartmentBestEffort(r.Context(), cur.Department)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "address": addr})
 }

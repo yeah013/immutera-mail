@@ -62,6 +62,7 @@ type MessageSummary struct {
 	ThreadCount   int       `json:"thread_count,omitempty"`
 	Subject       string    `json:"subject"`
 	From          []Address `json:"from"`
+	Sender        []Address `json:"sender,omitempty"` // 共享邮箱代发时记录实际操作人
 	To            []Address `json:"to"`
 	ReceivedAt    string    `json:"received_at"`
 	Preview       string    `json:"preview"`
@@ -392,7 +393,7 @@ func (m *MailService) QueryEmails(ctx context.Context, mailboxID, query string, 
 }
 
 var summaryProps = []string{
-	"id", "threadId", "subject", "from", "to", "receivedAt", "sentAt", "preview",
+	"id", "threadId", "subject", "from", "sender", "to", "receivedAt", "sentAt", "preview",
 	"keywords", "mailboxIds", "size", "hasAttachment",
 }
 
@@ -563,6 +564,7 @@ func toSummary(o map[string]any) MessageSummary {
 		ThreadID:      str(o["threadId"]),
 		Subject:       str(o["subject"]),
 		From:          parseAddrs(o["from"]),
+		Sender:        parseAddrs(o["sender"]),
 		To:            parseAddrs(o["to"]),
 		ReceivedAt:    at,
 		Preview:       str(o["preview"]),
@@ -690,6 +692,8 @@ type Outgoing struct {
 	Text        string       `json:"text"`
 	DraftID     string       `json:"draft_id,omitempty"`
 	Attachments []Attachment `json:"attachments,omitempty"`
+	Sender      string       `json:"-"` // 共享邮箱代发时的实际操作人地址（写入 Sender 头）
+	SharedActor string       `json:"-"` // 共享邮箱代发时写入自定义头，便于审计与客户端识别
 }
 
 // mailboxPair 返回草稿箱与已发送的邮箱标识。
@@ -762,6 +766,12 @@ func (m *MailService) draftEmail(draftsID string, out Outgoing) map[string]any {
 	}
 	if len(out.Bcc) > 0 {
 		email["bcc"] = addrList(out.Bcc)
+	}
+	if strings.TrimSpace(out.Sender) != "" {
+		email["sender"] = []any{map[string]any{"email": strings.TrimSpace(out.Sender)}}
+	}
+	if strings.TrimSpace(out.SharedActor) != "" {
+		email["header:X-Immutera-Shared-Actor:asText"] = strings.TrimSpace(out.SharedActor)
 	}
 	if len(out.Attachments) > 0 {
 		// 带附件时由 bodyStructure 描述整体 MIME 结构，正文分片与附件分片并列
