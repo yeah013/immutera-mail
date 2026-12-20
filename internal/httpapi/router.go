@@ -95,6 +95,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PATCH /api/v1/mail/messages/{id}", s.authed(s.handleMailPatch))
 	mux.Handle("DELETE /api/v1/mail/messages/{id}", s.authed(s.handleMailDelete))
 	mux.Handle("POST /api/v1/mail/send", s.authed(s.handleMailSend))
+	mux.Handle("GET /api/v1/mail/attachments/{blobId}", s.authed(s.handleMailAttachment))
 
 	// 引擎 JMAP 端点反代：前端只认网关一个源，避免 CORS 与混合内容
 	if s.cfg.EngineURL != "" {

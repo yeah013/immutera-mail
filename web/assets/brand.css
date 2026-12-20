@@ -563,6 +563,8 @@ table.grid .err { color: var(--ink-3); font-size: 11.5px; margin-top: 3px; }
   border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); font-size: 12px;
 }
 .mr-att svg { width: 13px; height: 13px; color: var(--ink-3); }
+a.mr-att { text-decoration: none; color: inherit; cursor: pointer; }
+a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6); }
 .mr-att em { font-style: normal; font-size: 11px; color: var(--ink-3); }
 .mr-body { font-size: 14px; line-height: 1.9; color: var(--ink); }
 .mr-text { font-family: inherit; white-space: pre-wrap; word-break: break-word; }

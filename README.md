@@ -1,6 +1,6 @@
 # Immutera Mail · 立言邮
 
-> 白标邮件系统：Rust 引擎（Stalwart）+ Go 控制面 + 自研 Webmail。
+> 白标邮件系统：独立邮件引擎 + Go 控制面 + 自研 Webmail，品牌、界面、权限与审计全部自有。
 > 交付形态为单一租户可私有化部署，面向政企内网与自有品牌邮件服务。
 
 **一句话定位**：把工业级邮件协议栈交给引擎，把品牌、权限、审计与业务集成握在自己手里。
@@ -11,7 +11,7 @@
 
 | 决策 | 结论 | 理由 |
 |---|---|---|
-| 协议引擎 | **Stalwart v1.3+**（Rust，单二进制） | SMTP/IMAP/POP3/JMAP/CalDAV/CardDAV/Sieve/ACME/MTA-STS 全内置，经过第三方渗透测试，schema 已冻结 |
+| 协议引擎 | **独立进程的邮件引擎**（Rust，单二进制，见 `NOTICE.md`） | SMTP/IMAP/POP3/JMAP/CalDAV/CardDAV/Sieve/ACME/MTA-STS 全内置，经过第三方渗透测试，schema 已冻结 |
 | 控制面 | **Go**（本仓库 `cmd/gateway`） | 与 Immutera CMS 同栈，部署为单二进制；负责认证、会话、品牌、审计、配额、业务集成 |
 | Webmail | **自研前端**（本仓库 `web/`） | 白标所需：品牌可换、界面可改、不携带上游 UI 资产 |
 | 边界 | 进程隔离，协议调用 | 控制面**不链接**引擎代码，只通过 JMAP / LMTP / HTTP 调用，隔离双方许可与升级节奏 |
@@ -20,7 +20,7 @@
 数据流：
 
 ```
-浏览器 ──HTTPS──> gateway(Go, :8443) ──/jmap 反代──> engine(Stalwart, :8080)
+浏览器 ──HTTPS──> gateway(Go, :8443) ──/jmap 反代──> engine(独立进程, :8080)
                       │                                  │
                       ├── 静态前端 web/                   ├── SMTP 25 / submission 587
                       ├── 会话与 RBAC                     ├── IMAP 143/993  POP3 110/995
@@ -43,13 +43,14 @@ M2 的 Webmail 能力：
 - 邮件列表：时间倒序、未读/星标/附件标记、全文关键词搜索、分页上限 50 封
 - 阅读面板：发件人、收件人、时间、正文（纯文本原样，HTML 经白名单清洗）、附件清单
 - 操作：回复、转发、加星标、标记未读、移入已删除（无回收站时彻底删除）
+- 附件：阅读面板列出附件名称、类型与大小，点击经网关代理下载（网关以当前用户凭据取回，重写下载响应头，只放行常见文档与图片类型）
 - 写信：收件人/抄送/主题/正文，Ctrl/⌘+Enter 发送；经 Email/set 建草稿再由 EmailSubmission/set 投递
 
 ## 3. 快速开始
 
 ```bash
 # 1) 起引擎（示例：单机 systemd 或直接运行二进制）
-./stalwart --config /etc/immutera-mail/engine.toml
+# 按引擎自身文档启动邮件引擎（进程名 immutera-mail-engine，配置 /etc/immutera-mail/）
 
 # 2) 起控制面
 export IM_ENGINE_URL=http://127.0.0.1:8080
@@ -63,7 +64,8 @@ go run ./cmd/gateway
 健康检查：`GET /healthz` 返回引擎可达性与版本。JMAP 反代：`/jmap/*` 与 `/api/*`（引擎管理 API 走 JMAP 对象）。
 
 邮件接口（均要求已登录）：`GET /api/v1/mail/mailboxes`、`GET /api/v1/mail/messages?mailbox=&q=`、
-`GET|PATCH|DELETE /api/v1/mail/messages/{id}`、`POST /api/v1/mail/send`。
+`GET|PATCH|DELETE /api/v1/mail/messages/{id}`、`POST /api/v1/mail/send`、
+`GET /api/v1/mail/attachments/{blobId}?name=&type=`（附件下载）。
 
 > 登录成功后，网关把该会话的邮箱口令暂存在进程内存（`internal/vault`），供后续以用户身份调用 engine 的 JMAP；不落盘、不写日志，退出登录或进程重启即失效。
 
@@ -84,8 +86,8 @@ deploy/               systemd unit、nginx 反代示例
 ## 5. 许可与合规
 
 - 本仓库自有代码：**专有许可**（见 `LICENSE`），可用于商业交付与私有化部署。
-- 运行时依赖 Stalwart：**AGPL-3.0 / 商业双许可**（见 `NOTICE.md`）。控制面与其保持进程与协议边界，不打包、不链接、不修改其源码；如需集群、SCIM、法务留存等企业能力，须购买 Enterprise 许可。
-- 历史项目 OpenMail（MIT）的代码**未纳入本仓库**，仅在迁移文档中作为数据来源被引用。
+- 运行时依赖的邮件引擎：**AGPL-3.0 / 商业双许可**（产品名与许可信息见 `NOTICE.md`）。控制面与其保持进程与协议边界，不打包、不链接、不修改其源码；如需集群、SCIM、法务留存等企业能力，须购买 Enterprise 许可。
+- 本仓库全部代码为自有实现，未引入任何历史项目或上游 UI 资产（法务署名见 `NOTICE.md`）。
 - 对客户交付时随包提供 `THIRD_PARTY_NOTICES.md` 生成的清单。
 
 ## 6. 命名

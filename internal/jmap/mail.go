@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -47,9 +48,10 @@ type Mailbox struct {
 
 // Attachment 是邮件附件的最小描述，正文内联不在此列。
 type Attachment struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	Size int64  `json:"size"`
+	BlobID string `json:"blob_id,omitempty"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	Size   int64  `json:"size"`
 }
 
 // MessageSummary 是邮件列表所需字段。
@@ -78,6 +80,7 @@ type MessageDetail struct {
 // UserSession 是会话题发现端点里用户侧需要的字段。
 type UserSession struct {
 	APIURL          string                     `json:"apiUrl"`
+	DownloadURL     string                     `json:"downloadUrl"`
 	State           string                     `json:"state"`
 	PrimaryAccounts map[string]string          `json:"primaryAccounts"`
 	Accounts        map[string]json.RawMessage `json:"accounts"`
@@ -213,10 +216,11 @@ func (u *User) do(ctx context.Context, using []string, calls [][]any) ([]methodR
 
 // MailService 绑定一个已发现的用户会话，供本次请求的多个方法复用。
 type MailService struct {
-	User      *User
-	APIURL    string
-	AccountID string
-	Using     []string
+	User        *User
+	APIURL      string
+	DownloadURL string
+	AccountID   string
+	Using       []string
 }
 
 // NewMailService 发现会话并确定邮件能力的 accountId。
@@ -240,11 +244,16 @@ func NewMailService(ctx context.Context, base, address, password string) (*MailS
 	if acct == "" {
 		return nil, fmt.Errorf("%w: no mail account in session", ErrBadPayload)
 	}
+	dl := ""
+	if sess.DownloadURL != "" {
+		dl = resolveURL(u.Base, sess.DownloadURL)
+	}
 	return &MailService{
-		User:      u,
-		APIURL:    resolveURL(u.Base, sess.APIURL),
-		AccountID: acct,
-		Using:     []string{capCore, capMail, capSubmission},
+		User:        u,
+		APIURL:      resolveURL(u.Base, sess.APIURL),
+		DownloadURL: dl,
+		AccountID:   acct,
+		Using:       []string{capCore, capMail, capSubmission},
 	}, nil
 }
 
@@ -418,9 +427,10 @@ func (m *MailService) GetDetail(ctx context.Context, id string) (*MessageDetail,
 				continue
 			}
 			d.Attachments = append(d.Attachments, Attachment{
-				Name: str(am["name"]),
-				Type: str(am["type"]),
-				Size: int64(fnum(am["size"])),
+				BlobID: str(am["blobId"]),
+				Name:   str(am["name"]),
+				Type:   str(am["type"]),
+				Size:   int64(fnum(am["size"])),
 			})
 		}
 	}
@@ -690,4 +700,68 @@ func addrList(list []string) []any {
 		out = append(out, map[string]any{"email": strings.TrimSpace(a)})
 	}
 	return out
+}
+
+// DownloadBlob 以当前用户凭据从引擎的下载端点取回附件。
+// 端点由会话的 downloadUrl 模板给出，模板变量按 RFC 8620 的约定展开；
+// 返回的响应体由调用方关闭，调用方应自行重写响应头而不是原样透传。
+func (m *MailService) DownloadBlob(ctx context.Context, blobID, name, typ string) (*http.Response, error) {
+	tmpl := m.DownloadURL
+	if tmpl == "" {
+		tmpl = m.User.Base + "/jmap/download/{accountId}/{blobId}/{name}?type={type}"
+	}
+	vars := map[string]string{
+		"accountId": m.AccountID,
+		"blobId":    blobID,
+		"name":      name,
+		"type":      typ,
+	}
+	target, err := expandTemplate(tmpl, vars)
+	if err != nil {
+		return nil, fmt.Errorf("%w: bad download url template", ErrBadPayload)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(m.User.Address, m.User.Password)
+	resp, err := m.User.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	if resp.StatusCode >= 500 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%w: engine returned %d", ErrUnreachable, resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// expandTemplate 展开 URI 模板中的 {变量}：路径段按段转义，查询值按查询转义；
+// 取值后仍残留花括号的参数整项丢弃，避免把半成品模板发给引擎。
+func expandTemplate(tmpl string, vars map[string]string) (string, error) {
+	u, err := url.Parse(tmpl)
+	if err != nil {
+		return "", err
+	}
+	for k, v := range vars {
+		u.Path = strings.ReplaceAll(u.Path, "{"+k+"}", url.PathEscape(v))
+	}
+	q := u.Query()
+	out := url.Values{}
+	for key, list := range q {
+		for _, raw := range list {
+			val := raw
+			for k, v := range vars {
+				val = strings.ReplaceAll(val, "{"+k+"}", v)
+			}
+			if !strings.ContainsAny(val, "{}") {
+				out.Add(key, val)
+			}
+		}
+	}
+	u.RawQuery = out.Encode()
+	if strings.ContainsAny(u.Path, "{}") {
+		return "", ErrBadPayload
+	}
+	return u.String(), nil
 }

@@ -9,7 +9,7 @@ import (
 // Config 是网关的最小配置集。引擎地址为空时网关仍可启动，只提供静态前端与健康检查。
 type Config struct {
 	Listen    string // 监听地址，如 :8443
-	EngineURL string // Stalwart 根地址，如 http://127.0.0.1:8080
+	EngineURL string // 邮件引擎根地址，如 http://127.0.0.1:8080
 	Brand     string // 品牌标识：决定前端读取的品牌包
 	Version   string // 构建版本
 	Secret    string // 会话签名密钥；为空则启动时随机生成（重启后会话失效）
@@ -24,7 +24,7 @@ func Load() Config {
 		Listen:        env("IM_LISTEN", ":8443"),
 		EngineURL:     strings.TrimRight(env("IM_ENGINE_URL", ""), "/"),
 		Brand:         env("IM_BRAND", "immutera"),
-		Version:       env("IM_VERSION", "0.3.0-m2"),
+		Version:       env("IM_VERSION", "0.4.0-m2"),
 		Secret:        env("IM_SECRET", ""),
 		EngineAccount: env("IM_ENGINE_ACCOUNT", ""),
 		DevMode:       env("IM_DEV", "") == "1",

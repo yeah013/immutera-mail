@@ -4,7 +4,7 @@
 
 | 组件 | 语言 | 进程 | 职责 | 不做什么 |
 |---|---|---|---|---|
-| engine | Rust（Stalwart） | `immutera-mail-engine` | SMTP/IMAP/POP3/JMAP/CalDAV/CardDAV/Sieve、DKIM/DMARC/ARC、ACME、反垃圾、投递队列、Blob 存储 | 不做品牌、不做业务逻辑、不面向终端用户暴露 UI |
+| engine | Rust（独立进程，见 NOTICE.md） | `immutera-mail-engine` | SMTP/IMAP/POP3/JMAP/CalDAV/CardDAV/Sieve、DKIM/DMARC/ARC、ACME、反垃圾、投递队列、Blob 存储 | 不做品牌、不做业务逻辑、不面向终端用户暴露 UI |
 | gateway | Go（本仓库） | `immutera-mail-gateway` | 白标前端托管、会话与 RBAC、域名/账号管理、配额与审计、JMAP 反代、业务集成（ERP/工单） | 不实现邮件协议，不直接读写邮件表 |
 | web | 原生 ESM（本仓库） | 静态资源 | 登录、邮件三栏、通讯录、设置 | 不直连引擎，不做协议解析 |
 | 数据库 | PostgreSQL 16+ | 服务 | 引擎元数据 + 网关侧业务表（分库或分 schema） | — |

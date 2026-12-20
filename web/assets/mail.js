@@ -354,8 +354,13 @@ function renderReader(root, ctx, d) {
   const from = (d.from || [])[0] || { email: '', name: '' };
   const who = from.name || from.email;
   const atts = (d.attachments || []).length
-    ? `<div class="mr-atts">${d.attachments.map((a) => `
-        <span class="mr-att">${ICON.paperclip}<span>${esc(a.name || '附件')}</span><em>${esc(fmtSize(a.size))}</em></span>`).join('')}</div>`
+    ? `<div class="mr-atts">${d.attachments.map((a) => {
+        const nm = esc(a.name || '附件');
+        const sz = `<em>${esc(fmtSize(a.size))}</em>`;
+        if (!a.blob_id) return `<span class="mr-att">${ICON.paperclip}<span>${nm}</span>${sz}</span>`;
+        const href = `/api/v1/mail/attachments/${encodeURIComponent(a.blob_id)}?name=${encodeURIComponent(a.name || '附件')}&type=${encodeURIComponent(a.type || '')}`;
+        return `<a class="mr-att" href="${href}" download="${nm}" title="下载附件">${ICON.paperclip}<span>${nm}</span>${sz}</a>`;
+      }).join('')}</div>`
     : '';
 
   let bodyHtml;

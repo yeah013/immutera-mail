@@ -8,6 +8,8 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,9 +19,9 @@ import (
 	"gitee.com/l-zhiyuan/immutera-mail/internal/validate"
 )
 
-// openMail 取出当前会话的邮箱口令并构造用户侧 JMAP 客户端。
+// openMailbox 取出当前会话的邮箱口令并构造用户侧 JMAP 客户端。
 // 口令缺失说明会话来自重启前或已过期，要求重新登录。
-func (s *Server) openMail(w http.ResponseWriter, r *http.Request, actor string) (*jmap.MailService, bool) {
+func (s *Server) openMailbox(w http.ResponseWriter, r *http.Request, actor string) (*jmap.MailService, bool) {
 	pwd, ok := s.creds.Get(actor)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "SESSION_STALE", "会话凭据已失效，请重新登录")
@@ -60,7 +62,7 @@ func resolveMailbox(boxes []jmap.Mailbox, ref string) *jmap.Mailbox {
 
 // handleMailMailboxes 返回当前用户的邮箱文件夹列表。
 func (s *Server) handleMailMailboxes(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMail(w, r, actor)
+	svc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
@@ -74,7 +76,7 @@ func (s *Server) handleMailMailboxes(w http.ResponseWriter, r *http.Request, act
 
 // handleMailList 返回指定邮箱的邮件摘要列表，支持关键词过滤与分页。
 func (s *Server) handleMailList(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMail(w, r, actor)
+	svc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
@@ -126,7 +128,7 @@ func (s *Server) handleMailList(w http.ResponseWriter, r *http.Request, actor st
 
 // handleMailDetail 返回单封邮件的正文与附件清单。
 func (s *Server) handleMailDetail(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMail(w, r, actor)
+	svc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
@@ -151,7 +153,7 @@ type mailPatchReq struct {
 
 // handleMailPatch 修改单封邮件的已读、星标或所在邮箱。
 func (s *Server) handleMailPatch(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMail(w, r, actor)
+	svc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
@@ -201,7 +203,7 @@ func (s *Server) handleMailPatch(w http.ResponseWriter, r *http.Request, actor s
 
 // handleMailDelete 把邮件移入回收站；没有回收站时彻底删除。
 func (s *Server) handleMailDelete(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMail(w, r, actor)
+	svc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
@@ -234,6 +236,89 @@ func (s *Server) handleMailDelete(w http.ResponseWriter, r *http.Request, actor 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "action": "destroyed"})
 }
 
+// handleMailAttachment 代理下载邮件附件。
+// 浏览器凭会话 Cookie 访问，网关以当前用户凭据向引擎取回内容后转发；
+// 响应头由网关重写（固定附件下载与防嗅探头），不原样透传引擎头部。
+func (s *Server) handleMailAttachment(w http.ResponseWriter, r *http.Request, actor string) {
+	svc, ok := s.openMailbox(w, r, actor)
+	if !ok {
+		return
+	}
+	blobID := strings.TrimSpace(r.PathValue("blobId"))
+	if blobID == "" || strings.ContainsAny(blobID, "/\r\n") {
+		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少附件标识")
+		return
+	}
+	q := r.URL.Query()
+	name := attachmentName(q.Get("name"))
+	typ := strings.TrimSpace(q.Get("type"))
+	resp, err := svc.DownloadBlob(r.Context(), blobID, name, typ)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		writeErr(w, http.StatusUnauthorized, "MAIL_AUTH_FAILED", "邮箱凭据已失效，请重新登录")
+		return
+	case resp.StatusCode == http.StatusNotFound:
+		writeErr(w, http.StatusNotFound, "ATTACHMENT_NOT_FOUND", "附件不存在或已被清理")
+		return
+	case resp.StatusCode != http.StatusOK:
+		writeErr(w, http.StatusBadGateway, "ENGINE_REJECTED", "邮件引擎未能返回附件")
+		return
+	}
+	if ct := safeContentType(typ); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store")
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 25<<20))
+}
+
+// attachmentName 把引擎给出的附件名收敛成安全的下载文件名：只取最后一段，去掉控制字符。
+func attachmentName(raw string) string {
+	name := strings.TrimSpace(raw)
+	if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
+		name = name[i+1:]
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '"' || r == ';' {
+			return -1
+		}
+		return r
+	}, name)
+	if name == "" || name == "." || name == ".." {
+		return "attachment.bin"
+	}
+	if len(name) > 120 {
+		name = name[:120]
+	}
+	return name
+}
+
+// safeContentType 只接受常见的文档与图片类型，其余一律按二进制流下发，避免浏览器把附件当页面执行。
+func safeContentType(t string) string {
+	base, _, err := mime.ParseMediaType(t)
+	if err != nil {
+		return ""
+	}
+	switch base {
+	case "application/pdf", "application/zip", "application/json",
+		"text/plain", "text/csv",
+		"image/png", "image/jpeg", "image/gif", "image/webp":
+		return base
+	}
+	if strings.HasPrefix(base, "application/vnd.") || strings.HasPrefix(base, "application/msword") {
+		return base
+	}
+	return ""
+}
+
 type mailSendReq struct {
 	To      []string `json:"to"`
 	Cc      []string `json:"cc"`
@@ -259,7 +344,7 @@ func splitAddrs(list []string) []string {
 
 // handleMailSend 以当前用户身份发信。
 func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor string) {
-	svc, ok := s.openMail(w, r, actor)
+	svc, ok := s.openMailbox(w, r, actor)
 	if !ok {
 		return
 	}
