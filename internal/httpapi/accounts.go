@@ -478,6 +478,45 @@ func (s *Server) handleAccountRestore(w http.ResponseWriter, r *http.Request, ac
 	writeJSON(w, http.StatusOK, out)
 }
 
+type accountPasswordReq struct {
+	Password string `json:"password"`
+}
+
+// handleAccountPasswordReset 管理员重置账号登录密码；重置后旧网页会话立即失效。
+func (s *Server) handleAccountPasswordReset(w http.ResponseWriter, r *http.Request, actor string) {
+	if !s.requireAdmin(w, actor) {
+		return
+	}
+	addr := strings.ToLower(strings.TrimSpace(r.PathValue("address")))
+	if _, err := validate.Address(addr); err != nil {
+		apiError(w, err)
+		return
+	}
+	if _, ok := s.registry.GetAccount(addr); !ok {
+		apiError(w, store.ErrNotFound)
+		return
+	}
+	var in accountPasswordReq
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if err := validate.Password(in.Password); err != nil {
+		apiError(w, err)
+		return
+	}
+	if err := s.admin.SetAccountPassword(r.Context(), addr, in.Password); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+		apiError(w, err)
+		return
+	}
+	s.registry.RevokeSessions(addr)
+	s.creds.Delete(addr)
+	s.registry.AppendAudit(store.Audit{
+		Actor: actor, Action: "account.password_reset", Target: addr, Result: "ok",
+		Detail: "管理员重置登录密码并吊销网页会话",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "address": addr})
+}
+
 // handleAccountDelete 删除账号：引擎侧先删，再清本地登记。
 func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, actor string) {
 	addr := strings.ToLower(strings.TrimSpace(r.PathValue("address")))

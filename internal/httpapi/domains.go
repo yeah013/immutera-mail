@@ -29,6 +29,16 @@ func (s *Server) authed(fn func(http.ResponseWriter, *http.Request, string)) htt
 	})
 }
 
+// authedAdmin 在会话校验之上要求管理员身份；所有管理接口统一走这里，避免普通账号越权。
+func (s *Server) authedAdmin(fn func(http.ResponseWriter, *http.Request, string)) http.Handler {
+	return s.authed(func(w http.ResponseWriter, r *http.Request, actor string) {
+		if !s.requireAdmin(w, actor) {
+			return
+		}
+		fn(w, r, actor)
+	})
+}
+
 // actor 从 Cookie 中解出登录主体，供留痕与管理接口使用。
 func (s *Server) actor(r *http.Request) (string, bool) {
 	c, err := r.Cookie(sessionCookie)

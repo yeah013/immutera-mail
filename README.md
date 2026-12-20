@@ -78,6 +78,22 @@ M2 的 Webmail 能力：
 - **会话与留痕**：会话票据加入签发时间与按账号全端下线机制；操作留痕覆盖域名修改、账号更新、离职交接、恢复与邮件列表操作
 - **新增接口**：`PATCH /api/v1/domains/{name}`、`POST /api/v1/accounts/{address}/offboard`、`POST /api/v1/accounts/{address}/restore`、`GET|POST /api/v1/mailing-lists`、`PUT|DELETE /api/v1/mailing-lists/{id}`；`PATCH /api/v1/accounts/{address}` 新增 `aliases`、`daily_send_limit`、`max_recipients`
 
+第 5 期能力（v1.0.0）：
+
+- **共享邮箱（Shared Mailbox）**：支持 sales@、support@、finance@ 等多人共用邮箱，管理员可在「共享邮箱」视图创建与委派成员，权限分为「只读 / 可回复 / 可代发」；共享邮箱拥有独立加密密码，成员无需共享密码即可登录使用
+- **共享邮箱 Webmail 协作**：普通账号登录后可在邮箱切换器中切换到被委派的共享邮箱，按权限查看、回复或代发邮件；发信时以「共享邮箱名义 + 操作人 Sender」发出，操作留痕动作 `shared_mail.send` 记录实际操作人与所属共享邮箱，管理员可查看发送记录
+- **部门与动态邮件组**：「部门」视图维护部门及部门组地址（如 all@、dev@），成员按账号部门归属自动同步为引擎动态邮件组（仅活跃且未转发的账号入组）；新员工入职/调岗自动进出组，非空部门禁止删除
+- **新增接口**：`GET|POST /api/v1/shared-mailboxes`、`PATCH|DELETE /api/v1/shared-mailboxes/{address}`、`GET /api/v1/shared-mailboxes/mine`、`GET /api/v1/shared-mailboxes/{address}/audit`、`GET|POST /api/v1/departments`、`PATCH|DELETE /api/v1/departments/{name}`、`POST /api/v1/departments/sync`；`GET /api/v1/mailing-lists` 返回动态邮件组（带 `dynamic:true`）
+
+第 6 期能力（v1.1.1）：
+
+- **共享邮箱直连客户端**：管理台共享邮箱新增「客户端」抽屉，展示 IMAP（993 SSL/TLS）、SMTP（587 STARTTLS）、POP3（995 SSL/TLS）连接参数，可查看/复制客户端密码，并支持一键重置密码（旧密码立即失效）；创建/编辑共享邮箱支持容量配额、单日外发上限与单封收件人上限
+- **共享邮箱独立外发风控**：共享邮箱发信按独立计数消耗每日额度，超限返回 429 `DAILY_SEND_LIMIT`；单封收件人上限独立生效，越限返回 400；管理员重置普通账号密码后即时吊销该账号网页会话
+- **企业目录同步（CSV）**：管理台新增「目录同步」视图，支持按中文/英文表头批量导入账号，自动创建缺失部门并同步动态邮件组；支持预演校验（不落库）、更新已有账号、别名/限额/停用状态设置、未提供密码的新账号生成一次性初始密码（仅展示一次）
+- **SCIM 2.0 入站**：提供 `/scim/v2` 标准的 ServiceProviderConfig / ResourceTypes / Schemas / Users / Groups 接口，使用 Bearer Token（SHA-256 存储）鉴权；支持用户创建/查询/过滤/更新/停用（删除为软停用并保留邮件）、组映射部门与动态邮件组（成员增删、改名迁移、组地址通过 `urn:immutera:mail:groupAddress` 扩展提供），管理台可生成/轮换/停用/启用/撤销令牌并查看最近同步结果
+- **管理面权限加固**：域名、账号、重置密码、邮件列表、共享邮箱、部门、目录同步、概览、审计、队列与中继等管理接口统一要求管理员权限，普通账号访问返回 403
+- **新增接口**：`GET /api/v1/shared-mailboxes/{address}/client-credentials`、`POST /api/v1/shared-mailboxes/{address}/client-password/rotate`、`POST /api/v1/accounts/{address}/password`、`POST /api/v1/directory/import`、`GET|PATCH /api/v1/directory/scim`、`POST|DELETE /api/v1/directory/scim/token`、`/scim/v2/*`
+
 ## 3. 快速开始
 
 ```bash

@@ -3,7 +3,7 @@
 
 import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
-  renderQueue, renderRelay, renderSharedMailboxes, renderDepartments,
+  renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
 } from './admin.js';
 import { renderMail, teardownMail } from './mail.js';
 import { renderContacts } from './contacts.js';
@@ -31,6 +31,7 @@ const ICON = {
   mailList: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 9h6M7 13h4"/><path d="M15 13h2M15 17h2"/></svg>',
   shared: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/><circle cx="18" cy="17" r="3" fill="var(--bg,#fff)"/><path d="M18 15.6v1.5l1 .7"/></svg>',
   dept: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="6" rx="1.5"/><rect x="2.5" y="15" width="7" height="6" rx="1.5"/><rect x="14.5" y="15" width="7" height="6" rx="1.5"/><path d="M12 9v3M6 15v-3h12v3"/></svg>',
+  directory: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 12h7M4 17h7"/><path d="M17 9v9M14 15l3 3 3-3"/></svg>',
 };
 
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="var(--brand)"/><rect x="13" y="19" width="38" height="26" rx="4" fill="none" stroke="var(--surface)" stroke-width="3.4"/><path d="M14.5 21.5 32 35l17.5-13.5" fill="none" stroke="var(--surface)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="47" cy="46" r="7" fill="var(--seal)"/></svg>`;
@@ -144,7 +145,7 @@ function renderLogin() {
             </div>
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.0.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.1.1</span></div>
         </div>
       </main>
     </div>`;
@@ -220,6 +221,7 @@ const VIEWS = {
   accounts: { label: '账号', icon: ICON.users, title: '账号管理', admin: true, render: renderAccounts },
   shared: { label: '共享邮箱', icon: ICON.shared, title: '共享邮箱', admin: true, render: renderSharedMailboxes },
   departments: { label: '部门', icon: ICON.dept, title: '部门与动态邮件组', admin: true, render: renderDepartments },
+  directory: { label: '目录同步', icon: ICON.directory, title: '目录同步', admin: true, render: renderDirectory },
   lists: { label: '邮件列表', icon: ICON.mailList, title: '邮件列表', admin: true, render: renderMailingLists },
   queue: { label: '队列', icon: ICON.queue, title: '队列投递', admin: true, render: renderQueue },
   relay: { label: '中继', icon: ICON.relay, title: '外发中继', admin: true, render: renderRelay },

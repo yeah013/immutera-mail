@@ -83,54 +83,79 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/session", s.handleLogout)
 	mux.HandleFunc("GET /api/v1/session", s.handleSession)
 
-	// 管理接口：域名、账号、留痕与同步重试，全部要求已登录
-	mux.Handle("GET /api/v1/domains", s.authed(s.handleDomainList))
-	mux.Handle("POST /api/v1/domains", s.authed(s.handleDomainCreate))
-	mux.Handle("PATCH /api/v1/domains/{name}", s.authed(s.handleDomainPatch))
-	mux.Handle("DELETE /api/v1/domains/{name}", s.authed(s.handleDomainDelete))
-	mux.Handle("POST /api/v1/domains/{name}/verify", s.authed(s.handleDomainVerify))
-	mux.Handle("GET /api/v1/accounts", s.authed(s.handleAccountList))
-	mux.Handle("POST /api/v1/accounts", s.authed(s.handleAccountCreate))
-	mux.Handle("PATCH /api/v1/accounts/{address}", s.authed(s.handleAccountPatch))
-	mux.Handle("DELETE /api/v1/accounts/{address}", s.authed(s.handleAccountDelete))
-	mux.Handle("POST /api/v1/accounts/{address}/offboard", s.authed(s.handleAccountOffboard))
-	mux.Handle("POST /api/v1/accounts/{address}/restore", s.authed(s.handleAccountRestore))
+	// 管理接口：统一要求管理员会话，普通账号仅能访问邮件/通讯录/日历
+	mux.Handle("GET /api/v1/domains", s.authedAdmin(s.handleDomainList))
+	mux.Handle("POST /api/v1/domains", s.authedAdmin(s.handleDomainCreate))
+	mux.Handle("PATCH /api/v1/domains/{name}", s.authedAdmin(s.handleDomainPatch))
+	mux.Handle("DELETE /api/v1/domains/{name}", s.authedAdmin(s.handleDomainDelete))
+	mux.Handle("POST /api/v1/domains/{name}/verify", s.authedAdmin(s.handleDomainVerify))
+	mux.Handle("GET /api/v1/accounts", s.authedAdmin(s.handleAccountList))
+	mux.Handle("POST /api/v1/accounts", s.authedAdmin(s.handleAccountCreate))
+	mux.Handle("PATCH /api/v1/accounts/{address}", s.authedAdmin(s.handleAccountPatch))
+	mux.Handle("DELETE /api/v1/accounts/{address}", s.authedAdmin(s.handleAccountDelete))
+	mux.Handle("POST /api/v1/accounts/{address}/offboard", s.authedAdmin(s.handleAccountOffboard))
+	mux.Handle("POST /api/v1/accounts/{address}/restore", s.authedAdmin(s.handleAccountRestore))
+	mux.Handle("POST /api/v1/accounts/{address}/password", s.authedAdmin(s.handleAccountPasswordReset))
 
 	// 邮件列表：对接引擎 x:MailingList 对象，分发类地址（all@、dev@ 等）
-	mux.Handle("GET /api/v1/mailing-lists", s.authed(s.handleMailingListList))
-	mux.Handle("POST /api/v1/mailing-lists", s.authed(s.handleMailingListCreate))
-	mux.Handle("PUT /api/v1/mailing-lists/{id}", s.authed(s.handleMailingListUpdate))
-	mux.Handle("DELETE /api/v1/mailing-lists/{id}", s.authed(s.handleMailingListDelete))
+	mux.Handle("GET /api/v1/mailing-lists", s.authedAdmin(s.handleMailingListList))
+	mux.Handle("POST /api/v1/mailing-lists", s.authedAdmin(s.handleMailingListCreate))
+	mux.Handle("PUT /api/v1/mailing-lists/{id}", s.authedAdmin(s.handleMailingListUpdate))
+	mux.Handle("DELETE /api/v1/mailing-lists/{id}", s.authedAdmin(s.handleMailingListDelete))
 	// 共享邮箱：独立引擎账号 + 成员角色矩阵（readonly / reply / send），发送留痕可查
-	mux.Handle("GET /api/v1/shared-mailboxes", s.authed(s.handleSharedMailboxList))
-	mux.Handle("POST /api/v1/shared-mailboxes", s.authed(s.handleSharedMailboxCreate))
+	mux.Handle("GET /api/v1/shared-mailboxes", s.authedAdmin(s.handleSharedMailboxList))
+	mux.Handle("POST /api/v1/shared-mailboxes", s.authedAdmin(s.handleSharedMailboxCreate))
 	mux.Handle("GET /api/v1/shared-mailboxes/mine", s.authed(s.handleSharedMailboxMine))
-	mux.Handle("PATCH /api/v1/shared-mailboxes/{address}", s.authed(s.handleSharedMailboxPatch))
-	mux.Handle("DELETE /api/v1/shared-mailboxes/{address}", s.authed(s.handleSharedMailboxDelete))
+	mux.Handle("PATCH /api/v1/shared-mailboxes/{address}", s.authedAdmin(s.handleSharedMailboxPatch))
+	mux.Handle("DELETE /api/v1/shared-mailboxes/{address}", s.authedAdmin(s.handleSharedMailboxDelete))
 	mux.Handle("GET /api/v1/shared-mailboxes/{address}/audit", s.authed(s.handleSharedMailboxAudit))
+	mux.Handle("GET /api/v1/shared-mailboxes/{address}/client-credentials", s.authedAdmin(s.handleSharedMailboxClientCredentials))
+	mux.Handle("POST /api/v1/shared-mailboxes/{address}/client-password/rotate", s.authedAdmin(s.handleSharedMailboxRotatePassword))
 
 	// 部门与动态邮件组：账号归属部门，活跃成员自动同步到引擎 MailingList
-	mux.Handle("GET /api/v1/departments", s.authed(s.handleDepartmentList))
-	mux.Handle("POST /api/v1/departments", s.authed(s.handleDepartmentCreate))
-	mux.Handle("POST /api/v1/departments/sync", s.authed(s.handleDepartmentSyncAll))
-	mux.Handle("PATCH /api/v1/departments/{name}", s.authed(s.handleDepartmentPatch))
-	mux.Handle("DELETE /api/v1/departments/{name}", s.authed(s.handleDepartmentDelete))
+	mux.Handle("GET /api/v1/departments", s.authedAdmin(s.handleDepartmentList))
+	mux.Handle("POST /api/v1/departments", s.authedAdmin(s.handleDepartmentCreate))
+	mux.Handle("POST /api/v1/departments/sync", s.authedAdmin(s.handleDepartmentSyncAll))
+	mux.Handle("PATCH /api/v1/departments/{name}", s.authedAdmin(s.handleDepartmentPatch))
+	mux.Handle("DELETE /api/v1/departments/{name}", s.authedAdmin(s.handleDepartmentDelete))
 
-	mux.Handle("GET /api/v1/overview", s.authed(s.handleOverview))
-	mux.Handle("GET /api/v1/audit", s.authed(s.handleAudit))
-	mux.Handle("POST /api/v1/sync", s.authed(s.handleResync))
+	// 企业目录同步：CSV 批量导入 + SCIM 2.0 配置与入站端点
+	mux.Handle("POST /api/v1/directory/import", s.authedAdmin(s.handleDirectoryImport))
+	mux.Handle("GET /api/v1/directory/scim", s.authedAdmin(s.handleDirectorySCIMConfig))
+	mux.Handle("PATCH /api/v1/directory/scim", s.authedAdmin(s.handleDirectorySCIMPatch))
+	mux.Handle("POST /api/v1/directory/scim/token", s.authedAdmin(s.handleDirectorySCIMTokenCreate))
+	mux.Handle("DELETE /api/v1/directory/scim/token", s.authedAdmin(s.handleDirectorySCIMRevoke))
+	mux.HandleFunc("GET /scim/v2/ServiceProviderConfig", s.scimAuth(s.handleSCIMServiceProviderConfig))
+	mux.HandleFunc("GET /scim/v2/ResourceTypes", s.scimAuth(s.handleSCIMResourceTypes))
+	mux.HandleFunc("GET /scim/v2/Schemas", s.scimAuth(s.handleSCIMSchemas))
+	mux.HandleFunc("GET /scim/v2/Users", s.scimAuth(s.handleSCIMUserList))
+	mux.HandleFunc("POST /scim/v2/Users", s.scimAuth(s.handleSCIMUserCreate))
+	mux.HandleFunc("GET /scim/v2/Users/{id}", s.scimAuth(s.handleSCIMUserGet))
+	mux.HandleFunc("PUT /scim/v2/Users/{id}", s.scimAuth(s.handleSCIMUserPut))
+	mux.HandleFunc("PATCH /scim/v2/Users/{id}", s.scimAuth(s.handleSCIMUserPatch))
+	mux.HandleFunc("DELETE /scim/v2/Users/{id}", s.scimAuth(s.handleSCIMUserDelete))
+	mux.HandleFunc("GET /scim/v2/Groups", s.scimAuth(s.handleSCIMGroupList))
+	mux.HandleFunc("POST /scim/v2/Groups", s.scimAuth(s.handleSCIMGroupCreate))
+	mux.HandleFunc("GET /scim/v2/Groups/{id}", s.scimAuth(s.handleSCIMGroupGet))
+	mux.HandleFunc("PUT /scim/v2/Groups/{id}", s.scimAuth(s.handleSCIMGroupPut))
+	mux.HandleFunc("PATCH /scim/v2/Groups/{id}", s.scimAuth(s.handleSCIMGroupPatch))
+	mux.HandleFunc("DELETE /scim/v2/Groups/{id}", s.scimAuth(s.handleSCIMGroupDelete))
+
+	mux.Handle("GET /api/v1/overview", s.authedAdmin(s.handleOverview))
+	mux.Handle("GET /api/v1/audit", s.authedAdmin(s.handleAudit))
+	mux.Handle("POST /api/v1/sync", s.authedAdmin(s.handleResync))
 
 	// 队列投递管理：查看引擎发送队列、重试/取消、暂停/恢复 MTA 投递
-	mux.Handle("GET /api/v1/queue", s.authed(s.handleQueueList))
-	mux.Handle("POST /api/v1/queue/pause", s.authed(s.handleQueuePause))
-	mux.Handle("POST /api/v1/queue/resume", s.authed(s.handleQueueResume))
-	mux.Handle("POST /api/v1/queue/{id}/retry", s.authed(s.handleQueueRetry))
-	mux.Handle("DELETE /api/v1/queue/{id}", s.authed(s.handleQueueCancel))
+	mux.Handle("GET /api/v1/queue", s.authedAdmin(s.handleQueueList))
+	mux.Handle("POST /api/v1/queue/pause", s.authedAdmin(s.handleQueuePause))
+	mux.Handle("POST /api/v1/queue/resume", s.authedAdmin(s.handleQueueResume))
+	mux.Handle("POST /api/v1/queue/{id}/retry", s.authedAdmin(s.handleQueueRetry))
+	mux.Handle("DELETE /api/v1/queue/{id}", s.authedAdmin(s.handleQueueCancel))
 
 	// 外发中继：读取/保存引擎 Relay 路由与默认外发策略，测试 SMTP 连接与认证
-	mux.Handle("GET /api/v1/relay", s.authed(s.handleRelayGet))
-	mux.Handle("PUT /api/v1/relay", s.authed(s.handleRelaySave))
-	mux.Handle("POST /api/v1/relay/test", s.authed(s.handleRelayTest))
+	mux.Handle("GET /api/v1/relay", s.authedAdmin(s.handleRelayGet))
+	mux.Handle("PUT /api/v1/relay", s.authedAdmin(s.handleRelaySave))
+	mux.Handle("POST /api/v1/relay/test", s.authedAdmin(s.handleRelayTest))
 
 	// 邮件接口：以当前登录用户的凭据访问引擎，供三栏视图与写信使用
 	mux.Handle("GET /api/v1/mail/mailboxes", s.authed(s.handleMailMailboxes))
@@ -426,6 +451,11 @@ func securityHeaders(next http.Handler) http.Handler {
 // sameOriginWrites 拒绝跨站发起的写请求：浏览器若带 Origin 头，其主机必须与本次请求的 Host 一致。
 func sameOriginWrites(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// SCIM 由外部目录服务（服务端到服务端）调用，使用 Bearer Token 鉴权，不适用浏览器同源策略。
+		if strings.HasPrefix(r.URL.Path, "/scim/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions:
 		default:

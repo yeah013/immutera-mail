@@ -61,6 +61,7 @@ type Account struct {
 	ForwardTo      string    `json:"forward_to,omitempty"`       // 离职交接的接手人
 	ForwardRuleID  string    `json:"forward_rule_id,omitempty"`  // 引擎侧转发规则 id
 	Department     string    `json:"department,omitempty"`       // 所属部门（用于动态邮件组）
+	ExternalID     string    `json:"external_id,omitempty"`      // SCIM / 目录源的外部标识
 	State          SyncState `json:"sync_state"`
 	LastError      string    `json:"last_error,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
@@ -76,13 +77,16 @@ type SharedMember struct {
 // SharedMailbox 是共享邮箱登记项。它是引擎里的独立账号，密码密文只保存在网关侧，
 // 成员通过网关代理访问并按角色获得只读 / 可回复 / 可代发权限。
 type SharedMailbox struct {
-	Address     string         `json:"address"`
-	DisplayName string         `json:"display_name"`
-	Description string         `json:"description,omitempty"`
-	Secret      string         `json:"secret,omitempty"` // AES-GCM 加密后的引擎密码，API 层绝不返回
-	Members     []SharedMember `json:"members,omitempty"`
-	CreatedAt   time.Time      `json:"created_at"`
-	UpdatedAt   time.Time      `json:"updated_at"`
+	Address        string         `json:"address"`
+	DisplayName    string         `json:"display_name"`
+	Description    string         `json:"description,omitempty"`
+	Secret         string         `json:"secret,omitempty"` // AES-GCM 加密后的引擎密码，API 层绝不返回
+	QuotaBytes     int64          `json:"quota_bytes,omitempty"`
+	DailySendLimit int            `json:"daily_send_limit,omitempty"` // 共享邮箱单日外发上限，0 为不限
+	MaxRecipients  int            `json:"max_recipients,omitempty"`   // 共享邮箱单封收件人上限，0 为默认 100
+	Members        []SharedMember `json:"members,omitempty"`
+	CreatedAt      time.Time      `json:"created_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
 }
 
 // Department 是部门登记项；GroupAddress 非空时对应引擎里由网关托管的动态邮件列表。
@@ -90,8 +94,22 @@ type Department struct {
 	Name         string    `json:"name"`
 	Description  string    `json:"description,omitempty"`
 	GroupAddress string    `json:"group_address,omitempty"`
+	ExternalID   string    `json:"external_id,omitempty"` // SCIM 组外部标识
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// DirectorySync 是企业目录同步（SCIM 2.0）的配置与最近一次同步摘要。
+// 接入令牌只保存 SHA-256 摘要与末四位提示，明文只在生成时返回一次。
+type DirectorySync struct {
+	Enabled        bool      `json:"enabled"`
+	TokenHash      string    `json:"token_hash,omitempty"`
+	TokenHint      string    `json:"token_hint,omitempty"`
+	DefaultDomain  string    `json:"default_domain,omitempty"`
+	LastSyncAt     time.Time `json:"last_sync_at,omitempty"`
+	LastSyncTarget string    `json:"last_sync_target,omitempty"`
+	LastSyncResult string    `json:"last_sync_result,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at,omitempty"`
 }
 
 // Audit 是一条操作留痕，用于界面展示与事后追责。
@@ -122,6 +140,7 @@ type Registry struct {
 	sendCounts      map[string]sendCounter // address -> 当日外发计数（按北京时间）
 	sharedMailboxes map[string]*SharedMailbox
 	departments     map[string]*Department // key 为 normalizeDeptName
+	directory       DirectorySync
 }
 
 type persistedState struct {
@@ -132,6 +151,7 @@ type persistedState struct {
 	SendCounts      map[string]sendCounter `json:"send_counts,omitempty"`
 	SharedMailboxes []SharedMailbox        `json:"shared_mailboxes,omitempty"`
 	Departments     []Department           `json:"departments,omitempty"`
+	DirectorySync   DirectorySync          `json:"directory_sync,omitempty"`
 }
 
 // New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
@@ -220,6 +240,7 @@ func (r *Registry) load() {
 		d.GroupAddress = strings.ToLower(strings.TrimSpace(d.GroupAddress))
 		r.departments[normalizeDeptName(d.Name)] = &d
 	}
+	r.directory = st.DirectorySync
 }
 
 // saveLocked 原子写入状态文件；调用方必须已持有写锁。
@@ -235,6 +256,7 @@ func (r *Registry) saveLocked() {
 		SendCounts:      r.sendCounts,
 		SharedMailboxes: make([]SharedMailbox, 0, len(r.sharedMailboxes)),
 		Departments:     make([]Department, 0, len(r.departments)),
+		DirectorySync:   r.directory,
 	}
 	for _, d := range r.domains {
 		st.Domains = append(st.Domains, *d)
@@ -412,6 +434,7 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 		cur.ForwardTo = strings.ToLower(strings.TrimSpace(a.ForwardTo))
 		cur.ForwardRuleID = a.ForwardRuleID
 		cur.Department = strings.TrimSpace(a.Department)
+		cur.ExternalID = strings.TrimSpace(a.ExternalID)
 		if a.State != "" {
 			cur.State = a.State
 		}
@@ -433,6 +456,7 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 		ForwardTo:      strings.ToLower(strings.TrimSpace(a.ForwardTo)),
 		ForwardRuleID:  a.ForwardRuleID,
 		Department:     strings.TrimSpace(a.Department),
+		ExternalID:     strings.TrimSpace(a.ExternalID),
 		State:          orDefaultState(a.State, StatePending),
 		LastError:      a.LastError,
 		CreatedAt:      now,
@@ -605,6 +629,11 @@ func (r *Registry) UpsertSharedMailbox(in SharedMailbox) (SharedMailbox, error) 
 		if in.Secret != "" {
 			cur.Secret = in.Secret
 		}
+		if in.QuotaBytes > 0 {
+			cur.QuotaBytes = in.QuotaBytes
+		}
+		cur.DailySendLimit = in.DailySendLimit
+		cur.MaxRecipients = in.MaxRecipients
 		cur.Members = members
 		cur.UpdatedAt = now
 		out := *cur
@@ -612,13 +641,16 @@ func (r *Registry) UpsertSharedMailbox(in SharedMailbox) (SharedMailbox, error) 
 		return out, nil
 	}
 	item := &SharedMailbox{
-		Address:     addr,
-		DisplayName: in.DisplayName,
-		Description: strings.TrimSpace(in.Description),
-		Secret:      in.Secret,
-		Members:     members,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		Address:        addr,
+		DisplayName:    in.DisplayName,
+		Description:    strings.TrimSpace(in.Description),
+		Secret:         in.Secret,
+		QuotaBytes:     in.QuotaBytes,
+		DailySendLimit: in.DailySendLimit,
+		MaxRecipients:  in.MaxRecipients,
+		Members:        members,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 	r.sharedMailboxes[addr] = item
 	out := *item
@@ -705,6 +737,9 @@ func (r *Registry) UpsertDepartment(in Department) (Department, error) {
 		cur.Name = name
 		cur.Description = strings.TrimSpace(in.Description)
 		cur.GroupAddress = group
+		if strings.TrimSpace(in.ExternalID) != "" {
+			cur.ExternalID = strings.TrimSpace(in.ExternalID)
+		}
 		cur.UpdatedAt = now
 		out := *cur
 		r.saveLocked()
@@ -714,6 +749,7 @@ func (r *Registry) UpsertDepartment(in Department) (Department, error) {
 		Name:         name,
 		Description:  strings.TrimSpace(in.Description),
 		GroupAddress: group,
+		ExternalID:   strings.TrimSpace(in.ExternalID),
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
@@ -809,6 +845,35 @@ func (r *Registry) ListAuditByTarget(action, target string, limit int) []Audit {
 		}
 	}
 	return out
+}
+
+// ---------- 企业目录同步（SCIM） ----------
+
+// GetDirectorySync 返回企业目录同步配置副本（含令牌摘要，不对外直接暴露）。
+func (r *Registry) GetDirectorySync() DirectorySync {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.directory
+}
+
+// SetDirectorySync 覆盖保存目录同步配置。
+func (r *Registry) SetDirectorySync(in DirectorySync) DirectorySync {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	in.UpdatedAt = time.Now().UTC()
+	r.directory = in
+	r.saveLocked()
+	return r.directory
+}
+
+// RecordDirectorySync 记录一次目录同步活动摘要（用于管理台展示最近同步状态）。
+func (r *Registry) RecordDirectorySync(target, result string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.directory.LastSyncAt = time.Now().UTC()
+	r.directory.LastSyncTarget = target
+	r.directory.LastSyncResult = result
+	r.saveLocked()
 }
 
 // ---------- 留痕与统计 ----------

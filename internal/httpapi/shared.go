@@ -95,13 +95,17 @@ func randomStrongPassword() (string, error) {
 
 // sharedMailboxView 是共享邮箱对外展示结构，绝不包含引擎密码密文。
 type sharedMailboxView struct {
-	Address     string               `json:"address"`
-	DisplayName string               `json:"display_name"`
-	Description string               `json:"description,omitempty"`
-	Members     []store.SharedMember `json:"members"`
-	Role        string               `json:"role,omitempty"`
-	CreatedAt   time.Time            `json:"created_at"`
-	UpdatedAt   time.Time            `json:"updated_at"`
+	Address        string               `json:"address"`
+	DisplayName    string               `json:"display_name"`
+	Description    string               `json:"description,omitempty"`
+	QuotaBytes     int64                `json:"quota_bytes,omitempty"`
+	DailySendLimit int                  `json:"daily_send_limit"`
+	MaxRecipients  int                  `json:"max_recipients"`
+	ClientAccess   bool                 `json:"client_access"`
+	Members        []store.SharedMember `json:"members"`
+	Role           string               `json:"role,omitempty"`
+	CreatedAt      time.Time            `json:"created_at"`
+	UpdatedAt      time.Time            `json:"updated_at"`
 }
 
 func sharedView(m store.SharedMailbox, role string) sharedMailboxView {
@@ -111,7 +115,9 @@ func sharedView(m store.SharedMailbox, role string) sharedMailboxView {
 	}
 	return sharedMailboxView{
 		Address: m.Address, DisplayName: m.DisplayName, Description: m.Description,
-		Members: members, Role: role, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
+		QuotaBytes: m.QuotaBytes, DailySendLimit: m.DailySendLimit, MaxRecipients: m.MaxRecipients,
+		ClientAccess: m.Secret != "",
+		Members:      members, Role: role, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
 	}
 }
 
@@ -121,17 +127,33 @@ type sharedMemberReq struct {
 }
 
 type sharedMailboxCreateReq struct {
-	Address     string            `json:"address"`
-	DisplayName string            `json:"display_name"`
-	Description string            `json:"description"`
-	Members     []sharedMemberReq `json:"members"`
-	QuotaBytes  int64             `json:"quota_bytes"`
+	Address        string            `json:"address"`
+	DisplayName    string            `json:"display_name"`
+	Description    string            `json:"description"`
+	Members        []sharedMemberReq `json:"members"`
+	QuotaBytes     int64             `json:"quota_bytes"`
+	DailySendLimit int               `json:"daily_send_limit"`
+	MaxRecipients  int               `json:"max_recipients"`
 }
 
 type sharedMailboxPatchReq struct {
-	DisplayName *string            `json:"display_name"`
-	Description *string            `json:"description"`
-	Members     *[]sharedMemberReq `json:"members"`
+	DisplayName    *string            `json:"display_name"`
+	Description    *string            `json:"description"`
+	Members        *[]sharedMemberReq `json:"members"`
+	QuotaBytes     *int64             `json:"quota_bytes"`
+	DailySendLimit *int               `json:"daily_send_limit"`
+	MaxRecipients  *int               `json:"max_recipients"`
+}
+
+// validateSharedLimits 校验共享邮箱的外发风控边界（与普通账号保持一致）。
+func validateSharedLimits(daily, maxRecipients int) error {
+	if daily < 0 || daily > 100000 {
+		return &validate.FieldError{Field: "daily_send_limit", Message: "单日外发上限需在 0–100000 之间（0 表示不限）"}
+	}
+	if maxRecipients < 0 || maxRecipients > 1000 {
+		return &validate.FieldError{Field: "max_recipients", Message: "单封收件人上限需在 0–1000 之间（0 表示默认 100）"}
+	}
+	return nil
 }
 
 func (s *Server) normalizeSharedMembers(raw []sharedMemberReq, sharedAddr string) ([]store.SharedMember, error) {
@@ -244,6 +266,10 @@ func (s *Server) handleSharedMailboxCreate(w http.ResponseWriter, r *http.Reques
 		apiError(w, err)
 		return
 	}
+	if err := validateSharedLimits(in.DailySendLimit, in.MaxRecipients); err != nil {
+		apiError(w, err)
+		return
+	}
 	pwd, err := randomStrongPassword()
 	if err != nil {
 		apiError(w, err)
@@ -258,8 +284,16 @@ func (s *Server) handleSharedMailboxCreate(w http.ResponseWriter, r *http.Reques
 		apiError(w, err)
 		return
 	}
+	if in.DailySendLimit > 0 {
+		if err := s.admin.SyncAccountThrottle(r.Context(), addr, in.DailySendLimit); err != nil {
+			_ = s.admin.DestroyAccount(r.Context(), addr)
+			apiError(w, err)
+			return
+		}
+	}
 	saved, err := s.registry.UpsertSharedMailbox(store.SharedMailbox{
 		Address: addr, DisplayName: display, Description: desc, Secret: enc, Members: members,
+		QuotaBytes: quota, DailySendLimit: in.DailySendLimit, MaxRecipients: in.MaxRecipients,
 	})
 	if err != nil {
 		_ = s.admin.DestroyAccount(r.Context(), addr) // 本地登记失败时回滚引擎账号
@@ -295,6 +329,8 @@ func (s *Server) handleSharedMailboxPatch(w http.ResponseWriter, r *http.Request
 	if !decodeJSON(w, r, &in) {
 		return
 	}
+	patch := map[string]any{}
+	throttleChanged := false
 	if in.DisplayName != nil {
 		display, err := validate.DisplayName(*in.DisplayName)
 		if err != nil {
@@ -305,6 +341,7 @@ func (s *Server) handleSharedMailboxPatch(w http.ResponseWriter, r *http.Request
 			display = cur.Address
 		}
 		cur.DisplayName = display
+		patch["description"] = display
 	}
 	if in.Description != nil {
 		desc := strings.TrimSpace(*in.Description)
@@ -322,17 +359,46 @@ func (s *Server) handleSharedMailboxPatch(w http.ResponseWriter, r *http.Request
 		}
 		cur.Members = members
 	}
-	if err := s.admin.UpdateAccount(r.Context(), addr, map[string]any{"description": cur.DisplayName}); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+	if in.QuotaBytes != nil {
+		if err := validate.QuotaBytes(*in.QuotaBytes); err != nil {
+			apiError(w, err)
+			return
+		}
+		cur.QuotaBytes = *in.QuotaBytes
+		patch["quotas"] = map[string]any{"maxDiskQuota": *in.QuotaBytes}
+	}
+	if in.DailySendLimit != nil {
+		cur.DailySendLimit = *in.DailySendLimit
+		throttleChanged = true
+	}
+	if in.MaxRecipients != nil {
+		cur.MaxRecipients = *in.MaxRecipients
+	}
+	if err := validateSharedLimits(cur.DailySendLimit, cur.MaxRecipients); err != nil {
 		apiError(w, err)
 		return
+	}
+	if len(patch) == 0 {
+		patch["description"] = cur.DisplayName
+	}
+	if err := s.admin.UpdateAccount(r.Context(), addr, patch); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+		apiError(w, err)
+		return
+	}
+	if throttleChanged {
+		if err := s.admin.SyncAccountThrottle(r.Context(), addr, cur.DailySendLimit); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+			apiError(w, err)
+			return
+		}
 	}
 	saved, err := s.registry.UpsertSharedMailbox(cur)
 	if err != nil {
 		apiError(w, err)
 		return
 	}
+	detail := "成员 " + itoa(len(saved.Members)) + " 人；每日上限 " + itoa(saved.DailySendLimit) + " 封；单封上限 " + itoa(saved.MaxRecipients) + " 人"
 	s.registry.AppendAudit(store.Audit{
-		Actor: actor, Action: "shared_mailbox.update", Target: addr, Result: "ok", Detail: "成员 " + itoa(len(saved.Members)) + " 人",
+		Actor: actor, Action: "shared_mailbox.update", Target: addr, Result: "ok", Detail: detail,
 	})
 	writeJSON(w, http.StatusOK, sharedView(saved, ""))
 }
@@ -347,9 +413,13 @@ func (s *Server) handleSharedMailboxDelete(w http.ResponseWriter, r *http.Reques
 		apiError(w, err)
 		return
 	}
-	if _, ok := s.registry.GetSharedMailbox(addr); !ok {
+	cur, ok := s.registry.GetSharedMailbox(addr)
+	if !ok {
 		apiError(w, store.ErrNotFound)
 		return
+	}
+	if cur.DailySendLimit > 0 {
+		_ = s.admin.SyncAccountThrottle(r.Context(), addr, 0)
 	}
 	if err := s.admin.DestroyAccount(r.Context(), addr); err != nil {
 		if !errors.Is(err, jmap.ErrNoEngine) && !errors.Is(err, jmap.ErrNotFoundOnEngine) {
@@ -384,6 +454,98 @@ func (s *Server) handleSharedMailboxAudit(w http.ResponseWriter, r *http.Request
 	}
 	items := s.registry.ListAuditByTarget("shared_mail.send", addr, 200)
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items), "mailbox": addr})
+}
+
+// sharedClientConfig 生成共享邮箱客户端接入参数；服务器地址取当前请求主机名。
+func (s *Server) sharedClientConfig(r *http.Request, addr, password string) map[string]any {
+	host := strings.TrimSpace(r.Host)
+	if i := strings.LastIndex(host, ":"); i > 0 {
+		host = host[:i]
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	return map[string]any{
+		"address":  addr,
+		"username": addr,
+		"password": password,
+		"imap":     map[string]any{"host": host, "port": 993, "security": "SSL/TLS"},
+		"smtp":     map[string]any{"host": host, "port": 587, "security": "STARTTLS"},
+		"pop3":     map[string]any{"host": host, "port": 995, "security": "SSL/TLS"},
+		"note":     "IMAP/POP3/SMTP 直连客户端使用共享邮箱账号密码登录；直连发信不会记录网页操作人，建议优先使用 Webmail。",
+	}
+}
+
+// handleSharedMailboxClientCredentials 查看共享邮箱的客户端接入密码（管理员）。
+func (s *Server) handleSharedMailboxClientCredentials(w http.ResponseWriter, r *http.Request, actor string) {
+	if !s.requireAdmin(w, actor) {
+		return
+	}
+	addr, err := validate.Address(r.PathValue("address"))
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	m, ok := s.registry.GetSharedMailbox(addr)
+	if !ok {
+		apiError(w, store.ErrNotFound)
+		return
+	}
+	if strings.TrimSpace(m.Secret) == "" {
+		writeErr(w, http.StatusConflict, "CLIENT_ACCESS_UNAVAILABLE", "该共享邮箱尚未生成客户端密码，请先重置密码")
+		return
+	}
+	pwd, err := s.decryptSecret(m.Secret)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	s.registry.AppendAudit(store.Audit{
+		Actor: actor, Action: "shared_mailbox.client_access", Target: addr, Result: "ok", Detail: "查看共享邮箱客户端访问凭据",
+	})
+	writeJSON(w, http.StatusOK, s.sharedClientConfig(r, addr, pwd))
+}
+
+// handleSharedMailboxRotatePassword 重置共享邮箱客户端密码，更新引擎凭据并替换登记簿密文。
+func (s *Server) handleSharedMailboxRotatePassword(w http.ResponseWriter, r *http.Request, actor string) {
+	if !s.requireAdmin(w, actor) {
+		return
+	}
+	addr, err := validate.Address(r.PathValue("address"))
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	cur, ok := s.registry.GetSharedMailbox(addr)
+	if !ok {
+		apiError(w, store.ErrNotFound)
+		return
+	}
+	pwd, err := randomStrongPassword()
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	enc, err := s.encryptSecret(pwd)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	if err := s.admin.SetAccountPassword(r.Context(), addr, pwd); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+		apiError(w, err)
+		return
+	}
+	cur.Secret = enc
+	saved, err := s.registry.UpsertSharedMailbox(cur)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	s.registry.AppendAudit(store.Audit{
+		Actor: actor, Action: "shared_mailbox.password_rotate", Target: addr, Result: "ok",
+		Detail: "已重置共享邮箱客户端密码，旧密码无法再次登录",
+	})
+	writeJSON(w, http.StatusOK, s.sharedClientConfig(r, saved.Address, pwd))
 }
 
 func itoa(n int) string {

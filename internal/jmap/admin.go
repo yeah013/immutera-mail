@@ -361,6 +361,19 @@ func (a *Admin) UpdateAccount(ctx context.Context, addr string, patch map[string
 	return nil
 }
 
+// SetAccountPassword 更新引擎账号的登录密码（credentials 下的 Password 凭据）。
+// 共享邮箱客户端密码重置与管理员重置普通账号密码共用该方法。
+func (a *Admin) SetAccountPassword(ctx context.Context, addr, password string) error {
+	if strings.TrimSpace(password) == "" {
+		return fmt.Errorf("%w: empty password", ErrBadPayload)
+	}
+	return a.UpdateAccount(ctx, addr, map[string]any{
+		"credentials": map[string]any{
+			"0": map[string]any{"@type": "Password", "secret": password},
+		},
+	})
+}
+
 // SetAccountAliases 整体替换账号别名列表；aliases 必须是完整的新列表（可为空）。
 func (a *Admin) SetAccountAliases(ctx context.Context, addr string, aliases []string) error {
 	obj := make(map[string]any, len(aliases))

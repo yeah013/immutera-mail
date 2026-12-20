@@ -852,10 +852,13 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 	}
 	out.Attachments = atts
 
-	// 外发风控：单封收件人上限 + 账号当日外发封数上限（按北京时间自然日）。
+	// 外发风控：单封收件人上限 + 当日外发封数上限（按北京时间自然日）。
+	// 普通账号按登录账号计数；共享邮箱按共享地址独立计数，沿用共享邮箱自己的限额。
 	totalRecipients := len(out.To) + len(out.Cc) + len(out.Bcc)
 	maxRecipients := 100
 	dailyLimit := 0
+	quotaKey := actor
+	reserveQuota := false
 	acct, hasAcct := s.registry.GetAccount(actor)
 	if hasAcct {
 		if acct.Disabled {
@@ -866,6 +869,17 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 			maxRecipients = acct.MaxRecipients
 		}
 		dailyLimit = acct.DailySendLimit
+		reserveQuota = true
+	}
+	if acc.shared {
+		quotaKey = "shared:" + acc.mailbox
+		reserveQuota = true
+		if sh, ok := s.registry.GetSharedMailbox(acc.mailbox); ok {
+			if sh.MaxRecipients > 0 {
+				maxRecipients = sh.MaxRecipients
+			}
+			dailyLimit = sh.DailySendLimit
+		}
 	}
 	if totalRecipients > maxRecipients {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
@@ -876,8 +890,8 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 	}
 	day := todayCST()
 	reserved := false
-	if hasAcct {
-		used, allowed := s.registry.ConsumeSendQuota(actor, day, dailyLimit)
+	if reserveQuota {
+		used, allowed := s.registry.ConsumeSendQuota(quotaKey, day, dailyLimit)
 		if !allowed {
 			writeErr(w, http.StatusTooManyRequests, "DAILY_SEND_LIMIT",
 				"今日外发已达上限（"+strconv.Itoa(dailyLimit)+" 封，已用 "+strconv.Itoa(used)+" 封），请明日再试或联系管理员调整")
@@ -894,7 +908,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 	draftID, err := svc.Send(r.Context(), out)
 	if err != nil {
 		if reserved {
-			s.registry.RefundSendQuota(actor, day)
+			s.registry.RefundSendQuota(quotaKey, day)
 		}
 		apiError(w, err)
 		return

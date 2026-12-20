@@ -387,9 +387,10 @@ export async function renderAccounts(root, ctx) {
       : `<button class="btn tiny" data-offboard="${esc(a.address)}">离职交接</button>`;
     const toggleBtn = a.forward_to ? ''
       : `<button class="btn tiny" data-toggle="${esc(a.address)}" data-disabled="${a.disabled}">${a.disabled ? '启用' : '停用'}</button>`;
+    const dirLine = a.external_id ? `<div class="meta-line">目录 ID：${esc(a.external_id)}</div>` : '';
     return `
     <tr>
-      <td><b>${esc(a.address)}</b>${a.display_name ? `<div class="err">${esc(a.display_name)}</div>` : ''}${aliasChips}</td>
+      <td><b>${esc(a.address)}</b>${a.display_name ? `<div class="err">${esc(a.display_name)}</div>` : ''}${aliasChips}${dirLine}</td>
       <td>${a.department ? `<span class="badge info">${esc(a.department)}</span>` : '<span class="muted">未分配</span>'}</td>
       <td>${esc(a.domain)}</td>
       <td>${fmtSize(a.quota_bytes)}</td>
@@ -398,6 +399,7 @@ export async function renderAccounts(root, ctx) {
       <td>${badge(a.sync_state)}${a.last_error ? `<div class="err">${esc(a.last_error)}</div>` : ''}</td>
       <td class="ops">
         <button class="btn tiny" data-edit="${esc(a.address)}">编辑</button>
+        <button class="btn tiny" data-reset-pwd="${esc(a.address)}" title="重置登录密码">${ICONS.key}</button>
         ${restoreBtn}
         ${toggleBtn}
         <button class="btn tiny danger" data-del="${esc(a.address)}">${ICONS.trash}</button>
@@ -452,6 +454,10 @@ export async function renderAccounts(root, ctx) {
     const a = data.items.find((x) => x.address === b.dataset.edit);
     b.addEventListener('click', () => accountEditForm(root, ctx, a, departments));
   });
+  root.querySelectorAll('[data-reset-pwd]').forEach((b) => {
+    const a = data.items.find((x) => x.address === b.dataset.resetPwd);
+    b.addEventListener('click', () => accountPasswordForm(root, ctx, a));
+  });
   root.querySelectorAll('[data-offboard]').forEach((b) => {
     const a = data.items.find((x) => x.address === b.dataset.offboard);
     b.addEventListener('click', () => offboardForm(root, ctx, a, data.items));
@@ -468,6 +474,43 @@ export async function renderAccounts(root, ctx) {
         ctx.toast(e.message, 'bad');
       }
     });
+  });
+}
+
+function accountPasswordForm(root, ctx, a) {
+  const box = root.querySelector('#drawer');
+  if (!a) return;
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer" id="apf">
+      <h3>重置登录密码 · ${esc(a.address)}</h3>
+      <p class="sub">重置后该账号的网页会话会立即失效，需要使用新密码重新登录。</p>
+      <label class="field"><span>新密码</span>
+        <input id="ap-pwd" type="password" autocomplete="new-password" placeholder="至少 10 位且包含大小写、数字与符号" required>
+        <em>口令将写入引擎账号；适用于目录同步/批量导入创建的账号首次设置密码</em>
+      </label>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="ap-cancel">取消</button>
+        <button type="submit" class="btn primary">确认重置</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#ap-cancel').addEventListener('click', close);
+  box.querySelector('#apf').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const password = box.querySelector('#ap-pwd').value;
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      await ctx.api(`/accounts/${encodeURIComponent(a.address)}/password`, {
+        method: 'POST', body: JSON.stringify({ password }),
+      });
+      ctx.toast('登录密码已重置，旧网页会话已失效', 'ok');
+      close();
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
   });
 }
 
@@ -1132,13 +1175,19 @@ export async function renderSharedMailboxes(root, ctx) {
   const rows = (data.items || []).map((m) => {
     const members = (m.members || []).map((x) =>
       `<span class="mini-chip">${esc(x.address)} <b class="role-tag role-${esc(x.role)}">${SHARED_ROLE_LABEL[x.role] || esc(x.role)}</b></span>`).join('');
+    const risk = `<div class="meta-line">${m.daily_send_limit ? `每日 ${m.daily_send_limit} 封` : '每日不限'}</div>
+      <div class="meta-line">${m.max_recipients ? `单封 ≤${m.max_recipients} 人` : '单封 ≤100 人'}</div>
+      <div class="meta-line">${m.client_access ? 'IMAP / SMTP 已启用' : '客户端未就绪'}</div>`;
     return `
     <tr>
       <td><b>${esc(m.address)}</b>${m.display_name ? `<div class="meta-line">${esc(m.display_name)}</div>` : ''}
-        ${m.description ? `<div class="err">${esc(m.description)}</div>` : ''}</td>
+        ${m.description ? `<div class="err">${esc(m.description)}</div>` : ''}
+        ${m.quota_bytes ? `<div class="meta-line">容量 ${fmtSize(m.quota_bytes)}</div>` : ''}</td>
       <td><div class="chip-line">${members || '<span class="muted">未委派成员</span>'}</div></td>
+      <td>${risk}</td>
       <td class="muted">${fmtTime(m.created_at)}</td>
       <td class="ops">
+        <button class="btn tiny" data-sm-client="${esc(m.address)}">客户端</button>
         <button class="btn tiny" data-sm-audit="${esc(m.address)}">发送记录</button>
         <button class="btn tiny" data-sm-edit="${esc(m.address)}">编辑</button>
         <button class="btn tiny danger" data-sm-del="${esc(m.address)}">${ICONS.trash}</button>
@@ -1156,11 +1205,12 @@ export async function renderSharedMailboxes(root, ctx) {
     </section>
     <div class="notice-box" style="margin-bottom:14px">
       权限矩阵：<b>只读</b> 仅可查看与下载附件；<b>可回复</b> 可查看、回复/转发已有邮件，不能新建邮件；
-      <b>可代发</b> 可新建、回复、整理邮件。所有发送都会记录实际操作人，并以「共享邮箱名义 + 操作人 Sender」发出。
+      <b>可代发</b> 可新建、回复、整理邮件。网页发送都会记录实际操作人，并以「共享邮箱名义 + 操作人 Sender」发出。<br>
+      需要 Outlook / 手机邮件客户端直连时，点击「客户端」查看或重置 IMAP/POP3/SMTP 密码；直连发信不受 Webmail 角色约束，也不记录网页操作人，请谨慎保管密码。
     </div>
     ${data.count === 0 ? empty('还没有共享邮箱', '创建 sales@、support@ 等共享地址，并委派团队成员')
       : `<div class="table-wrap"><table class="grid">
-        <thead><tr><th>共享邮箱</th><th>委派成员与权限</th><th>创建时间</th><th>操作</th></tr></thead>
+        <thead><tr><th>共享邮箱</th><th>委派成员与权限</th><th>外发风控 / 客户端</th><th>创建时间</th><th>操作</th></tr></thead>
         <tbody>${rows}</tbody></table></div>`}
     <div id="drawer"></div>`;
 
@@ -1172,6 +1222,10 @@ export async function renderSharedMailboxes(root, ctx) {
   root.querySelectorAll('[data-sm-audit]').forEach((b) => {
     const m = data.items.find((x) => x.address === b.dataset.smAudit);
     b.addEventListener('click', () => sharedAuditDrawer(root, ctx, m));
+  });
+  root.querySelectorAll('[data-sm-client]').forEach((b) => {
+    const m = data.items.find((x) => x.address === b.dataset.smClient);
+    b.addEventListener('click', () => sharedClientDrawer(root, ctx, m));
   });
   root.querySelectorAll('[data-sm-del]').forEach((b) => {
     b.addEventListener('click', async () => {
@@ -1220,6 +1274,19 @@ function sharedMailboxForm(root, ctx, accounts, m = null) {
       <label class="field"><span>说明</span>
         <input id="sm-desc" value="${editing ? esc(m.description || '') : ''}" placeholder="例如：官网询盘与订单通知共用邮箱" maxlength="200">
       </label>
+      <div class="form-grid three">
+        <label class="field"><span>容量（GB）</span>
+          <input id="sm-quota" type="number" min="1" max="1024" value="${quotaGb}">
+        </label>
+        <label class="field"><span>单日外发上限（封）</span>
+          <input id="sm-daily" type="number" min="0" max="100000" value="${editing ? (m.daily_send_limit || 0) : 0}">
+          <em>0 表示不限；同步引擎限速</em>
+        </label>
+        <label class="field"><span>单封收件人上限（人）</span>
+          <input id="sm-max" type="number" min="0" max="1000" value="${editing ? (m.max_recipients || 0) : 0}">
+          <em>0 表示默认 100</em>
+        </label>
+      </div>
       <div class="field"><span>委派成员与权限</span>
         <div id="sm-members" class="sm-members">${memberRows}</div>
         <button type="button" class="btn tiny" id="sm-add-member" ${accounts.length === 0 ? 'disabled' : ''}>${ICONS.plus}<span>添加成员</span></button>
@@ -1249,6 +1316,9 @@ function sharedMailboxForm(root, ctx, accounts, m = null) {
     const address = box.querySelector('#sm-addr').value.trim();
     const display_name = box.querySelector('#sm-name').value.trim();
     const description = box.querySelector('#sm-desc').value.trim();
+    const quotaGbVal = Number(box.querySelector('#sm-quota').value) || 5;
+    const daily_send_limit = Number(box.querySelector('#sm-daily').value) || 0;
+    const max_recipients = Number(box.querySelector('#sm-max').value) || 0;
     const members = [];
     listEl.querySelectorAll('.sm-mrow').forEach((row) => {
       const addr = row.querySelector('.sm-m-addr').value;
@@ -1261,18 +1331,97 @@ function sharedMailboxForm(root, ctx, accounts, m = null) {
       if (editing) {
         await ctx.api(`/shared-mailboxes/${encodeURIComponent(m.address)}`, {
           method: 'PATCH',
-          body: JSON.stringify({ display_name, description, members }),
+          body: JSON.stringify({
+            display_name, description, members,
+            quota_bytes: Math.round(quotaGbVal * 1024 ** 3),
+            daily_send_limit, max_recipients,
+          }),
         });
         ctx.toast('共享邮箱已更新', 'ok');
       } else {
         await ctx.api('/shared-mailboxes', {
           method: 'POST',
-          body: JSON.stringify({ address, display_name, description, members, quota_bytes: Math.round(quotaGb * 1024 ** 3) }),
+          body: JSON.stringify({
+            address, display_name, description, members,
+            quota_bytes: Math.round(quotaGbVal * 1024 ** 3),
+            daily_send_limit, max_recipients,
+          }),
         });
         ctx.toast('共享邮箱已创建并同步到引擎', 'ok');
       }
       close();
       renderSharedMailboxes(root, ctx);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
+  });
+}
+
+function sharedClientDrawer(root, ctx, m) {
+  const box = root.querySelector('#drawer');
+  if (!m) return;
+  const host = location.hostname || 'mail.example.com';
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <div class="drawer wide">
+      <h3>客户端接入 · ${esc(m.address)}</h3>
+      <p class="sub">使用共享邮箱账号密码登录 Outlook / 手机邮件客户端；重置密码后旧密码无法再次登录。</p>
+      <div class="client-grid">
+        <div class="client-card"><span>IMAP</span><b>${esc(host)}</b><em>端口 993 · SSL/TLS</em></div>
+        <div class="client-card"><span>SMTP</span><b>${esc(host)}</b><em>端口 587 · STARTTLS</em></div>
+        <div class="client-card"><span>POP3</span><b>${esc(host)}</b><em>端口 995 · SSL/TLS</em></div>
+      </div>
+      <div class="client-box">
+        <div class="meta-line">登录账号：<code>${esc(m.address)}</code></div>
+        <div id="smc-secret-line" class="meta-line">客户端密码：已加密保存，点击「显示密码」查看</div>
+        <div class="client-ops">
+          <button type="button" class="btn tiny primary" id="smc-show">显示密码</button>
+          <button type="button" class="btn tiny" id="smc-copy" disabled>复制账号配置</button>
+          <button type="button" class="btn tiny danger" id="smc-rotate">重置密码</button>
+        </div>
+      </div>
+      <div class="notice-box" style="margin-top:14px">
+        查看密码与重置密码都会写入操作留痕。直连客户端发信使用共享邮箱名义，无法像 Webmail 一样记录实际操作人；如团队协作回复客户，建议优先使用 Webmail 并分配权限。
+      </div>
+      <div class="drawer-ops"><button type="button" class="btn ghost" id="smc-close">关闭</button></div>
+    </div>`;
+  const close = () => { box.innerHTML = ''; };
+  let current = null;
+  const renderCred = (data) => {
+    current = data;
+    box.querySelector('#smc-secret-line').innerHTML = `客户端密码：<code class="smc-pwd">${esc(data.password)}</code>`;
+    box.querySelector('#smc-copy').disabled = false;
+  };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#smc-close').addEventListener('click', close);
+  box.querySelector('#smc-show').addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const data = await ctx.api(`/shared-mailboxes/${encodeURIComponent(m.address)}/client-credentials`);
+      renderCred(data);
+      btn.textContent = '刷新密码';
+      btn.disabled = false;
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
+  });
+  box.querySelector('#smc-copy').addEventListener('click', async () => {
+    if (!current) return;
+    const text = `邮箱账号：${current.username}\n客户端密码：${current.password}\nIMAP：${current.imap.host}:${current.imap.port}（${current.imap.security}）\nSMTP：${current.smtp.host}:${current.smtp.port}（${current.smtp.security}）\nPOP3：${current.pop3.host}:${current.pop3.port}（${current.pop3.security}）`;
+    const ok = await copyPlainText(text);
+    ctx.toast(ok ? '账号配置已复制' : '复制失败，请手动选择文本复制', ok ? 'ok' : 'warn');
+  });
+  box.querySelector('#smc-rotate').addEventListener('click', async () => {
+    if (!confirm(`重置 ${m.address} 的客户端密码？已配置该密码的设备需要重新填写新密码。`)) return;
+    const btn = box.querySelector('#smc-rotate');
+    btn.disabled = true;
+    try {
+      const data = await ctx.api(`/shared-mailboxes/${encodeURIComponent(m.address)}/client-password/rotate`, { method: 'POST' });
+      renderCred(data);
+      ctx.toast('客户端密码已重置，请复制新密码', 'ok');
+      btn.disabled = false;
     } catch (e) {
       ctx.toast(e.message, 'bad');
       btn.disabled = false;
@@ -1439,5 +1588,247 @@ function departmentForm(root, ctx, d = null) {
       ctx.toast(e.message, 'bad');
       btn.disabled = false;
     }
+  });
+}
+
+/* ---------------- 目录同步（SCIM 2.0 + CSV 批量导入） ---------------- */
+function directoryResultHTML(data, dryRun) {
+  const items = data.items || [];
+  const head = dryRun
+    ? `预演完成：将创建 ${data.created} 个，将更新 ${data.updated} 个，校验失败 ${data.failed} 个`
+    : `导入完成：创建 ${data.created} 个，更新 ${data.updated} 个，失败 ${data.failed} 个`;
+  const failed = items.filter((x) => x.status === 'failed');
+  const withPwd = items.filter((x) => x.initial_password);
+  const displayItems = items.slice(0, 120);
+  const rows = displayItems.map((x) => `
+    <tr>
+      <td>${esc(x.address || '—')}</td>
+      <td>${x.action === 'create' ? '创建' : x.action === 'update' ? '更新' : '失败'}</td>
+      <td>${x.status === 'ok' ? '<span class="badge ok">成功</span>' : x.status === 'would_ok' ? '<span class="badge info">可执行</span>' : '<span class="badge bad">失败</span>'}</td>
+      <td class="muted">${esc(x.error || '—')}</td>
+    </tr>`).join('');
+  const pwdBlock = withPwd.length ? `
+    <div class="dir-pwd-box">
+      <div class="dir-pwd-head">
+        <b>初始密码（仅本次展示）</b>
+        <button type="button" class="btn tiny" id="dir-copy-pwd">复制全部初始密码</button>
+      </div>
+      <p class="sub">以下账号未提供密码，系统已生成随机强密码；请立即保存并分别通知使用者，关闭页面后不再明文展示。</p>
+      <div class="audit-list">${withPwd.map((x) => `
+        <div class="audit-row"><b>${esc(x.address)}</b><code>${esc(x.initial_password)}</code></div>`).join('')}</div>
+    </div>` : '';
+  return `<div class="dir-result-head">
+      <b>${head}</b>
+      ${failed.length ? `<span class="muted">失败明细见下表</span>` : ''}
+    </div>
+    ${pwdBlock}
+    ${items.length ? `<div class="table-wrap dir-result-table"><table class="grid">
+      <thead><tr><th>邮箱地址</th><th>动作</th><th>结果</th><th>说明</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>` : ''}
+    ${items.length > displayItems.length ? `<p class="sub">仅展示前 ${displayItems.length} 条，共 ${items.length} 条。</p>` : ''}`;
+}
+
+export async function renderDirectory(root, ctx, highlightToken = '') {
+  let cfg, domData;
+  try {
+    [cfg, domData] = await Promise.all([ctx.api('/directory/scim'), ctx.api('/domains')]);
+  } catch (e) {
+    root.innerHTML = empty('无法读取目录同步配置', e.message);
+    return;
+  }
+  const domains = domData.items || [];
+  const selectedDomain = cfg.default_domain || '';
+  const domainOpts = `<option value="">未设置（要求填写完整邮箱地址）</option>` + domains.map((d) =>
+    `<option value="${esc(d.name)}" ${d.name === selectedDomain ? 'selected' : ''}>${esc(d.name)}</option>`).join('');
+  const endpoint = `${location.origin}/scim/v2`;
+  const tokenBox = highlightToken ? `
+    <div class="token-box">
+      <div class="dir-pwd-head">
+        <b>SCIM 接入令牌（仅本次展示）</b>
+        <button type="button" class="btn tiny" id="dir-copy-token">复制令牌</button>
+      </div>
+      <p class="sub">请立即复制到目录服务（飞书 / 企业微信 / Okta / Azure AD 等）的 SCIM 配置中；关闭或刷新页面后不再显示明文。</p>
+      <code id="dir-token-value">${esc(highlightToken)}</code>
+    </div>` : '';
+  const statusBadge = cfg.enabled
+    ? '<span class="badge ok">已启用</span>'
+    : cfg.token_hint ? '<span class="badge wait">已停用</span>' : '<span class="badge wait">未配置</span>';
+  const lastSync = cfg.last_sync_at
+    ? `${fmtTime(cfg.last_sync_at)} · ${esc(cfg.last_sync_target || '—')} · ${esc(cfg.last_sync_result || '—')}`
+    : '暂无同步记录';
+  const scimActions = (cfg.token_hint
+    ? `<button class="btn tiny" id="dir-token-create">轮换令牌</button>
+       ${cfg.enabled ? '<button class="btn tiny" id="dir-scim-disable">停用接入</button>' : '<button class="btn tiny primary" id="dir-scim-enable">启用接入</button>'}
+       <button class="btn tiny danger" id="dir-scim-revoke">撤销令牌</button>`
+    : '<button class="btn primary" id="dir-token-create">生成接入令牌</button>');
+
+  root.innerHTML = `
+    <section class="page-head">
+      <div>
+        <h2>目录同步</h2>
+        <p class="sub">把企业目录（HR / 飞书 / 企业微信 / Okta / Azure AD）的账号与部门变更同步到立言邮</p>
+      </div>
+      <button class="btn ghost" id="dir-refresh">${ICONS.refresh}<span>刷新</span></button>
+    </section>
+    <div class="dir-grid">
+      <section class="panel-card">
+        <div class="panel-head">
+          <div><h3>SCIM 2.0 入站</h3><p class="sub">由目录服务主动推送 Users / Groups，组会映射为部门并自动同步动态邮件组</p></div>
+          ${statusBadge}
+        </div>
+        ${tokenBox}
+        <div class="dir-kv">
+          <div><span>SCIM 端点（Base URL）</span><code>${esc(endpoint)}</code></div>
+          <div><span>令牌提示</span><b>${cfg.token_hint ? `尾号 ${esc(cfg.token_hint)}` : '未生成'}</b></div>
+          <div><span>最近同步</span><b>${lastSync}</b></div>
+        </div>
+        <label class="field"><span>默认域名</span>
+          <select id="dir-domain">${domainOpts}</select>
+          <em>目录推送未带 @ 的用户名时自动补全此域名；已有完整地址时以其域名为准</em>
+        </label>
+        <div class="dir-actions">${scimActions}</div>
+        <div class="notice-box">
+          客户端配置：在目录服务中填写上方 SCIM 端点与 Bearer Token 即可。支持标准 SCIM 2.0 Users / Groups 的创建、更新、停用与成员调整；删除用户为停用并保留历史邮件。组地址可通过扩展字段 <code>urn:immutera:mail:groupAddress</code> 的 <code>groupAddress</code> 提供，或在部门页补充。
+        </div>
+      </section>
+
+      <section class="panel-card">
+        <div class="panel-head">
+          <div><h3>CSV 批量导入</h3><p class="sub">适合从 HR 系统导出名单批量开账号；支持预演校验，预演不会写入任何数据</p></div>
+          <button class="btn tiny" id="dir-template">下载模板</button>
+        </div>
+        <div class="dir-upload-row">
+          <label class="btn tiny" for="dir-csv-file">选择 CSV 文件</label>
+          <input type="file" id="dir-csv-file" accept=".csv,text/csv,text/plain" hidden>
+          <span class="muted">也可直接粘贴 CSV 内容；单次最多 500 行，大小不超过 512 KB</span>
+        </div>
+        <label class="field"><span>CSV 内容</span>
+          <textarea id="dir-csv" rows="8" placeholder="邮箱地址,姓名,部门,停用,别名,单日外发上限,单封收件人上限,密码&#10;alice@example.com,爱丽丝,研发部,正常,,50,20,&quot;StrongPass-123!&quot;&#10;bob@example.com,鲍勃,市场部,停用,,,,"></textarea>
+          <em>表头可用中文或英文：地址列必须为 address / email / 邮箱地址；缺省密码的新账号会自动生成随机初始密码并在结果中展示一次</em>
+        </label>
+        <div class="dir-actions">
+          <button class="btn ghost" id="dir-dry">仅预演校验</button>
+          <button class="btn primary" id="dir-import">开始导入</button>
+        </div>
+        <div id="dir-result" class="dir-result"></div>
+      </section>
+    </div>`;
+
+  root.querySelector('#dir-refresh').addEventListener('click', () => renderDirectory(root, ctx));
+  const copyBtn = root.querySelector('#dir-copy-token');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      const ok = await copyPlainText(highlightToken);
+      ctx.toast(ok ? 'SCIM 令牌已复制' : '复制失败，请手动选择文本复制', ok ? 'ok' : 'warn');
+    });
+  }
+  root.querySelector('#dir-domain').addEventListener('change', async (ev) => {
+    try {
+      await ctx.api('/directory/scim', {
+        method: 'PATCH', body: JSON.stringify({ default_domain: ev.target.value }),
+      });
+      ctx.toast('默认域名已保存', 'ok');
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+    }
+  });
+  root.querySelector('#dir-token-create').addEventListener('click', async () => {
+    if (cfg.token_hint && !confirm('轮换 SCIM 令牌后，原令牌立即失效，需要同步更新目录服务配置。继续？')) return;
+    try {
+      const data = await ctx.api('/directory/scim/token', {
+        method: 'POST', body: JSON.stringify({ default_domain: root.querySelector('#dir-domain').value }),
+      });
+      ctx.toast('SCIM 接入令牌已生成，请立即复制保存', 'ok');
+      renderDirectory(root, ctx, data.token || '');
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+    }
+  });
+  root.querySelector('#dir-scim-enable')?.addEventListener('click', async () => {
+    try {
+      await ctx.api('/directory/scim', { method: 'PATCH', body: JSON.stringify({ enabled: true }) });
+      ctx.toast('SCIM 接入已启用', 'ok');
+      renderDirectory(root, ctx);
+    } catch (e) { ctx.toast(e.message, 'bad'); }
+  });
+  root.querySelector('#dir-scim-disable')?.addEventListener('click', async () => {
+    try {
+      await ctx.api('/directory/scim', { method: 'PATCH', body: JSON.stringify({ enabled: false }) });
+      ctx.toast('SCIM 接入已停用', 'ok');
+      renderDirectory(root, ctx);
+    } catch (e) { ctx.toast(e.message, 'bad'); }
+  });
+  root.querySelector('#dir-scim-revoke')?.addEventListener('click', async () => {
+    if (!confirm('撤销 SCIM 令牌？撤销后目录服务将无法再同步。')) return;
+    try {
+      await ctx.api('/directory/scim/token', { method: 'DELETE' });
+      ctx.toast('SCIM 令牌已撤销', 'ok');
+      renderDirectory(root, ctx);
+    } catch (e) { ctx.toast(e.message, 'bad'); }
+  });
+
+  const fileInput = root.querySelector('#dir-csv-file');
+  const csvArea = root.querySelector('#dir-csv');
+  fileInput.addEventListener('change', async () => {
+    const f = fileInput.files?.[0];
+    if (!f) return;
+    if (f.size > 512 * 1024) {
+      ctx.toast('CSV 文件超过 512 KB，请拆分后导入', 'warn');
+      fileInput.value = '';
+      return;
+    }
+    csvArea.value = await f.text();
+    ctx.toast(`已载入 ${f.name}`, 'ok');
+  });
+  root.querySelector('#dir-template').addEventListener('click', () => {
+    const tpl = '邮箱地址,姓名,部门,停用,别名,单日外发上限,单封收件人上限,密码\n' +
+      'alice@example.com,爱丽丝,研发部,正常,,50,20,"StrongPass-123!"\n' +
+      'bob@example.com,鲍勃,市场部,正常,,,,' + '\n';
+    const blob = new Blob([`\ufeff${tpl}`], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'immutera-mail-directory-template.csv';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 800);
+  });
+  const resultEl = root.querySelector('#dir-result');
+  const runImport = async (dryRun) => {
+    const csv = csvArea.value.trim();
+    if (!csv) {
+      ctx.toast('请先选择 CSV 文件或粘贴 CSV 内容', 'warn');
+      csvArea.focus();
+      return;
+    }
+    const buttons = [root.querySelector('#dir-dry'), root.querySelector('#dir-import')];
+    buttons.forEach((b) => { b.disabled = true; });
+    try {
+      const data = await ctx.api('/directory/import', {
+        method: 'POST',
+        body: JSON.stringify({ csv, dry_run: dryRun, default_domain: root.querySelector('#dir-domain').value }),
+      });
+      resultEl.innerHTML = directoryResultHTML(data, dryRun);
+      ctx.toast(dryRun ? '预演校验完成，未修改任何账号' : `导入完成：创建 ${data.created}，更新 ${data.updated}，失败 ${data.failed}`,
+        data.failed ? 'warn' : 'ok');
+      const copyPwd = resultEl.querySelector('#dir-copy-pwd');
+      if (copyPwd) {
+        copyPwd.addEventListener('click', async () => {
+          const lines = (data.items || []).filter((x) => x.initial_password)
+            .map((x) => `${x.address}\t${x.initial_password}`).join('\n');
+          const ok = await copyPlainText(lines);
+          ctx.toast(ok ? '初始密码已复制' : '复制失败，请手动选择复制', ok ? 'ok' : 'warn');
+        });
+      }
+    } catch (e) {
+      resultEl.innerHTML = `<div class="notice-box bad">${esc(e.message)}</div>`;
+      ctx.toast(e.message, 'bad');
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
+    }
+  };
+  root.querySelector('#dir-dry').addEventListener('click', () => runImport(true));
+  root.querySelector('#dir-import').addEventListener('click', () => {
+    if (!confirm('确认执行 CSV 导入？会立即创建或更新账号并同步部门动态组。')) return;
+    runImport(false);
   });
 }
