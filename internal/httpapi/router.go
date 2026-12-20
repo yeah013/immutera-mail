@@ -105,6 +105,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/mail/send", s.authed(s.handleMailSend))
 	mux.Handle("POST /api/v1/mail/batch", s.authed(s.handleMailBatch))
 	mux.Handle("GET /api/v1/mail/attachments/{blobId}", s.authed(s.handleMailAttachment))
+	mux.Handle("POST /api/v1/mail/attachments", s.authed(s.handleMailUpload))
+	mux.Handle("POST /api/v1/mail/drafts", s.authed(s.handleDraftCreate))
+	mux.Handle("PUT /api/v1/mail/drafts/{id}", s.authed(s.handleDraftUpdate))
+	mux.Handle("DELETE /api/v1/mail/drafts/{id}", s.authed(s.handleDraftDelete))
 
 	// 引擎 JMAP 端点反代：前端只认网关一个源，避免 CORS 与混合内容
 	if s.cfg.EngineURL != "" {

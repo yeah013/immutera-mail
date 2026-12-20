@@ -497,6 +497,7 @@ function renderReader(root, ctx, d) {
       <div class="mr-actions">
         <button class="btn tiny" id="mr-reply">${ICON.reply}<span>回复</span></button>
         <button class="btn tiny" id="mr-forward">${ICON.forward}<span>转发</span></button>
+        ${d.draft ? `<button class="btn tiny" id="mr-edit">${ICON.edit}<span>继续编辑</span></button>` : ''}
       </div>
       <div class="mr-actions">
         <button class="btn tiny" id="mr-star" title="${d.flagged ? '取消星标' : '加星标'}">${d.flagged ? ICON.starOn : ICON.star}</button>
@@ -526,6 +527,16 @@ function renderReader(root, ctx, d) {
     subject: /^re:/i.test(d.subject || '') ? d.subject : `Re: ${d.subject || ''}`,
     quote: `\n\n—— 原邮件 ——\n发件人：${who} <${from.email || ''}>\n时间：${fmtFullTime(d.received_at)}\n\n${d.text_body || ''}`,
   }));
+  if (d.draft) {
+    pane.querySelector('#mr-edit').addEventListener('click', () => openCompose(root, ctx, {
+      draftId: d.id,
+      to: (d.to || []).map((a) => a.email).join(', '),
+      cc: (d.cc || []).map((a) => a.email).join(', '),
+      subject: d.subject || '',
+      text: d.text_body || '',
+      attachments: d.attachments || [],
+    }));
+  }
   pane.querySelector('#mr-forward').addEventListener('click', () => openCompose(root, ctx, {
     subject: /^fwd?:/i.test(d.subject || '') ? d.subject : `Fwd: ${d.subject || ''}`,
     quote: `\n\n—— 转发的邮件 ——\n发件人：${who} <${from.email || ''}>\n收件人：${addressLine(d.to)}\n时间：${fmtFullTime(d.received_at)}\n主题：${d.subject || ''}\n\n${d.text_body || ''}`,
@@ -574,8 +585,36 @@ function renderReader(root, ctx, d) {
 }
 
 /* ---------------- 写信 ---------------- */
+const MAX_UPLOAD = 10 * 1024 * 1024;
+
+// 当前打开的写信抽屉控制器；同一时刻只保留一个。
+let composeCtl = null;
+
+// uploadAttachment 以表单方式把单个文件上传到网关，由网关转存到引擎临时区并返回 blob 描述。
+async function uploadAttachment(file) {
+  const fd = new FormData();
+  fd.append('file', file, file.name);
+  let res;
+  try {
+    res = await fetch('/api/v1/mail/attachments', { method: 'POST', body: fd });
+  } catch {
+    throw new Error('网络异常，附件上传失败');
+  }
+  let body = {};
+  try { body = await res.json(); } catch {}
+  if (!res.ok) {
+    const err = new Error(body.error || `附件上传失败 (${res.status})`);
+    err.code = body.code;
+    err.status = res.status;
+    throw err;
+  }
+  return body;
+}
+
 function openCompose(root, ctx, preset = {}) {
-  closeCompose();
+  if (composeCtl) composeCtl.abort();
+  else closeCompose();
+
   const mask = document.createElement('div');
   mask.className = 'compose-mask';
   mask.id = 'compose-mask';
@@ -595,15 +634,20 @@ function openCompose(root, ctx, preset = {}) {
         <div class="cf"><label for="c-subj">主题</label>
           <input id="c-subj" type="text" placeholder="邮件主题" value="${esc(preset.subject || '')}" autocomplete="off">
         </div>
+        <div class="cf"><label>附件</label>
+          <div class="compose-atts" id="c-atts" hidden></div>
+          <input type="file" id="c-file" multiple hidden>
+        </div>
         <div class="cf grow"><label for="c-text">正文</label>
           <textarea id="c-text" spellcheck="false" placeholder="写点什么…">${esc(preset.text || preset.quote || '')}</textarea>
         </div>
       </div>
       <div class="compose-foot">
-        <span class="compose-hint">Ctrl/⌘ + Enter 发送</span>
+        <span class="compose-hint">Ctrl/⌘ + Enter 发送 <em id="c-status"></em></span>
         <div class="compose-btns">
-          <button class="btn ghost" id="c-cancel">取消</button>
-          <button class="btn primary" id="c-send">${ICON.reply}<span>发送</span></button>
+          <button class="btn ghost" id="c-attach" type="button" title="添加附件（单个不超过 10 MB）">${ICON.paperclip}<span>附件</span></button>
+          <button class="btn ghost" id="c-cancel" type="button">取消</button>
+          <button class="btn primary" id="c-send" type="button">${ICON.reply}<span>发送</span></button>
         </div>
       </div>
     </div>`;
@@ -611,43 +655,186 @@ function openCompose(root, ctx, preset = {}) {
   document.body.classList.add('compose-open');
 
   const q = (sel) => mask.querySelector(sel);
-  const toEl = q('#c-to'), subjEl = q('#c-subj'), textEl = q('#c-text'), sendBtn = q('#c-send');
+  const toEl = q('#c-to'), ccEl = q('#c-cc'), subjEl = q('#c-subj'), textEl = q('#c-text');
+  const sendBtn = q('#c-send'), fileEl = q('#c-file'), statusEl = q('#c-status');
 
-  setTimeout(() => { (preset.to ? subjEl : toEl).focus(); }, 30);
-  q('#c-close').addEventListener('click', closeCompose);
-  q('#c-cancel').addEventListener('click', closeCompose);
-  mask.addEventListener('mousedown', (e) => { if (e.target === mask) closeCompose(); });
+  let draftId = preset.draftId || null;
+  let atts = Array.isArray(preset.attachments)
+    ? preset.attachments.map((a) => ({ blob_id: a.blob_id, name: a.name || '附件', type: a.type || '', size: a.size || 0 }))
+    : [];
+  let closed = false, sending = false, timer = 0;
+  let chain = Promise.resolve(true);
+  let uploading = 0;
 
   const split = (v) => v.split(/[,;，；\n]/).map((s) => s.trim()).filter(Boolean);
+  const clock = (unix) => {
+    const d = new Date(unix * 1000);
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  };
+  const setStatus = (t) => { statusEl.textContent = t || ''; };
+
+  function payload() {
+    return {
+      to: split(toEl.value), cc: split(ccEl.value), bcc: [],
+      subject: subjEl.value.trim(), text: textEl.value,
+      attachments: atts.map((a) => ({ blob_id: a.blob_id, name: a.name, type: a.type, size: a.size || 0 })),
+    };
+  }
+  function isEmpty(p) {
+    return !p.to.length && !p.cc.length && !p.subject && !p.text.trim() && !p.attachments.length;
+  }
+
+  function renderAtts() {
+    const box = q('#c-atts');
+    if (!atts.length) { box.hidden = true; box.innerHTML = ''; return; }
+    box.hidden = false;
+    box.innerHTML = atts.map((a, i) => `
+      <span class="c-att">${ICON.paperclip}<span>${esc(a.name)}</span><em>${esc(fmtSize(a.size))}</em>
+        <button type="button" class="c-att-x" data-i="${i}" title="移除附件" aria-label="移除附件">${ICON.close}</button>
+      </span>`).join('');
+    box.querySelectorAll('.c-att-x').forEach((b) => {
+      b.addEventListener('click', () => {
+        atts.splice(Number(b.dataset.i), 1);
+        renderAtts();
+        markDirty();
+      });
+    });
+  }
+
+  // saveNow 把当前内容写入草稿：已有 draftId 则覆盖，否则新建并把返回标识记住。
+  async function saveNow() {
+    if (sending) return true;
+    const p = payload();
+    if (isEmpty(p)) return true;
+    setStatus('保存中…');
+    try {
+      let r;
+      if (draftId) {
+        r = await ctx.api('/mail/drafts/' + encodeURIComponent(draftId), { method: 'PUT', body: JSON.stringify(p) });
+      } else {
+        r = await ctx.api('/mail/drafts', { method: 'POST', body: JSON.stringify(p) });
+        draftId = r.id;
+      }
+      setStatus(`草稿已保存 ${clock(r.saved_at || Math.floor(Date.now() / 1000))}`);
+      return true;
+    } catch (e) {
+      if (e.status === 404 || e.code === 'NOT_FOUND') draftId = null; // 草稿已被清理，下次保存重新创建
+      setStatus('草稿保存失败');
+      return false;
+    }
+  }
+
+  // enqueueSave 把保存串成队列，避免并发请求交叉创建出多份草稿。
+  function enqueueSave() {
+    chain = chain.then(saveNow, saveNow);
+    return chain;
+  }
+
+  function markDirty() {
+    if (closed) return;
+    setStatus('未保存');
+    clearTimeout(timer);
+    timer = setTimeout(() => { if (!closed) enqueueSave(); }, 1200);
+  }
+
+  async function closeWithSave(notify) {
+    if (closed) return;
+    clearTimeout(timer);
+    const hasContent = draftId || !isEmpty(payload());
+    if (hasContent) {
+      if (uploading > 0) setStatus('等待附件上传完成…');
+      const ok = await enqueueSave();
+      if (notify && ok) ctx.toast('已保存到草稿箱');
+    }
+    closed = true;
+    document.getElementById('compose-mask')?.remove();
+    document.body.classList.remove('compose-open');
+    composeCtl = null;
+    loadFolders(root, ctx);
+    if (state.mailbox === 'drafts' || state.mailbox === 'inbox' || state.mailbox === 'all') loadList(root, ctx);
+  }
+
+  composeCtl = {
+    abort() {
+      closed = true;
+      clearTimeout(timer);
+      mask.remove();
+      document.body.classList.remove('compose-open');
+    },
+  };
+
+  renderAtts();
+  setStatus(preset.draftId ? '正在编辑草稿' : '');
+  setTimeout(() => { (preset.to ? subjEl : toEl).focus(); }, 30);
+
+  [toEl, ccEl, subjEl, textEl].forEach((el) => el.addEventListener('input', markDirty));
+  q('#c-close').addEventListener('click', () => closeWithSave(true));
+  q('#c-cancel').addEventListener('click', () => closeWithSave(true));
+  mask.addEventListener('mousedown', (e) => { if (e.target === mask) closeWithSave(true); });
+
+  q('#c-attach').addEventListener('click', () => fileEl.click());
+  fileEl.addEventListener('change', async () => {
+    const files = Array.from(fileEl.files || []);
+    fileEl.value = '';
+    for (const f of files) {
+      if (atts.length >= 10) { ctx.toast('附件最多 10 个', 'warn'); break; }
+      if (f.size > MAX_UPLOAD) { ctx.toast(`「${f.name}」超过 10 MB，未上传`, 'warn'); continue; }
+      uploading++;
+      setStatus(`附件上传中：${f.name}`);
+      try {
+        const up = await uploadAttachment(f);
+        atts.push({ blob_id: up.blob_id, name: up.name || f.name, type: up.type || f.type || '', size: up.size || f.size });
+        renderAtts();
+        markDirty();
+      } catch (e) {
+        ctx.toast(e.message, 'bad');
+      } finally {
+        uploading--;
+      }
+    }
+    if (!closed && uploading === 0 && statusEl.textContent.startsWith('附件上传中')) setStatus('未保存');
+  });
 
   async function doSend() {
-    const to = split(toEl.value), cc = split(q('#c-cc').value);
-    if (!to.length) { ctx.toast('请填写收件人', 'warn'); toEl.focus(); return; }
-    if (!textEl.value.trim()) { ctx.toast('正文不能为空', 'warn'); textEl.focus(); return; }
+    if (sending) return;
+    const p = payload();
+    if (!p.to.length) { ctx.toast('请填写收件人', 'warn'); toEl.focus(); return; }
+    if (!p.text.trim()) { ctx.toast('正文不能为空', 'warn'); textEl.focus(); return; }
+    if (uploading > 0) { ctx.toast('附件仍在上传，请稍候', 'warn'); return; }
+    sending = true;
     sendBtn.disabled = true;
     sendBtn.classList.add('loading');
+    setStatus('发送中…');
+    clearTimeout(timer);
     try {
+      await enqueueSave(); // 先把最新内容落到草稿，保证 draftId 可用
       await ctx.api('/mail/send', {
         method: 'POST',
-        body: JSON.stringify({ to, cc, bcc: [], subject: subjEl.value.trim(), text: textEl.value }),
+        body: JSON.stringify({ ...p, draft_id: draftId || '' }),
       });
-      closeCompose();
+      closed = true;
+      mask.remove();
+      document.body.classList.remove('compose-open');
+      composeCtl = null;
       ctx.toast('邮件已发送');
       await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
     } catch (e) {
+      sending = false;
       sendBtn.disabled = false;
       sendBtn.classList.remove('loading');
+      setStatus('草稿已保存，发送失败');
       ctx.toast(e.message, 'bad');
     }
   }
   sendBtn.addEventListener('click', doSend);
   mask.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); doSend(); }
-    if (e.key === 'Escape') closeCompose();
+    if (e.key === 'Escape') closeWithSave(true);
   });
 }
 
 function closeCompose() {
+  if (composeCtl) { composeCtl.abort(); composeCtl = null; }
   const old = document.getElementById('compose-mask');
   if (old) old.remove();
   document.body.classList.remove('compose-open');

@@ -45,7 +45,8 @@ M2 的 Webmail 能力：
 - 操作：回复、转发、加星标、标记未读、移入已删除（无回收站时彻底删除）
 - 附件：阅读面板列出附件名称、类型与大小，点击经网关代理下载（网关以当前用户凭据取回，重写下载响应头，只放行常见文档与图片类型）
 - 批量与分页：列表可切换「选择」模式勾选或全选，批量标为已读、删除（一次请求一次引擎调用）；超过一页时底部提供「加载更多」按位续取
-- 写信：收件人/抄送/主题/正文，Ctrl/⌘+Enter 发送；经 Email/set 建草稿再由 EmailSubmission/set 投递
+- 写信与附件：收件人/抄送/主题/正文，可添加最多 10 个附件（单个不超过 10 MB），附件清单以胶囊标签展示、可逐个移除，Ctrl/⌘+Enter 发送；浏览器选中的文件先以表单上传到网关（`POST /api/v1/mail/attachments`），网关转存为引擎 Blob（JMAP `uploadUrl`）并在发信时以 `multipart/mixed` 的 `bodyStructure` 引用
+- 草稿自动保存：停止输入约 1.2 秒后自动新建或覆盖草稿，抽屉底部实时显示「未保存 / 保存中… / 草稿已保存 HH:MM:SS」，保存请求串行排队避免并发产生重复草稿；点取消、点关闭、按 Esc 或点遮罩都会先把最新内容落盘并提示「已保存到草稿箱」；草稿箱中打开草稿可点「继续编辑」回填收件人、抄送、主题、正文与附件；发送时先落最新草稿再带同一条草稿投递，成功后该草稿自动移入已发送、不重复留存
 
 ## 3. 快速开始
 
@@ -65,8 +66,11 @@ go run ./cmd/gateway
 健康检查：`GET /healthz` 返回引擎可达性与版本。JMAP 反代：`/jmap/*` 与 `/api/*`（引擎管理 API 走 JMAP 对象）。
 
 邮件接口（均要求已登录）：`GET /api/v1/mail/mailboxes`、`GET /api/v1/mail/messages?mailbox=&q=`、
-`GET|PATCH|DELETE /api/v1/mail/messages/{id}`、`POST /api/v1/mail/send`、
-`GET /api/v1/mail/attachments/{blobId}?name=&type=`（附件下载）、`POST /api/v1/mail/batch`（批量已读/删除，单次上限 200 封）。
+`GET|PATCH|DELETE /api/v1/mail/messages/{id}`、`POST /api/v1/mail/send`（可带 `draft_id` 复用草稿并附 `attachments`）、
+`GET /api/v1/mail/attachments/{blobId}?name=&type=`（附件下载）、`POST /api/v1/mail/attachments`（multipart 字段 `file`，单个上限 10 MB，返回 201 与 `blob_id/name/type/size`）、
+`POST /api/v1/mail/drafts`、`PUT|DELETE /api/v1/mail/drafts/{id}`（草稿新建/覆盖/删除，返回 `id` 与 `saved_at`）、`POST /api/v1/mail/batch`（批量已读/删除，单次上限 200 封）。
+
+> 草稿与发信校验：主题不超过 400 字、正文不超过 512 KB、地址不超过 254 字符且不得含换行、地址总数不超过 100、附件最多 10 个；超限返回 400 `INVALID_FIELD`，附件超限返回 413 `FILE_TOO_LARGE`。
 
 安全与稳健性：
 

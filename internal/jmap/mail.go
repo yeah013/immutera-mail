@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"time"
@@ -66,6 +68,7 @@ type MessageSummary struct {
 	Flagged       bool      `json:"flagged"`
 	Size          int64     `json:"size"`
 	HasAttachment bool      `json:"has_attachment"`
+	Draft         bool      `json:"draft,omitempty"`
 }
 
 // MessageDetail 在摘要之上带正文与附件清单。
@@ -81,6 +84,7 @@ type MessageDetail struct {
 type UserSession struct {
 	APIURL          string                     `json:"apiUrl"`
 	DownloadURL     string                     `json:"downloadUrl"`
+	UploadURL       string                     `json:"uploadUrl"`
 	State           string                     `json:"state"`
 	PrimaryAccounts map[string]string          `json:"primaryAccounts"`
 	Accounts        map[string]json.RawMessage `json:"accounts"`
@@ -219,6 +223,7 @@ type MailService struct {
 	User        *User
 	APIURL      string
 	DownloadURL string
+	UploadURL   string
 	AccountID   string
 	Using       []string
 }
@@ -248,10 +253,15 @@ func NewMailService(ctx context.Context, base, address, password string) (*MailS
 	if sess.DownloadURL != "" {
 		dl = resolveURL(u.Base, sess.DownloadURL)
 	}
+	ul := ""
+	if sess.UploadURL != "" {
+		ul = resolveURL(u.Base, sess.UploadURL)
+	}
 	return &MailService{
 		User:        u,
 		APIURL:      resolveURL(u.Base, sess.APIURL),
 		DownloadURL: dl,
+		UploadURL:   ul,
 		AccountID:   acct,
 		Using:       []string{capCore, capMail, capSubmission},
 	}, nil
@@ -481,6 +491,7 @@ func toSummary(o map[string]any) MessageSummary {
 		Flagged:       flagged,
 		Size:          int64(fnum(o["size"])),
 		HasAttachment: o["hasAttachment"] == true,
+		Draft:         kw["$draft"] == true,
 	}
 }
 
@@ -591,29 +602,23 @@ func (m *MailService) Identities(ctx context.Context) ([]Identity, error) {
 	return out, nil
 }
 
-// Outgoing 是一封待发邮件。
+// Outgoing 是一封待发（或草稿）邮件的字段集合。
 type Outgoing struct {
-	To      []string `json:"to"`
-	Cc      []string `json:"cc"`
-	Bcc     []string `json:"bcc"`
-	Subject string   `json:"subject"`
-	Text    string   `json:"text"`
+	To          []string     `json:"to"`
+	Cc          []string     `json:"cc"`
+	Bcc         []string     `json:"bcc"`
+	Subject     string       `json:"subject"`
+	Text        string       `json:"text"`
+	DraftID     string       `json:"draft_id,omitempty"`
+	Attachments []Attachment `json:"attachments,omitempty"`
 }
 
-// Send 通过 JMAP 提交一封信：
-//  1. Email/set 在草稿箱创建邮件（$draft）；
-//  2. EmailSubmission/set 以发件身份提交；
-//  3. 成功后引擎按 onSuccessUpdateEmail 把它移入已发送并去掉草稿标记。
-func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
-	if len(out.To)+len(out.Cc)+len(out.Bcc) == 0 {
-		return "", fmt.Errorf("%w: no recipients", ErrRejected)
-	}
-	// 1) 找草稿箱与已发送
+// mailboxPair 返回草稿箱与已发送的邮箱标识。
+func (m *MailService) mailboxPair(ctx context.Context) (draftsID, sentID string, err error) {
 	boxes, err := m.Mailboxes(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	var draftsID, sentID string
 	for _, b := range boxes {
 		if b.Role == "drafts" {
 			draftsID = b.ID
@@ -623,30 +628,45 @@ func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
 		}
 	}
 	if draftsID == "" {
-		return "", fmt.Errorf("%w: drafts mailbox not found", ErrRejected)
+		return "", "", fmt.Errorf("%w: drafts mailbox not found", ErrRejected)
 	}
+	return draftsID, sentID, nil
+}
 
-	// 2) 发件身份
+// senderIdentity 取与登录地址一致的发件身份；没有一致项时退回第一个可用身份。
+func (m *MailService) senderIdentity(ctx context.Context) (Identity, error) {
 	ids, err := m.Identities(ctx)
 	if err != nil {
-		return "", err
+		return Identity{}, err
 	}
-	var identity Identity
-	found := false
 	for _, idn := range ids {
 		if strings.EqualFold(idn.Email, m.User.Address) {
-			identity, found = idn, true
-			break
+			return idn, nil
 		}
 	}
-	if !found && len(ids) > 0 {
-		identity, found = ids[0], true
+	if len(ids) > 0 {
+		return ids[0], nil
 	}
-	if !found {
-		return "", ErrNoIdentity
-	}
+	return Identity{}, ErrNoIdentity
+}
 
-	// 3) 正文与地址
+// bodyStructure 把正文与附件拼成 multipart/mixed：首个分片为 text/plain 正文，其余分片引用已上传的 blob。
+func bodyStructure(attachments []Attachment) map[string]any {
+	parts := []any{map[string]any{"partId": "body", "type": "text/plain", "charset": "utf-8"}}
+	for _, a := range attachments {
+		typ := a.Type
+		if typ == "" {
+			typ = "application/octet-stream"
+		}
+		parts = append(parts, map[string]any{
+			"blobId": a.BlobID, "type": typ, "name": a.Name, "disposition": "attachment",
+		})
+	}
+	return map[string]any{"type": "multipart/mixed", "subParts": parts}
+}
+
+// draftEmail 构造创建草稿时提交给 Email/set 的字段。
+func (m *MailService) draftEmail(draftsID string, out Outgoing) map[string]any {
 	email := map[string]any{
 		"mailboxIds": map[string]any{draftsID: true},
 		"keywords":   map[string]any{"$draft": true},
@@ -664,8 +684,22 @@ func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
 	if len(out.Bcc) > 0 {
 		email["bcc"] = addrList(out.Bcc)
 	}
+	if len(out.Attachments) > 0 {
+		// 带附件时由 bodyStructure 描述整体 MIME 结构，正文分片与附件分片并列
+		delete(email, "textBody")
+		email["bodyStructure"] = bodyStructure(out.Attachments)
+	}
+	return email
+}
+
+// CreateDraft 在草稿箱新建一封草稿并返回其标识。
+func (m *MailService) CreateDraft(ctx context.Context, out Outgoing) (string, error) {
+	draftsID, _, err := m.mailboxPair(ctx)
+	if err != nil {
+		return "", err
+	}
 	args, err := m.call(ctx, "Email/set", map[string]any{
-		"create": map[string]any{"draft": email},
+		"create": map[string]any{"draft": m.draftEmail(draftsID, out)},
 	})
 	if err != nil {
 		return "", err
@@ -675,12 +709,153 @@ func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
 	}
 	created, _ := args["created"].(map[string]any)
 	draft, _ := created["draft"].(map[string]any)
-	draftID := str(draft["id"])
-	if draftID == "" {
+	id := str(draft["id"])
+	if id == "" {
 		return "", fmt.Errorf("%w: engine did not return draft id", ErrBadPayload)
 	}
+	return id, nil
+}
 
-	// 4) 提交
+// UpdateDraft 覆盖已有草稿的可编辑字段；清空的字段以 null 告知引擎删除。
+func (m *MailService) UpdateDraft(ctx context.Context, id string, out Outgoing) error {
+	patch := map[string]any{
+		"subject":    out.Subject,
+		"textBody":   []any{map[string]any{"partId": "body", "type": "text/plain"}},
+		"bodyValues": map[string]any{"body": map[string]any{"value": out.Text, "charset": "utf-8"}},
+	}
+	for _, f := range []struct {
+		key string
+		val []string
+	}{{"to", out.To}, {"cc", out.Cc}, {"bcc", out.Bcc}} {
+		if len(f.val) > 0 {
+			patch[f.key] = addrList(f.val)
+		} else {
+			patch[f.key] = nil
+		}
+	}
+	if len(out.Attachments) > 0 {
+		patch["bodyStructure"] = bodyStructure(out.Attachments)
+	} else {
+		patch["bodyStructure"] = nil
+	}
+	return m.UpdateEmail(ctx, id, patch)
+}
+
+// UploadBlob 通过 JMAP 的 blob 上传端点（RFC 9404）把附件转存到引擎临时区，
+// 返回可被草稿引用的 blob 描述。上传端点取自会话的 uploadUrl 模板。
+func (m *MailService) UploadBlob(ctx context.Context, name, ctype string, data []byte) (*Attachment, error) {
+	tmpl := m.UploadURL
+	if tmpl == "" {
+		tmpl = m.User.Base + "/jmap/upload/{accountId}/"
+	}
+	target, err := expandTemplate(tmpl, map[string]string{"accountId": m.AccountID})
+	if err != nil {
+		return nil, fmt.Errorf("%w: bad upload url template", ErrBadPayload)
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	h := make(textproto.MIMEHeader)
+	safe := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(name)
+	h.Set("Content-Disposition", `form-data; name="1"; filename="`+safe+`"`)
+	h.Set("Content-Type", ctype)
+	part, err := mw.CreatePart(h)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := part.Write(data); err != nil {
+		return nil, err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, &buf)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(m.User.Address, m.User.Password)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Accept", "application/json")
+	client := newHTTPClient(60 * time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return nil, ErrMailAuth
+	case resp.StatusCode >= 500:
+		return nil, fmt.Errorf("%w: engine returned %d", ErrUnreachable, resp.StatusCode)
+	case resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated:
+		return nil, fmt.Errorf("%w: upload returned %d", ErrRejected, resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var out struct {
+		Created map[string]struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+			Size int64  `json:"size"`
+		} `json:"created"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadPayload, err)
+	}
+	got := out.Created["1"]
+	if got.ID == "" {
+		return nil, fmt.Errorf("%w: upload response missing blob id", ErrBadPayload)
+	}
+	if got.Type != "" {
+		ctype = got.Type
+	}
+	if got.Size <= 0 {
+		got.Size = int64(len(data))
+	}
+	return &Attachment{BlobID: got.ID, Name: name, Type: ctype, Size: got.Size}, nil
+}
+
+// Send 通过 JMAP 提交一封信：
+//  1. 若带了已有草稿标识则先覆盖其内容，否则在草稿箱新建邮件（$draft）；
+//  2. EmailSubmission/set 以发件身份提交；
+//  3. 成功后引擎按 onSuccessUpdateEmail 把它移入已发送并去掉草稿标记。
+func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
+	if len(out.To)+len(out.Cc)+len(out.Bcc) == 0 {
+		return "", fmt.Errorf("%w: no recipients", ErrRejected)
+	}
+	draftsID, sentID, err := m.mailboxPair(ctx)
+	if err != nil {
+		return "", err
+	}
+	identity, err := m.senderIdentity(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	draftID := strings.TrimSpace(out.DraftID)
+	if draftID != "" {
+		if err := m.UpdateDraft(ctx, draftID, out); err != nil {
+			// 草稿可能已被清理：退回新建，避免发信失败
+			draftID = ""
+		}
+	}
+	if draftID == "" {
+		args, err := m.call(ctx, "Email/set", map[string]any{
+			"create": map[string]any{"draft": m.draftEmail(draftsID, out)},
+		})
+		if err != nil {
+			return "", err
+		}
+		if msg := setResult("Email/set", args); msg != "" {
+			return "", fmt.Errorf("%w: %s", ErrConflict, msg)
+		}
+		created, _ := args["created"].(map[string]any)
+		draft, _ := created["draft"].(map[string]any)
+		draftID = str(draft["id"])
+		if draftID == "" {
+			return "", fmt.Errorf("%w: engine did not return draft id", ErrBadPayload)
+		}
+	}
+
+	// 提交
 	var rcpt []any
 	for _, a := range append(append(append([]string{}, out.To...), out.Cc...), out.Bcc...) {
 		rcpt = append(rcpt, map[string]any{"email": a})

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"gitee.com/l-zhiyuan/immutera-mail/internal/jmap"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/store"
@@ -319,6 +320,213 @@ func safeContentType(t string) string {
 	return ""
 }
 
+// maxUploadBytes 是单个附件的上限；超过时返回 413。
+const maxUploadBytes = 10 << 20
+
+// mailAttachmentIn 是浏览器回传的已上传附件描述。
+type mailAttachmentIn struct {
+	BlobID string `json:"blob_id"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	Size   int64  `json:"size"`
+}
+
+// toJMAPAttachments 把请求里的附件描述收敛为引擎可接受的集合：数量上限、blob 标识字符集、文件名与类型白名单。
+func toJMAPAttachments(in []mailAttachmentIn) ([]jmap.Attachment, error) {
+	if len(in) > 10 {
+		return nil, errors.New("附件最多 10 个")
+	}
+	out := make([]jmap.Attachment, 0, len(in))
+	for _, a := range in {
+		id := strings.TrimSpace(a.BlobID)
+		if id == "" || len(id) > 256 || strings.ContainsAny(id, " \t\r\n/\\") {
+			return nil, errors.New("附件标识不合法")
+		}
+		typ := safeContentType(a.Type)
+		if typ == "" {
+			typ = "application/octet-stream"
+		}
+		out = append(out, jmap.Attachment{BlobID: id, Name: attachmentName(a.Name), Type: typ, Size: a.Size})
+	}
+	return out, nil
+}
+
+// handleMailUpload 接收浏览器选中的附件并转存到引擎临时区，返回可被发信引用的 blob 描述。
+// 表单字段名固定为 file；单文件上限 10 MB。
+func (s *Server) handleMailUpload(w http.ResponseWriter, r *http.Request, actor string) {
+	svc, ok := s.openMailbox(w, r, actor)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+(64<<10))
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "单个附件不能超过 10 MB")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "请使用表单上传附件")
+		return
+	}
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "MISSING_FIELD", "缺少附件内容")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxUploadBytes+1))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "附件读取失败")
+		return
+	}
+	if len(data) == 0 {
+		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "附件内容为空")
+		return
+	}
+	if len(data) > maxUploadBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "单个附件不能超过 10 MB")
+		return
+	}
+	name := attachmentName(hdr.Filename)
+	ctype := safeContentType(hdr.Header.Get("Content-Type"))
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+	att, err := svc.UploadBlob(r.Context(), name, ctype, data)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ok": true, "blob_id": att.BlobID, "name": att.Name, "type": att.Type, "size": att.Size,
+	})
+}
+
+// mailDraftReq 是草稿自动保存与发信共用的字段集合。
+type mailDraftReq struct {
+	To          []string           `json:"to"`
+	Cc          []string           `json:"cc"`
+	Bcc         []string           `json:"bcc"`
+	Subject     string             `json:"subject"`
+	Text        string             `json:"text"`
+	Attachments []mailAttachmentIn `json:"attachments"`
+}
+
+// toOutgoing 把草稿请求收敛为引擎字段；草稿阶段放宽地址格式校验（允许输入到一半），只限制长度与数量。
+func (in *mailDraftReq) toOutgoing() (jmap.Outgoing, error) {
+	out := jmap.Outgoing{Subject: strings.TrimSpace(in.Subject), Text: in.Text}
+	if len([]rune(out.Subject)) > 400 {
+		return out, errors.New("主题不能超过 400 个字符")
+	}
+	if len(out.Text) > 512<<10 {
+		return out, errors.New("正文过长")
+	}
+	total := 0
+	for _, field := range []struct {
+		src []string
+		dst *[]string
+	}{{in.To, &out.To}, {in.Cc, &out.Cc}, {in.Bcc, &out.Bcc}} {
+		for _, a := range splitAddrs(field.src) {
+			if len(a) > 254 || strings.ContainsAny(a, "\r\n") {
+				return out, errors.New("收件人地址过长或含有非法字符")
+			}
+			total++
+			*field.dst = append(*field.dst, a)
+		}
+	}
+	if total > 100 {
+		return out, errors.New("收件人总数不能超过 100 个")
+	}
+	atts, err := toJMAPAttachments(in.Attachments)
+	if err != nil {
+		return out, err
+	}
+	out.Attachments = atts
+	return out, nil
+}
+
+func decodeDraft(w http.ResponseWriter, r *http.Request, in *mailDraftReq) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 768<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(in); err != nil {
+		writeErr(w, http.StatusBadRequest, "BAD_JSON", "请求体格式不正确")
+		return false
+	}
+	return true
+}
+
+func validMailID(id string) bool {
+	return id != "" && len(id) <= 128 && !strings.ContainsAny(id, " \t\r\n/\\")
+}
+
+// handleDraftCreate 新建草稿，返回草稿标识供后续自动保存与发信复用。
+func (s *Server) handleDraftCreate(w http.ResponseWriter, r *http.Request, actor string) {
+	svc, ok := s.openMailbox(w, r, actor)
+	if !ok {
+		return
+	}
+	var in mailDraftReq
+	if !decodeDraft(w, r, &in) {
+		return
+	}
+	out, err := in.toOutgoing()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", err.Error())
+		return
+	}
+	id, err := svc.CreateDraft(r.Context(), out)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "saved_at": time.Now().Unix()})
+}
+
+// handleDraftUpdate 覆盖已有草稿的内容，供自动保存反复调用。
+func (s *Server) handleDraftUpdate(w http.ResponseWriter, r *http.Request, actor string) {
+	svc, ok := s.openMailbox(w, r, actor)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !validMailID(id) {
+		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少草稿标识")
+		return
+	}
+	var in mailDraftReq
+	if !decodeDraft(w, r, &in) {
+		return
+	}
+	out, err := in.toOutgoing()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", err.Error())
+		return
+	}
+	if err := svc.UpdateDraft(r.Context(), id, out); err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "saved_at": time.Now().Unix()})
+}
+
+// handleDraftDelete 丢弃草稿。
+func (s *Server) handleDraftDelete(w http.ResponseWriter, r *http.Request, actor string) {
+	svc, ok := s.openMailbox(w, r, actor)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !validMailID(id) {
+		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少草稿标识")
+		return
+	}
+	if err := svc.DestroyEmail(r.Context(), id); err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+}
+
 type mailBatchReq struct {
 	IDs    []string `json:"ids"`
 	Action string   `json:"action"`
@@ -397,11 +605,13 @@ func (s *Server) handleMailBatch(w http.ResponseWriter, r *http.Request, actor s
 }
 
 type mailSendReq struct {
-	To      []string `json:"to"`
-	Cc      []string `json:"cc"`
-	Bcc     []string `json:"bcc"`
-	Subject string   `json:"subject"`
-	Text    string   `json:"text"`
+	To          []string           `json:"to"`
+	Cc          []string           `json:"cc"`
+	Bcc         []string           `json:"bcc"`
+	Subject     string             `json:"subject"`
+	Text        string             `json:"text"`
+	DraftID     string             `json:"draft_id"`
+	Attachments []mailAttachmentIn `json:"attachments"`
 }
 
 // splitAddrs 允许调用方把多个收件人写在同一个字符串里（逗号、分号或换行分隔）。
@@ -470,6 +680,20 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		})
 		return
 	}
+
+	if did := strings.TrimSpace(in.DraftID); did != "" {
+		if !validMailID(did) {
+			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "草稿标识不合法")
+			return
+		}
+		out.DraftID = did
+	}
+	atts, err := toJMAPAttachments(in.Attachments)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", err.Error())
+		return
+	}
+	out.Attachments = atts
 
 	draftID, err := svc.Send(r.Context(), out)
 	if err != nil {

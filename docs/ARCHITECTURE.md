@@ -33,6 +33,11 @@
   │                          （Mailbox/get、Email/query、Email/get、Email/set、EmailSubmission/set）
   │                          含 /mail/batch（批量改标记/移入已删除，一次 Email/set 调用）
   ├─ GET  /api/v1/mail/attachments/{blobId} → 网关取回附件并重写下载响应头
+  ├─ POST /api/v1/mail/attachments → multipart 上传（字段 file，≤10 MB）→ 网关转存引擎 Blob（JMAP uploadUrl）
+  ├─ POST /api/v1/mail/drafts、PUT|DELETE /api/v1/mail/drafts/{id}
+  │                          → 新建 / 覆盖 / 删除草稿（Email/set，草稿箱 + $draft 关键字）
+  ├─ POST /api/v1/mail/send  → 先落草稿（带 draft_id 则覆盖）→ EmailSubmission/set 投递
+  │                          并 onSuccessUpdateEmail 移入已发送；带附件时用 multipart/mixed bodyStructure
   ├─ GET  /jmap/*          → gateway 反代到 engine:8080（携带浏览器 Cookie 换取的令牌）
   └─ GET  /healthz         → 引擎可达性 + 版本
 ```
@@ -52,6 +57,7 @@
 | 数据 | 存放 | 备份方式 |
 |---|---|---|
 | 邮件正文与附件 | 引擎 Blob（本地目录或 S3） | 引擎自带备份 + 对象存储版本化 |
+| 待发草稿（含尚未发送的附件） | 引擎草稿箱邮件 + 已上传 Blob | 随引擎数据备份；发送成功即移入已发送 |
 | 邮件索引/元数据 | 引擎 PG（独立 schema） | pg_dump |
 | 网关业务表（租户、配额、审计、品牌包） | 网关 PG schema | pg_dump（与引擎分开，便于单独迁移） |
 | 品牌包（logo/色板/文案） | `brands/<id>/` + DB 引用 | 随仓库与备份包 |
