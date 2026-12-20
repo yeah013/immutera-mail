@@ -53,8 +53,11 @@ func TestBodyStructureWithAttachments(t *testing.T) {
 		t.Fatalf("subParts = %d, want 3", len(parts))
 	}
 	head := parts[0].(map[string]any)
-	if head["partId"] != "body" || head["type"] != "text/plain" || head["charset"] != "utf-8" {
+	if head["partId"] != "body" || head["type"] != "text/plain" {
 		t.Fatalf("正文分片不符: %v", head)
+	}
+	if _, has := head["charset"]; has {
+		t.Fatalf("partId 分片不应带 charset（字符集由 bodyValues 指定）: %v", head)
 	}
 	att := parts[1].(map[string]any)
 	if att["blobId"] != "blob-1" || att["name"] != "报价单.pdf" || att["disposition"] != "attachment" || att["type"] != "application/pdf" {

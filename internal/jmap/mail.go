@@ -12,9 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
-	"net/textproto"
 	"net/url"
 	"strings"
 	"time"
@@ -268,8 +266,17 @@ func NewMailService(ctx context.Context, base, address, password string) (*MailS
 }
 
 // resolveURL 允许会话返回相对 apiUrl，按引擎根地址补全。
+// 会话常以对外主机名（如 https://mail.ysdv.cn/jmap/）下发 apiUrl/uploadUrl/downloadUrl；
+// 网关在服务器本机直连引擎，若主机名与引擎根地址不一致则改写为引擎地址，避免绕公网回环。
 func resolveURL(base, api string) string {
 	if strings.HasPrefix(api, "http://") || strings.HasPrefix(api, "https://") {
+		b, err1 := url.Parse(base)
+		u, err2 := url.Parse(api)
+		if err1 == nil && err2 == nil && b.Scheme != "" && b.Host != "" && !strings.EqualFold(b.Host, u.Host) {
+			u.Scheme = b.Scheme
+			u.Host = b.Host
+			return u.String()
+		}
 		return api
 	}
 	if strings.HasPrefix(api, "/") {
@@ -652,7 +659,7 @@ func (m *MailService) senderIdentity(ctx context.Context) (Identity, error) {
 
 // bodyStructure 把正文与附件拼成 multipart/mixed：首个分片为 text/plain 正文，其余分片引用已上传的 blob。
 func bodyStructure(attachments []Attachment) map[string]any {
-	parts := []any{map[string]any{"partId": "body", "type": "text/plain", "charset": "utf-8"}}
+	parts := []any{map[string]any{"partId": "body", "type": "text/plain"}}
 	for _, a := range attachments {
 		typ := a.Type
 		if typ == "" {
@@ -716,29 +723,42 @@ func (m *MailService) CreateDraft(ctx context.Context, out Outgoing) (string, er
 	return id, nil
 }
 
-// UpdateDraft 覆盖已有草稿的可编辑字段；清空的字段以 null 告知引擎删除。
-func (m *MailService) UpdateDraft(ctx context.Context, id string, out Outgoing) error {
-	patch := map[string]any{
-		"subject":    out.Subject,
-		"textBody":   []any{map[string]any{"partId": "body", "type": "text/plain"}},
-		"bodyValues": map[string]any{"body": map[string]any{"value": out.Text, "charset": "utf-8"}},
+// UpdateDraft 覆盖已有草稿内容。
+// JMAP 规范中已创建的 Email 对象内容不可原地修改（只允许改 keywords/mailboxIds），
+// 因此真实引擎上采用“新建草稿 + 删除旧草稿”，并返回新草稿标识供调用方接续使用。
+func (m *MailService) UpdateDraft(ctx context.Context, id string, out Outgoing) (string, error) {
+	draftsID, _, err := m.mailboxPair(ctx)
+	if err != nil {
+		return "", err
 	}
-	for _, f := range []struct {
-		key string
-		val []string
-	}{{"to", out.To}, {"cc", out.Cc}, {"bcc", out.Bcc}} {
-		if len(f.val) > 0 {
-			patch[f.key] = addrList(f.val)
-		} else {
-			patch[f.key] = nil
-		}
+	newID, err := m.createDraftIn(ctx, draftsID, out)
+	if err != nil {
+		return "", err
 	}
-	if len(out.Attachments) > 0 {
-		patch["bodyStructure"] = bodyStructure(out.Attachments)
-	} else {
-		patch["bodyStructure"] = nil
+	if strings.TrimSpace(id) != "" && id != newID {
+		_ = m.DestroyEmail(ctx, id) // 旧草稿清理失败不影响新草稿已保存
 	}
-	return m.UpdateEmail(ctx, id, patch)
+	return newID, nil
+}
+
+// createDraftIn 在指定草稿箱目录创建草稿并返回标识。
+func (m *MailService) createDraftIn(ctx context.Context, draftsID string, out Outgoing) (string, error) {
+	args, err := m.call(ctx, "Email/set", map[string]any{
+		"create": map[string]any{"draft": m.draftEmail(draftsID, out)},
+	})
+	if err != nil {
+		return "", err
+	}
+	if msg := setResult("Email/set", args); msg != "" {
+		return "", fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	created, _ := args["created"].(map[string]any)
+	draft, _ := created["draft"].(map[string]any)
+	id := str(draft["id"])
+	if id == "" {
+		return "", fmt.Errorf("%w: engine did not return draft id", ErrBadPayload)
+	}
+	return id, nil
 }
 
 // UploadBlob 通过 JMAP 的 blob 上传端点（RFC 9404）把附件转存到引擎临时区，
@@ -752,28 +772,16 @@ func (m *MailService) UploadBlob(ctx context.Context, name, ctype string, data [
 	if err != nil {
 		return nil, fmt.Errorf("%w: bad upload url template", ErrBadPayload)
 	}
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	h := make(textproto.MIMEHeader)
-	safe := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(name)
-	h.Set("Content-Disposition", `form-data; name="1"; filename="`+safe+`"`)
-	h.Set("Content-Type", ctype)
-	part, err := mw.CreatePart(h)
-	if err != nil {
-		return nil, err
+	// RFC 9404：上传请求体就是附件原始字节，Content-Type 即附件类型（非 multipart 包装）
+	if ctype == "" {
+		ctype = "application/octet-stream"
 	}
-	if _, err := part.Write(data); err != nil {
-		return nil, err
-	}
-	if err := mw.Close(); err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, &buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	req.SetBasicAuth(m.User.Address, m.User.Password)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Content-Type", ctype)
 	req.Header.Set("Accept", "application/json")
 	client := newHTTPClient(60 * time.Second)
 	resp, err := client.Do(req)
@@ -790,7 +798,12 @@ func (m *MailService) UploadBlob(ctx context.Context, name, ctype string, data [
 		return nil, fmt.Errorf("%w: upload returned %d", ErrRejected, resp.StatusCode)
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// 兼容两种上传响应：RFC 9404 直出 {blobId,type,size}（Stalwart 等真实引擎），
+	// 以及旧占位格式 {created:{"1":{id,type,size}}}。
 	var out struct {
+		BlobID  string `json:"blobId"`
+		Type    string `json:"type"`
+		Size    int64  `json:"size"`
 		Created map[string]struct {
 			ID   string `json:"id"`
 			Type string `json:"type"`
@@ -800,17 +813,22 @@ func (m *MailService) UploadBlob(ctx context.Context, name, ctype string, data [
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBadPayload, err)
 	}
-	got := out.Created["1"]
-	if got.ID == "" {
+	blobID, rtype, rsize := out.BlobID, out.Type, out.Size
+	if blobID == "" {
+		got := out.Created["1"]
+		blobID, rtype, rsize = got.ID, got.Type, got.Size
+	}
+	if blobID == "" {
 		return nil, fmt.Errorf("%w: upload response missing blob id", ErrBadPayload)
 	}
-	if got.Type != "" {
-		ctype = got.Type
+	// 部分引擎回传的是整个上传请求的 Content-Type，不能覆盖附件真实类型
+	if rtype != "" && !strings.HasPrefix(rtype, "multipart/") {
+		ctype = rtype
 	}
-	if got.Size <= 0 {
-		got.Size = int64(len(data))
+	if rsize <= 0 {
+		rsize = int64(len(data))
 	}
-	return &Attachment{BlobID: got.ID, Name: name, Type: ctype, Size: got.Size}, nil
+	return &Attachment{BlobID: blobID, Name: name, Type: ctype, Size: rsize}, nil
 }
 
 // Send 通过 JMAP 提交一封信：
@@ -832,7 +850,9 @@ func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
 
 	draftID := strings.TrimSpace(out.DraftID)
 	if draftID != "" {
-		if err := m.UpdateDraft(ctx, draftID, out); err != nil {
+		if newID, err := m.UpdateDraft(ctx, draftID, out); err == nil {
+			draftID = newID
+		} else {
 			// 草稿可能已被清理：退回新建，避免发信失败
 			draftID = ""
 		}

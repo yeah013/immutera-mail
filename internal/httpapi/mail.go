@@ -502,11 +502,12 @@ func (s *Server) handleDraftUpdate(w http.ResponseWriter, r *http.Request, actor
 		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", err.Error())
 		return
 	}
-	if err := svc.UpdateDraft(r.Context(), id, out); err != nil {
+	newID, err := svc.UpdateDraft(r.Context(), id, out)
+	if err != nil {
 		apiError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "saved_at": time.Now().Unix()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": newID, "saved_at": time.Now().Unix()})
 }
 
 // handleDraftDelete 丢弃草稿。
