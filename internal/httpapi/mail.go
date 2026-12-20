@@ -107,7 +107,8 @@ func (s *Server) handleMailList(w http.ResponseWriter, r *http.Request, actor st
 		mailboxID = box.ID
 	}
 
-	ids, total, err := svc.QueryEmails(r.Context(), mailboxID, q.Get("q"), limit, pos)
+	collapse := q.Get("collapse") == "1" || strings.EqualFold(q.Get("collapse"), "true")
+	ids, total, err := svc.QueryEmails(r.Context(), mailboxID, q.Get("q"), limit, pos, collapse)
 	if err != nil {
 		apiError(w, err)
 		return
@@ -116,6 +117,17 @@ func (s *Server) handleMailList(w http.ResponseWriter, r *http.Request, actor st
 	if err != nil {
 		apiError(w, err)
 		return
+	}
+	if collapse && len(items) > 0 {
+		tids := make([]string, 0, len(items))
+		for i := range items {
+			tids = append(tids, items[i].ThreadID)
+		}
+		if counts, err := svc.ThreadCounts(r.Context(), tids); err == nil {
+			for i := range items {
+				items[i].ThreadCount = counts[items[i].ThreadID]
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":      items,
@@ -144,6 +156,25 @@ func (s *Server) handleMailDetail(w http.ResponseWriter, r *http.Request, actor 
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
+}
+
+// handleMailThread 返回同一会话线程下的全部邮件摘要。
+func (s *Server) handleMailThread(w http.ResponseWriter, r *http.Request, actor string) {
+	svc, ok := s.openMailbox(w, r, actor)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !validRemoteID(id) {
+		writeErr(w, http.StatusBadRequest, "MISSING_ID", "缺少会话标识")
+		return
+	}
+	items, err := svc.ThreadEmails(r.Context(), id)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 }
 
 type mailPatchReq struct {

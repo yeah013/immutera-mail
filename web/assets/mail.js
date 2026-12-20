@@ -33,6 +33,8 @@ const state = {
   loading: false,
   picking: false,
   picked: new Set(),
+  collapsed: sessionStorage.getItem('im_threads') === '1',
+  threadItems: [],
 };
 
 const ROLE_LABEL = {
@@ -141,6 +143,7 @@ export async function renderMail(root, ctx) {
           <div class="ml-search">${ICON.search}
             <input id="m-search" type="search" placeholder="搜索发件人、主题或正文" value="${esc(state.query)}" spellcheck="false">
           </div>
+          <button class="btn tiny${state.collapsed ? ' on' : ''}" id="m-thread" title="按会话聚合邮件">会话</button>
           <button class="btn tiny" id="m-pick" title="批量选择">选择</button>
           <button class="btn tiny" id="m-refresh" title="刷新">${ICON.refresh}</button>
         </div>
@@ -155,6 +158,14 @@ export async function renderMail(root, ctx) {
   root.querySelector('#m-refresh').addEventListener('click', () => refresh(root, ctx));
   root.querySelector('#m-pick').addEventListener('click', () => {
     setPicking(root, ctx, !state.picking);
+  });
+  root.querySelector('#m-thread').addEventListener('click', (e) => {
+    state.collapsed = !state.collapsed;
+    sessionStorage.setItem('im_threads', state.collapsed ? '1' : '0');
+    e.currentTarget.classList.toggle('on', state.collapsed);
+    state.selected = null; state.detail = null; state.threadItems = [];
+    renderReaderPlaceholder(root);
+    loadList(root, ctx);
   });
 
   const search = root.querySelector('#m-search');
@@ -178,6 +189,11 @@ export async function renderMail(root, ctx) {
   renderReaderPlaceholder(root);
   root.querySelector('#mb-list').innerHTML = `<div class="mb-skeleton"></div><div class="mb-skeleton"></div><div class="mb-skeleton"></div>`;
   await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
+  const rawPreset = sessionStorage.getItem('im_compose_preset');
+  if (rawPreset) {
+    sessionStorage.removeItem('im_compose_preset');
+    try { openCompose(root, ctx, JSON.parse(rawPreset)); } catch { /* 忽略损坏的预填数据 */ }
+  }
 }
 
 async function refresh(root, ctx) {
@@ -244,6 +260,7 @@ async function loadList(root, ctx) {
   try {
     const p = new URLSearchParams({ mailbox: state.mailbox, limit: '50' });
     if (state.query) p.set('q', state.query);
+    if (state.collapsed) p.set('collapse', '1');
     data = await ctx.api('/mail/messages?' + p.toString());
   } catch (e) {
     state.loading = false;
@@ -279,6 +296,8 @@ function renderList(root, ctx) {
       const picked = state.picking && state.picked.has(m.id) ? ' picked' : '';
       const who = fromLabel(m);
       const subject = m.subject || '（无主题）';
+      const thread = m.thread_count > 1
+        ? `<span class="ml-thread" title="会话内共 ${m.thread_count} 封邮件">${m.thread_count}</span>` : '';
       const att = m.has_attachment ? `<span class="ml-att">${ICON.paperclip}</span>` : '';
       const star = m.flagged ? `<span class="ml-star on">${ICON.starOn}</span>` : '';
       const chk = state.picking
@@ -288,7 +307,7 @@ function renderList(root, ctx) {
         ${chk}
         <span class="ml-av" style="background:${toneOf(who)}">${esc(initialOf(who))}</span>
         <span class="ml-main">
-          <span class="ml-row1"><b class="ml-from">${esc(who)}</b><time>${esc(fmtListTime(m.received_at))}</time></span>
+          <span class="ml-row1"><b class="ml-from">${esc(who)}</b>${thread}<time>${esc(fmtListTime(m.received_at))}</time></span>
           <span class="ml-subj">${esc(subject)}</span>
           <span class="ml-prev">${esc(m.preview || '')}</span>
         </span>
@@ -318,9 +337,10 @@ function renderList(root, ctx) {
     if (moreBtn) moreBtn.addEventListener('click', () => loadMore(root, ctx));
   }
   if (countEl) {
+    const unit = state.collapsed ? '个会话' : '封';
     countEl.textContent = state.query
-      ? `匹配 ${state.total} 封${state.messages.length < state.total ? `，已显示前 ${state.messages.length} 封` : ''}`
-      : `共 ${state.total} 封${state.messages.length < state.total ? `，已显示前 ${state.messages.length} 封` : ''}`;
+      ? `匹配 ${state.total} ${unit}${state.messages.length < state.total ? `，已显示前 ${state.messages.length} ${unit}` : ''}`
+      : `共 ${state.total} ${unit}${state.messages.length < state.total ? `，已显示前 ${state.messages.length} ${unit}` : ''}`;
   }
   syncPickUI(root, ctx);
 }
@@ -331,6 +351,7 @@ async function loadMore(root, ctx) {
   if (btn) { btn.disabled = true; btn.textContent = '加载中…'; }
   const p = new URLSearchParams({ mailbox: state.mailbox, limit: '50', position: String(state.messages.length) });
   if (state.query) p.set('q', state.query);
+  if (state.collapsed) p.set('collapse', '1');
   let data;
   try {
     data = await ctx.api('/mail/messages?' + p.toString());
@@ -442,8 +463,17 @@ async function openMessage(root, ctx, id, { quiet = false } = {}) {
     return;
   }
   if (state.selected !== id) return; // 用户已切换
+  let thread = [];
+  if (d.thread_id) {
+    try {
+      const t = await ctx.api('/mail/threads/' + encodeURIComponent(d.thread_id));
+      thread = t.items || [];
+    } catch { /* 会话信息读取失败不阻断阅读 */ }
+  }
+  if (state.selected !== id) return;
   state.detail = d;
-  renderReader(root, ctx, d);
+  state.threadItems = thread;
+  renderReader(root, ctx, d, thread);
 
   // 打开未读邮件即标记已读，并同步列表与文件夹角标
   if (d.unread) {
@@ -469,11 +499,27 @@ function addressLine(list) {
   return (list || []).map((a) => (a.name ? `${a.name} <${a.email}>` : a.email)).join('，');
 }
 
-function renderReader(root, ctx, d) {
+function renderReader(root, ctx, d, thread = []) {
   const pane = root.querySelector('#mr-pane');
   if (!pane) return;
   const from = (d.from || [])[0] || { email: '', name: '' };
   const who = from.name || from.email;
+  let threadHtml = '';
+  if (thread.length > 1) {
+    const chips = thread.map((t) => {
+      const f = (t.from || [])[0] || {};
+      const nm = f.name || f.email || '（无发件人）';
+      const active = t.id === d.id ? ' active' : '';
+      const unread = t.unread ? ' unread' : '';
+      return `<button class="mr-thread-item${active}${unread}" data-id="${esc(t.id)}">
+        <b>${esc(nm)}</b><time>${esc(fmtListTime(t.received_at))}</time>
+        <span>${esc(t.subject || '（无主题）')}</span></button>`;
+    }).join('');
+    threadHtml = `<div class="mr-thread">
+      <div class="mr-thread-label">会话 · ${thread.length} 封</div>
+      <div class="mr-thread-list">${chips}</div>
+    </div>`;
+  }
   const atts = (d.attachments || []).length
     ? `<div class="mr-atts">${d.attachments.map((a) => {
         const nm = esc(a.name || '附件');
@@ -506,6 +552,7 @@ function renderReader(root, ctx, d) {
       </div>
     </div>
     <div class="mr-scroll">
+      ${threadHtml}
       <article class="mr-article">
         <h1 class="mr-subject">${esc(d.subject || '（无主题）')}</h1>
         <div class="mr-sender">
@@ -522,6 +569,11 @@ function renderReader(root, ctx, d) {
       </article>
     </div>`;
 
+  pane.querySelectorAll('.mr-thread-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.id !== d.id) openMessage(root, ctx, btn.dataset.id);
+    });
+  });
   pane.querySelector('#mr-reply').addEventListener('click', () => openCompose(root, ctx, {
     to: from.email || '',
     subject: /^re:/i.test(d.subject || '') ? d.subject : `Re: ${d.subject || ''}`,
@@ -556,7 +608,7 @@ function renderReader(root, ctx, d) {
         if (flagged && !star) itemEl.insertAdjacentHTML('afterbegin', `<span class="ml-star on">${ICON.starOn}</span>`);
         if (!flagged && star) star.remove();
       }
-      renderReader(root, ctx, d);
+      renderReader(root, ctx, d, state.threadItems || []);
       ctx.toast(flagged ? '已加星标' : '已取消星标');
     } catch (e) { ctx.toast(e.message, 'bad'); }
   });

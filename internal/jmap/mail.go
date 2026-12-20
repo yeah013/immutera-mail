@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -57,6 +58,8 @@ type Attachment struct {
 // MessageSummary 是邮件列表所需字段。
 type MessageSummary struct {
 	ID            string    `json:"id"`
+	ThreadID      string    `json:"thread_id,omitempty"`
+	ThreadCount   int       `json:"thread_count,omitempty"`
 	Subject       string    `json:"subject"`
 	From          []Address `json:"from"`
 	To            []Address `json:"to"`
@@ -261,7 +264,7 @@ func NewMailService(ctx context.Context, base, address, password string) (*MailS
 		DownloadURL: dl,
 		UploadURL:   ul,
 		AccountID:   acct,
-		Using:       []string{capCore, capMail, capSubmission},
+		Using:       []string{capCore, capMail, capSubmission, capContacts, capCalendars},
 	}, nil
 }
 
@@ -353,7 +356,7 @@ func sortMailboxes(ms []Mailbox, rank map[string]int) {
 }
 
 // QueryEmails 在指定邮箱内按时间倒序查询，可带全文过滤词。
-func (m *MailService) QueryEmails(ctx context.Context, mailboxID, query string, limit, position int) ([]string, int, error) {
+func (m *MailService) QueryEmails(ctx context.Context, mailboxID, query string, limit, position int, collapseThreads bool) ([]string, int, error) {
 	filter := map[string]any{}
 	if mailboxID != "" {
 		filter["inMailbox"] = mailboxID
@@ -364,13 +367,17 @@ func (m *MailService) QueryEmails(ctx context.Context, mailboxID, query string, 
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	args, err := m.call(ctx, "Email/query", map[string]any{
+	qargs := map[string]any{
 		"filter":         filter,
 		"sort":           []any{map[string]any{"property": "receivedAt", "isAscending": false}},
 		"limit":          limit,
 		"position":       position,
 		"calculateTotal": true,
-	})
+	}
+	if collapseThreads {
+		qargs["collapseThreads"] = true
+	}
+	args, err := m.call(ctx, "Email/query", qargs)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -385,7 +392,7 @@ func (m *MailService) QueryEmails(ctx context.Context, mailboxID, query string, 
 }
 
 var summaryProps = []string{
-	"id", "subject", "from", "to", "receivedAt", "sentAt", "preview",
+	"id", "threadId", "subject", "from", "to", "receivedAt", "sentAt", "preview",
 	"keywords", "mailboxIds", "size", "hasAttachment",
 }
 
@@ -476,6 +483,70 @@ func bodyText(o map[string]any, key string) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+// ThreadEmails 取同一会话线程下的全部邮件摘要，按接收时间升序排列。
+func (m *MailService) ThreadEmails(ctx context.Context, threadID string) ([]MessageSummary, error) {
+	args, err := m.call(ctx, "Thread/get", map[string]any{"ids": []string{threadID}})
+	if err != nil {
+		return nil, err
+	}
+	list, _ := args["list"].([]any)
+	if len(list) == 0 {
+		return nil, ErrNotFoundOnEngine
+	}
+	obj, ok := list[0].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: malformed thread", ErrBadPayload)
+	}
+	raw, _ := obj["emailIds"].([]any)
+	ids := make([]string, 0, len(raw))
+	for _, v := range raw {
+		if s, ok := v.(string); ok {
+			ids = append(ids, s)
+		}
+	}
+	items, err := m.GetSummaries(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		items[i].ThreadID = threadID
+		items[i].ThreadCount = len(items)
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].ReceivedAt < items[j].ReceivedAt })
+	return items, nil
+}
+
+// ThreadCounts 批量查询会话线程内的邮件数，供折叠视图显示会话角标。
+func (m *MailService) ThreadCounts(ctx context.Context, threadIDs []string) (map[string]int, error) {
+	out := map[string]int{}
+	uniq := make([]string, 0, len(threadIDs))
+	seen := map[string]bool{}
+	for _, id := range threadIDs {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			uniq = append(uniq, id)
+		}
+	}
+	if len(uniq) == 0 {
+		return out, nil
+	}
+	args, err := m.call(ctx, "Thread/get", map[string]any{"ids": uniq})
+	if err != nil {
+		return nil, err
+	}
+	list, _ := args["list"].([]any)
+	for _, item := range list {
+		o, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if arr, ok := o["emailIds"].([]any); ok {
+			out[str(o["id"])] = len(arr)
+		}
+	}
+	return out, nil
+}
+
 func toSummary(o map[string]any) MessageSummary {
 	kw, _ := o["keywords"].(map[string]any)
 	unread := kw["$seen"] != true
@@ -489,6 +560,7 @@ func toSummary(o map[string]any) MessageSummary {
 	}
 	return MessageSummary{
 		ID:            str(o["id"]),
+		ThreadID:      str(o["threadId"]),
 		Subject:       str(o["subject"]),
 		From:          parseAddrs(o["from"]),
 		To:            parseAddrs(o["to"]),

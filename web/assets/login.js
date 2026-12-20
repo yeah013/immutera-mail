@@ -5,6 +5,8 @@ import {
   renderOverview, renderDomains, renderAccounts, renderAudit, renderSettings,
 } from './admin.js';
 import { renderMail, teardownMail } from './mail.js';
+import { renderContacts } from './contacts.js';
+import { renderCalendar } from './calendar.js';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -21,6 +23,8 @@ const ICON = {
   grid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
   globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.6 3.2 2.6 14.8 0 18"/><path d="M12 3c-2.6 3.2-2.6 14.8 0 18"/></svg>',
   list: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1.2"/><circle cx="3.5" cy="12" r="1.2"/><circle cx="3.5" cy="18" r="1.2"/></svg>',
+  contacts: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2.5"/><circle cx="12" cy="9" r="2.5"/><path d="M8 16.5c.7-1.7 2.1-2.5 4-2.5s3.3.8 4 2.5"/></svg>',
+  calendar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="16" rx="2.5"/><path d="M8 2.5v4M16 2.5v4M3 9.5h18"/><path d="M7.5 13.5h2M11 13.5h2M14.5 13.5h2M7.5 17h2M11 17h2"/></svg>',
 };
 
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="var(--brand)"/><rect x="13" y="19" width="38" height="26" rx="4" fill="none" stroke="var(--surface)" stroke-width="3.4"/><path d="M14.5 21.5 32 35l17.5-13.5" fill="none" stroke="var(--surface)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="47" cy="46" r="7" fill="var(--seal)"/></svg>`;
@@ -134,7 +138,7 @@ function renderLogin() {
             </div>
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v0.6.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v0.7.0</span></div>
         </div>
       </main>
     </div>`;
@@ -203,6 +207,8 @@ function renderLogin() {
 
 const VIEWS = {
   mail: { label: '邮件', icon: ICON.mail, title: '邮件', render: renderMail },
+  contacts: { label: '通讯录', icon: ICON.contacts, title: '通讯录', render: renderContacts },
+  calendar: { label: '日历', icon: ICON.calendar, title: '日历', render: renderCalendar },
   overview: { label: '概览', icon: ICON.grid, title: '概览', render: renderOverview },
   domains: { label: '域名', icon: ICON.globe, title: '域名管理', render: renderDomains },
   accounts: { label: '账号', icon: ICON.users, title: '账号管理', render: renderAccounts },

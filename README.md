@@ -34,7 +34,7 @@
 | M0 | 仓库、品牌、白标前端壳、网关骨架、健康检查与 JMAP 反代 | ✅ 完成 |
 | M1 | 会话与登录走 JMAP（Basic → 会话票据）、域名/账号管理 API | ✅ 完成 |
 | M2 | Webmail 三栏接 JMAP（Email/query + Email/get + Email/set + EmailSubmission/set） | ✅ 完成 |
-| M3 | 数据迁移（旧 IMAP → imapsync；地址簿/日历 → CardDAV/CalDAV） | ⏳ 待做 |
+| M3 | 数据迁移（旧 IMAP → scripts/migrate_imap.py；地址簿/日历 → CardDAV/CalDAV） | ✅ 完成 |
 | M4 | 审计、配额、品牌包（logo/色板/域名）、安装器与升级通道 | ⏳ 待做 |
 
 M2 的 Webmail 能力：
@@ -47,6 +47,14 @@ M2 的 Webmail 能力：
 - 批量与分页：列表可切换「选择」模式勾选或全选，批量标为已读、删除（一次请求一次引擎调用）；超过一页时底部提供「加载更多」按位续取
 - 写信与附件：收件人/抄送/主题/正文，可添加最多 10 个附件（单个不超过 10 MB），附件清单以胶囊标签展示、可逐个移除，Ctrl/⌘+Enter 发送；浏览器选中的文件先以表单上传到网关（`POST /api/v1/mail/attachments`），网关转存为引擎 Blob（JMAP `uploadUrl`）并在发信时以 `multipart/mixed` 的 `bodyStructure` 引用
 - 草稿自动保存：停止输入约 1.2 秒后自动新建或覆盖草稿，抽屉底部实时显示「未保存 / 保存中… / 草稿已保存 HH:MM:SS」，保存请求串行排队避免并发产生重复草稿；点取消、点关闭、按 Esc 或点遮罩都会先把最新内容落盘并提示「已保存到草稿箱」；草稿箱中打开草稿可点「继续编辑」回填收件人、抄送、主题、正文与附件；发送时先落最新草稿再带同一条草稿投递，成功后该草稿自动移入已发送、不重复留存
+
+二期能力（v0.7.0）：
+
+- **会话线程聚合**：邮件列表可切换「会话」模式，按 `threadId` 折叠同一会话并显示会话封数；阅读面板顶部提供会话内邮件切换条
+- **通讯录**：Webmail 新「通讯录」视图，支持搜索、新建、编辑、删除联系人，与 CardDAV 共享同一份地址簿；可从联系人直接「写信」预填收件人
+- **日历**：Webmail 新「日历」视图，提供月历网格、当日议程、新建/编辑/删除日程，与 CalDAV 共享同一份日历
+- **历史邮件迁移工具**：`scripts/migrate_imap.py`（纯 Python 标准库，支持文件夹角色映射、`--map`、`--dry-run`、`--limit` 与按 UID 断点续传），详见 `docs/MIGRATION.md`
+- **账号迁移**：管理员在「账号」页开通目标邮箱后，用迁移脚本复制历史邮件；通讯录/日历通过 CardDAV/CalDAV 客户端同步
 
 ## 3. 快速开始
 
@@ -68,7 +76,10 @@ go run ./cmd/gateway
 邮件接口（均要求已登录）：`GET /api/v1/mail/mailboxes`、`GET /api/v1/mail/messages?mailbox=&q=`、
 `GET|PATCH|DELETE /api/v1/mail/messages/{id}`、`POST /api/v1/mail/send`（可带 `draft_id` 复用草稿并附 `attachments`）、
 `GET /api/v1/mail/attachments/{blobId}?name=&type=`（附件下载）、`POST /api/v1/mail/attachments`（multipart 字段 `file`，单个上限 10 MB，返回 201 与 `blob_id/name/type/size`）、
-`POST /api/v1/mail/drafts`、`PUT|DELETE /api/v1/mail/drafts/{id}`（草稿新建/覆盖/删除，返回 `id` 与 `saved_at`）、`POST /api/v1/mail/batch`（批量已读/删除，单次上限 200 封）。
+`POST /api/v1/mail/drafts`、`PUT|DELETE /api/v1/mail/drafts/{id}`（草稿新建/覆盖/删除，返回 `id` 与 `saved_at`）、`POST /api/v1/mail/batch`（批量已读/删除，单次上限 200 封）；
+`GET /api/v1/mail/messages?collapse=1`（会话折叠，摘要带 `thread_id`/`thread_count`）、`GET /api/v1/mail/threads/{threadId}`（会话内全部邮件摘要）；
+`GET|POST /api/v1/contacts`、`PUT|DELETE /api/v1/contacts/{id}`（通讯录，JMAP Contacts）；
+`GET|POST /api/v1/calendar/events`、`PUT|DELETE /api/v1/calendar/events/{id}`（日历事件，JMAP Calendars）。
 
 > 草稿与发信校验：主题不超过 400 字、正文不超过 512 KB、地址不超过 254 字符且不得含换行、地址总数不超过 100、附件最多 10 个；超限返回 400 `INVALID_FIELD`，附件超限返回 413 `FILE_TOO_LARGE`。
 
@@ -92,6 +103,8 @@ internal/vault/       会话凭据内存保管箱（不落盘、不写日志）
 web/                  白标前端（无构建步骤，原生 ESM）
 docs/BRAND.md         品牌规范：命名、色板、字体、文案语气
 docs/ARCHITECTURE.md  组件、端口、数据流、故障域
+docs/MIGRATION.md     历史邮件与账号迁移指南
+scripts/              运维工具（migrate_imap.py 历史邮件迁移）
 deploy/               systemd unit、nginx 反代示例
 ```
 

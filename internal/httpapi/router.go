@@ -99,6 +99,7 @@ func (s *Server) Handler() http.Handler {
 	// 邮件接口：以当前登录用户的凭据访问引擎，供三栏视图与写信使用
 	mux.Handle("GET /api/v1/mail/mailboxes", s.authed(s.handleMailMailboxes))
 	mux.Handle("GET /api/v1/mail/messages", s.authed(s.handleMailList))
+	mux.Handle("GET /api/v1/mail/threads/{id}", s.authed(s.handleMailThread))
 	mux.Handle("GET /api/v1/mail/messages/{id}", s.authed(s.handleMailDetail))
 	mux.Handle("PATCH /api/v1/mail/messages/{id}", s.authed(s.handleMailPatch))
 	mux.Handle("DELETE /api/v1/mail/messages/{id}", s.authed(s.handleMailDelete))
@@ -109,6 +110,16 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/mail/drafts", s.authed(s.handleDraftCreate))
 	mux.Handle("PUT /api/v1/mail/drafts/{id}", s.authed(s.handleDraftUpdate))
 	mux.Handle("DELETE /api/v1/mail/drafts/{id}", s.authed(s.handleDraftDelete))
+
+	// 通讯录与日历：走引擎 JMAP Contacts / Calendars，与 CardDAV / CalDAV 数据一致
+	mux.Handle("GET /api/v1/contacts", s.authed(s.handleContactList))
+	mux.Handle("POST /api/v1/contacts", s.authed(s.handleContactCreate))
+	mux.Handle("PUT /api/v1/contacts/{id}", s.authed(s.handleContactUpdate))
+	mux.Handle("DELETE /api/v1/contacts/{id}", s.authed(s.handleContactDelete))
+	mux.Handle("GET /api/v1/calendar/events", s.authed(s.handleCalendarList))
+	mux.Handle("POST /api/v1/calendar/events", s.authed(s.handleCalendarCreate))
+	mux.Handle("PUT /api/v1/calendar/events/{id}", s.authed(s.handleCalendarUpdate))
+	mux.Handle("DELETE /api/v1/calendar/events/{id}", s.authed(s.handleCalendarDelete))
 
 	// 引擎 JMAP 端点反代：前端只认网关一个源，避免 CORS 与混合内容
 	if s.cfg.EngineURL != "" {
