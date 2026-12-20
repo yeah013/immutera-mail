@@ -86,12 +86,21 @@ func (s *Server) Handler() http.Handler {
 	// 管理接口：域名、账号、留痕与同步重试，全部要求已登录
 	mux.Handle("GET /api/v1/domains", s.authed(s.handleDomainList))
 	mux.Handle("POST /api/v1/domains", s.authed(s.handleDomainCreate))
+	mux.Handle("PATCH /api/v1/domains/{name}", s.authed(s.handleDomainPatch))
 	mux.Handle("DELETE /api/v1/domains/{name}", s.authed(s.handleDomainDelete))
 	mux.Handle("POST /api/v1/domains/{name}/verify", s.authed(s.handleDomainVerify))
 	mux.Handle("GET /api/v1/accounts", s.authed(s.handleAccountList))
 	mux.Handle("POST /api/v1/accounts", s.authed(s.handleAccountCreate))
 	mux.Handle("PATCH /api/v1/accounts/{address}", s.authed(s.handleAccountPatch))
 	mux.Handle("DELETE /api/v1/accounts/{address}", s.authed(s.handleAccountDelete))
+	mux.Handle("POST /api/v1/accounts/{address}/offboard", s.authed(s.handleAccountOffboard))
+	mux.Handle("POST /api/v1/accounts/{address}/restore", s.authed(s.handleAccountRestore))
+
+	// 邮件列表：对接引擎 x:MailingList 对象，分发类地址（all@、dev@ 等）
+	mux.Handle("GET /api/v1/mailing-lists", s.authed(s.handleMailingListList))
+	mux.Handle("POST /api/v1/mailing-lists", s.authed(s.handleMailingListCreate))
+	mux.Handle("PUT /api/v1/mailing-lists/{id}", s.authed(s.handleMailingListUpdate))
+	mux.Handle("DELETE /api/v1/mailing-lists/{id}", s.authed(s.handleMailingListDelete))
 	mux.Handle("GET /api/v1/overview", s.authed(s.handleOverview))
 	mux.Handle("GET /api/v1/audit", s.authed(s.handleAudit))
 	mux.Handle("POST /api/v1/sync", s.authed(s.handleResync))
@@ -267,25 +276,30 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 // ---------- 会话签名 ----------
 
 func (s *Server) sign(address string, ttl time.Duration) string {
-	exp := time.Now().Add(ttl).Unix()
+	now := time.Now()
+	exp := now.Add(ttl).Unix()
+	iat := now.Unix()
 	nonce := make([]byte, 9)
 	if _, err := rand.Read(nonce); err != nil {
 		panic("cannot init session nonce: " + err.Error())
 	}
-	payload := address + "|" + strconv.FormatInt(exp, 10) + "|" + base64.RawURLEncoding.EncodeToString(nonce)
+	payload := address + "|" + strconv.FormatInt(exp, 10) + "|" + strconv.FormatInt(iat, 10) + "|" + base64.RawURLEncoding.EncodeToString(nonce)
 	mac := hmac.New(sha256.New, s.secret)
 	mac.Write([]byte(payload))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." +
 		base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// verify 在签名校验之外再查注销名单：退出登录后的旧票据在过期前一律拒绝。
+// verify 在签名校验之外再查注销名单与按账号的全端下线时间。
 func (s *Server) verify(v string) (string, time.Time, bool) {
-	addr, exp, ok := s.verifyRaw(v)
+	addr, exp, iat, ok := s.verifyRawIat(v)
 	if !ok {
 		return "", time.Time{}, false
 	}
 	if s.revoked != nil && !s.revoked.Allowed(v) {
+		return "", time.Time{}, false
+	}
+	if s.registry != nil && !s.registry.SessionAllowed(addr, iat) {
 		return "", time.Time{}, false
 	}
 	return addr, exp, true
@@ -293,32 +307,44 @@ func (s *Server) verify(v string) (string, time.Time, bool) {
 
 // verifyRaw 只校验签名与过期时间，不查注销名单（供退出登录时登记注销使用）。
 func (s *Server) verifyRaw(v string) (string, time.Time, bool) {
+	addr, exp, _, ok := s.verifyRawIat(v)
+	return addr, exp, ok
+}
+
+func (s *Server) verifyRawIat(v string) (string, time.Time, int64, bool) {
 	parts := strings.SplitN(v, ".", 2)
 	if len(parts) != 2 {
-		return "", time.Time{}, false
+		return "", time.Time{}, 0, false
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", time.Time{}, false
+		return "", time.Time{}, 0, false
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", time.Time{}, false
+		return "", time.Time{}, 0, false
 	}
 	mac := hmac.New(sha256.New, s.secret)
 	mac.Write(payload)
 	if !hmac.Equal(sig, mac.Sum(nil)) {
-		return "", time.Time{}, false
+		return "", time.Time{}, 0, false
 	}
 	f := strings.Split(string(payload), "|")
 	if len(f) < 2 {
-		return "", time.Time{}, false
+		return "", time.Time{}, 0, false
 	}
 	exp, err := strconv.ParseInt(f[1], 10, 64)
 	if err != nil {
-		return "", time.Time{}, false
+		return "", time.Time{}, 0, false
 	}
-	return f[0], time.Unix(exp, 0), true
+	var iat int64
+	// 兼容旧格式 地址|过期|随机数：没有签发时间时视作 0（仅受单票据注销约束）。
+	if len(f) >= 4 {
+		if parsed, err := strconv.ParseInt(f[2], 10, 64); err == nil {
+			iat = parsed
+		}
+	}
+	return f[0], time.Unix(exp, 0), iat, true
 }
 
 // ---------- 反代 ----------

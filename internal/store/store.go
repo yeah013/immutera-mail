@@ -36,8 +36,11 @@ var (
 // Domain 是域名登记项。
 type Domain struct {
 	Name         string    `json:"name"`
-	Status       string    `json:"status"`        // active / disabled
-	DKIMSelector string    `json:"dkim_selector"` // 引擎侧使用的选择器，便于展示 DNS 记录
+	Status       string    `json:"status"` // active / disabled
+	Description  string    `json:"description,omitempty"`
+	Aliases      []string  `json:"aliases,omitempty"`   // 域名别名，收信时等价于本域
+	CatchAll     string    `json:"catch_all,omitempty"` // 未匹配地址的兜底收件人
+	DKIMSelector string    `json:"dkim_selector"`       // 引擎侧使用的选择器，便于展示 DNS 记录
 	MXVerified   bool      `json:"mx_verified"`
 	State        SyncState `json:"sync_state"`
 	LastError    string    `json:"last_error,omitempty"`
@@ -47,15 +50,20 @@ type Domain struct {
 
 // Account 是邮箱账号登记项。Address 为唯一键，小写。
 type Account struct {
-	Address     string    `json:"address"`
-	Domain      string    `json:"domain"`
-	DisplayName string    `json:"display_name"`
-	QuotaBytes  int64     `json:"quota_bytes"`
-	Disabled    bool      `json:"disabled"`
-	State       SyncState `json:"sync_state"`
-	LastError   string    `json:"last_error,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	Address        string    `json:"address"`
+	Domain         string    `json:"domain"`
+	DisplayName    string    `json:"display_name"`
+	QuotaBytes     int64     `json:"quota_bytes"`
+	Disabled       bool      `json:"disabled"`
+	Aliases        []string  `json:"aliases,omitempty"`          // 额外收件/发件别名
+	DailySendLimit int       `json:"daily_send_limit,omitempty"` // 单日外发封数上限，0 为不限
+	MaxRecipients  int       `json:"max_recipients,omitempty"`   // 单封收件人上限，0 为默认 100
+	ForwardTo      string    `json:"forward_to,omitempty"`       // 离职交接的接手人
+	ForwardRuleID  string    `json:"forward_rule_id,omitempty"`  // 引擎侧转发规则 id
+	State          SyncState `json:"sync_state"`
+	LastError      string    `json:"last_error,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // Audit 是一条操作留痕，用于界面展示与事后追责。
@@ -68,21 +76,30 @@ type Audit struct {
 	Detail string    `json:"detail,omitempty"`
 }
 
+type sendCounter struct {
+	Date  string `json:"date"`
+	Count int    `json:"count"`
+}
+
 // Registry 是并发安全的登记簿；配置了状态文件时，域名、账号与留痕会
 // 原子写入磁盘并在重启后恢复，避免每次重启控制面都丢失登记信息。
 type Registry struct {
-	mu       sync.RWMutex
-	domains  map[string]*Domain
-	accounts map[string]*Account
-	audit    []Audit
-	auditMax int
-	path     string
+	mu            sync.RWMutex
+	domains       map[string]*Domain
+	accounts      map[string]*Account
+	audit         []Audit
+	auditMax      int
+	path          string
+	revokedBefore map[string]int64       // address -> 早于该 unix 秒签发的会话一律失效
+	sendCounts    map[string]sendCounter // address -> 当日外发计数（按北京时间）
 }
 
 type persistedState struct {
-	Domains  []Domain  `json:"domains"`
-	Accounts []Account `json:"accounts"`
-	Audit    []Audit   `json:"audit"`
+	Domains       []Domain               `json:"domains"`
+	Accounts      []Account              `json:"accounts"`
+	Audit         []Audit                `json:"audit"`
+	RevokedBefore map[string]int64       `json:"session_revoked_before,omitempty"`
+	SendCounts    map[string]sendCounter `json:"send_counts,omitempty"`
 }
 
 // New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
@@ -91,9 +108,11 @@ func New(auditMax int, statePath ...string) *Registry {
 		auditMax = 500
 	}
 	r := &Registry{
-		domains:  make(map[string]*Domain),
-		accounts: make(map[string]*Account),
-		auditMax: auditMax,
+		domains:       make(map[string]*Domain),
+		accounts:      make(map[string]*Account),
+		auditMax:      auditMax,
+		revokedBefore: make(map[string]int64),
+		sendCounts:    make(map[string]sendCounter),
 	}
 	if len(statePath) > 0 {
 		r.path = strings.TrimSpace(statePath[0])
@@ -140,9 +159,15 @@ func (r *Registry) load() {
 		}
 		r.accounts[a.Address] = &a
 	}
+	if len(st.Audit) > r.auditMax {
+		st.Audit = st.Audit[len(st.Audit)-r.auditMax:]
+	}
 	r.audit = st.Audit
-	if len(r.audit) > r.auditMax {
-		r.audit = r.audit[len(r.audit)-r.auditMax:]
+	if st.RevokedBefore != nil {
+		r.revokedBefore = st.RevokedBefore
+	}
+	if st.SendCounts != nil {
+		r.sendCounts = st.SendCounts
 	}
 }
 
@@ -152,9 +177,11 @@ func (r *Registry) saveLocked() {
 		return
 	}
 	st := persistedState{
-		Domains:  make([]Domain, 0, len(r.domains)),
-		Accounts: make([]Account, 0, len(r.accounts)),
-		Audit:    r.audit,
+		Domains:       make([]Domain, 0, len(r.domains)),
+		Accounts:      make([]Account, 0, len(r.accounts)),
+		Audit:         r.audit,
+		RevokedBefore: r.revokedBefore,
+		SendCounts:    r.sendCounts,
 	}
 	for _, d := range r.domains {
 		st.Domains = append(st.Domains, *d)
@@ -187,7 +214,7 @@ func (r *Registry) saveLocked() {
 
 // ---------- 域名 ----------
 
-// UpsertDomain 写入或更新域名登记项。已存在时只更新可变字段。
+// UpsertDomain 写入或更新域名登记项。
 func (r *Registry) UpsertDomain(d Domain) (Domain, error) {
 	name := strings.ToLower(strings.TrimSpace(d.Name))
 	if name == "" {
@@ -200,6 +227,9 @@ func (r *Registry) UpsertDomain(d Domain) (Domain, error) {
 		cur.Status = orDefault(d.Status, cur.Status)
 		if d.DKIMSelector != "" {
 			cur.DKIMSelector = d.DKIMSelector
+		}
+		if d.Description != "" {
+			cur.Description = d.Description
 		}
 		if d.State != "" {
 			cur.State = d.State
@@ -214,6 +244,9 @@ func (r *Registry) UpsertDomain(d Domain) (Domain, error) {
 	item := &Domain{
 		Name:         name,
 		Status:       orDefault(d.Status, "active"),
+		Description:  d.Description,
+		Aliases:      normalizeStrings(d.Aliases),
+		CatchAll:     strings.ToLower(strings.TrimSpace(d.CatchAll)),
 		DKIMSelector: d.DKIMSelector,
 		MXVerified:   d.MXVerified,
 		State:        orDefaultState(d.State, StatePending),
@@ -223,6 +256,24 @@ func (r *Registry) UpsertDomain(d Domain) (Domain, error) {
 	}
 	r.domains[name] = item
 	out := *item
+	r.saveLocked()
+	return out, nil
+}
+
+// SetDomainMeta 保存域名说明、别名与全收地址；字段以传入值为准（允许清空）。
+func (r *Registry) SetDomainMeta(name, description, catchAll string, aliases []string) (Domain, error) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, ok := r.domains[key]
+	if !ok {
+		return Domain{}, ErrNotFound
+	}
+	cur.Description = strings.TrimSpace(description)
+	cur.CatchAll = strings.ToLower(strings.TrimSpace(catchAll))
+	cur.Aliases = normalizeStrings(aliases)
+	cur.UpdatedAt = time.Now().UTC()
+	out := *cur
 	r.saveLocked()
 	return out, nil
 }
@@ -271,6 +322,7 @@ func (r *Registry) DeleteDomain(name string) error {
 // ---------- 账号 ----------
 
 // UpsertAccount 写入或更新账号登记项；域名必须已登记。
+// 更新分支以传入对象为准，调用方应传入完整快照（例如先 GetAccount 再修改）。
 func (r *Registry) UpsertAccount(a Account) (Account, error) {
 	addr := strings.ToLower(strings.TrimSpace(a.Address))
 	at := strings.LastIndex(addr, "@")
@@ -286,10 +338,13 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 	now := time.Now().UTC()
 	if cur, ok := r.accounts[addr]; ok {
 		cur.DisplayName = a.DisplayName
-		if a.QuotaBytes > 0 {
-			cur.QuotaBytes = a.QuotaBytes
-		}
+		cur.QuotaBytes = a.QuotaBytes
 		cur.Disabled = a.Disabled
+		cur.Aliases = normalizeStrings(a.Aliases)
+		cur.DailySendLimit = a.DailySendLimit
+		cur.MaxRecipients = a.MaxRecipients
+		cur.ForwardTo = strings.ToLower(strings.TrimSpace(a.ForwardTo))
+		cur.ForwardRuleID = a.ForwardRuleID
 		if a.State != "" {
 			cur.State = a.State
 		}
@@ -300,15 +355,20 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 		return out, nil
 	}
 	item := &Account{
-		Address:     addr,
-		Domain:      domain,
-		DisplayName: a.DisplayName,
-		QuotaBytes:  a.QuotaBytes,
-		Disabled:    a.Disabled,
-		State:       orDefaultState(a.State, StatePending),
-		LastError:   a.LastError,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		Address:        addr,
+		Domain:         domain,
+		DisplayName:    a.DisplayName,
+		QuotaBytes:     a.QuotaBytes,
+		Disabled:       a.Disabled,
+		Aliases:        normalizeStrings(a.Aliases),
+		DailySendLimit: a.DailySendLimit,
+		MaxRecipients:  a.MaxRecipients,
+		ForwardTo:      strings.ToLower(strings.TrimSpace(a.ForwardTo)),
+		ForwardRuleID:  a.ForwardRuleID,
+		State:          orDefaultState(a.State, StatePending),
+		LastError:      a.LastError,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 	r.accounts[addr] = item
 	out := *item
@@ -343,7 +403,7 @@ func (r *Registry) ListAccounts(domain string) []Account {
 	return out
 }
 
-// DeleteAccount 删除账号登记项。
+// DeleteAccount 删除账号登记项及附属会话/计数状态。
 func (r *Registry) DeleteAccount(addr string) error {
 	key := strings.ToLower(strings.TrimSpace(addr))
 	r.mu.Lock()
@@ -352,8 +412,74 @@ func (r *Registry) DeleteAccount(addr string) error {
 		return ErrNotFound
 	}
 	delete(r.accounts, key)
+	delete(r.sendCounts, key)
 	r.saveLocked()
 	return nil
+}
+
+// ---------- 会话吊销与外发计数 ----------
+
+// RevokeSessions 让该地址此前签发的全部会话立即失效，并写入持久化状态。
+func (r *Registry) RevokeSessions(addr string) {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// 多留 1 秒，确保与吊销同秒签发的会话也失效。
+	r.revokedBefore[key] = time.Now().Unix() + 1
+	r.saveLocked()
+}
+
+// SessionAllowed 判断会话签发时间是否晚于该地址最近一次全端下线时间。
+func (r *Registry) SessionAllowed(addr string, issuedAt int64) bool {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	before := r.revokedBefore[key]
+	return issuedAt >= before
+}
+
+// ConsumeSendQuota 原子占用一次当日外发额度；返回已用次数与是否允许。
+// limit<=0 表示不限量，但仍累计次数供概览/排查使用。
+func (r *Registry) ConsumeSendQuota(addr, day string, limit int) (int, bool) {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.sendCounts[key]
+	if c.Date != day {
+		c = sendCounter{Date: day}
+	}
+	if limit > 0 && c.Count >= limit {
+		r.sendCounts[key] = c
+		return c.Count, false
+	}
+	c.Count++
+	r.sendCounts[key] = c
+	r.saveLocked()
+	return c.Count, true
+}
+
+// RefundSendQuota 在引擎发信失败时退回刚占用的次数，避免误扣额度。
+func (r *Registry) RefundSendQuota(addr, day string) {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.sendCounts[key]
+	if c.Date == day && c.Count > 0 {
+		c.Count--
+		r.sendCounts[key] = c
+		r.saveLocked()
+	}
+}
+
+// SentToday 返回某账号当日已占用的外发次数。
+func (r *Registry) SentToday(addr, day string) int {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if c := r.sendCounts[key]; c.Date == day {
+		return c.Count
+	}
+	return 0
 }
 
 // ---------- 留痕与统计 ----------
@@ -401,6 +527,24 @@ func (r *Registry) Stats() (domains int, accounts int, pending int) {
 		}
 	}
 	return len(r.domains), len(r.accounts), pending
+}
+
+func normalizeStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func orDefault(v, def string) string {

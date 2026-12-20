@@ -727,8 +727,45 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 	}
 	out.Attachments = atts
 
+	// 外发风控：单封收件人上限 + 账号当日外发封数上限（按北京时间自然日）。
+	totalRecipients := len(out.To) + len(out.Cc) + len(out.Bcc)
+	maxRecipients := 100
+	dailyLimit := 0
+	acct, hasAcct := s.registry.GetAccount(actor)
+	if hasAcct {
+		if acct.Disabled {
+			writeErr(w, http.StatusForbidden, "ACCOUNT_DISABLED", "账号已停用或处于离职交接状态，无法发信")
+			return
+		}
+		if acct.MaxRecipients > 0 {
+			maxRecipients = acct.MaxRecipients
+		}
+		dailyLimit = acct.DailySendLimit
+	}
+	if totalRecipients > maxRecipients {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "单封邮件收件人总数不能超过 " + strconv.Itoa(maxRecipients) + " 个",
+			"code":  "INVALID_FIELD", "field": "to",
+		})
+		return
+	}
+	day := todayCST()
+	reserved := false
+	if hasAcct {
+		used, allowed := s.registry.ConsumeSendQuota(actor, day, dailyLimit)
+		if !allowed {
+			writeErr(w, http.StatusTooManyRequests, "DAILY_SEND_LIMIT",
+				"今日外发已达上限（"+strconv.Itoa(dailyLimit)+" 封，已用 "+strconv.Itoa(used)+" 封），请明日再试或联系管理员调整")
+			return
+		}
+		reserved = true
+	}
+
 	draftID, err := svc.Send(r.Context(), out)
 	if err != nil {
+		if reserved {
+			s.registry.RefundSendQuota(actor, day)
+		}
 		apiError(w, err)
 		return
 	}
@@ -737,4 +774,9 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		Result: "ok", Detail: out.Subject,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": draftID})
+}
+
+// todayCST 返回北京时间自然日字符串，用于外发日限额计数。
+func todayCST() string {
+	return time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
 }

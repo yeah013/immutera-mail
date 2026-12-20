@@ -2,7 +2,7 @@
 // 约定：只与网关 /api/v1/* 通信；JMAP 由网关反代，前端不直连引擎。
 
 import {
-  renderOverview, renderDomains, renderAccounts, renderAudit, renderSettings,
+  renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay,
 } from './admin.js';
 import { renderMail, teardownMail } from './mail.js';
@@ -28,6 +28,7 @@ const ICON = {
   calendar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="16" rx="2.5"/><path d="M8 2.5v4M16 2.5v4M3 9.5h18"/><path d="M7.5 13.5h2M11 13.5h2M14.5 13.5h2M7.5 17h2M11 17h2"/></svg>',
   queue: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h9"/><path d="m17 16 2.5 2.5L22 16"/></svg>',
   relay: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.4 10.8 16.6 7.2M7.4 13.2l9.2 3.6"/></svg>',
+  mailList: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 9h6M7 13h4"/><path d="M15 13h2M15 17h2"/></svg>',
 };
 
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="var(--brand)"/><rect x="13" y="19" width="38" height="26" rx="4" fill="none" stroke="var(--surface)" stroke-width="3.4"/><path d="M14.5 21.5 32 35l17.5-13.5" fill="none" stroke="var(--surface)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="47" cy="46" r="7" fill="var(--seal)"/></svg>`;
@@ -141,7 +142,7 @@ function renderLogin() {
             </div>
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v0.8.2</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v0.9.0</span></div>
         </div>
       </main>
     </div>`;
@@ -215,6 +216,7 @@ const VIEWS = {
   overview: { label: '概览', icon: ICON.grid, title: '概览', render: renderOverview },
   domains: { label: '域名', icon: ICON.globe, title: '域名管理', render: renderDomains },
   accounts: { label: '账号', icon: ICON.users, title: '账号管理', render: renderAccounts },
+  lists: { label: '邮件列表', icon: ICON.mailList, title: '邮件列表', render: renderMailingLists },
   queue: { label: '队列', icon: ICON.queue, title: '队列投递', render: renderQueue },
   relay: { label: '中继', icon: ICON.relay, title: '外发中继', render: renderRelay },
   audit: { label: '留痕', icon: ICON.list, title: '操作留痕', render: renderAudit },

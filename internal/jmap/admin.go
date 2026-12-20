@@ -143,6 +143,11 @@ func setResult(methodName string, result map[string]any) string {
 	return ""
 }
 
+// ErrNotFoundOnEngine 表示引擎侧不存在该对象，与本地登记簿不一致。
+var ErrNotFoundOnEngine = errors.New("jmap: object not found on engine")
+
+// ---------- 域名 ----------
+
 // CreateDomain 在引擎侧创建域名对象；若引擎里已存在同名域名则视为成功，
 // 便于登记簿丢失后重新登记或同步重试时保持幂等。
 func (a *Admin) CreateDomain(ctx context.Context, name string) error {
@@ -187,6 +192,31 @@ func (a *Admin) DestroyDomain(ctx context.Context, name string) error {
 	return nil
 }
 
+// UpdateDomain 修改域名对象（说明、全收地址、域名别名等）。
+func (a *Admin) UpdateDomain(ctx context.Context, name string, patch map[string]any) error {
+	if len(patch) == 0 {
+		return nil
+	}
+	id, err := a.domainID(ctx, name)
+	if err != nil {
+		return err
+	}
+	_, res, err := a.call(ctx, methodCall{
+		name: "x:Domain/set",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"update":    map[string]any{id: patch},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("x:Domain/set", res); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}
+
 // domainID 按名称解析引擎侧的域名对象 id。
 func (a *Admin) domainID(ctx context.Context, name string) (string, error) {
 	_, res, err := a.call(ctx, methodCall{
@@ -210,22 +240,63 @@ func (a *Admin) domainID(ctx context.Context, name string) (string, error) {
 	return id, nil
 }
 
-// ErrNotFoundOnEngine 表示引擎侧不存在该对象，与本地登记簿不一致。
-var ErrNotFoundOnEngine = errors.New("jmap: object not found on engine")
+// ---------- 账号 ----------
 
-// CreateAccount 在引擎侧创建邮箱账号，并设置显示名与配额。
+// FindAccountID 按完整邮箱地址解析引擎账号 id。
+// 引擎的 Account.name 只存 local part，必须通过完整 emailAddress 归一化匹配。
+func (a *Admin) FindAccountID(ctx context.Context, addr string) (string, map[string]any, error) {
+	_, res, err := a.call(ctx, methodCall{
+		name: "x:Account/get",
+		args: map[string]any{"accountId": a.AccountID, "ids": nil},
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	list, _ := res["list"].([]any)
+	want := strings.ToLower(strings.TrimSpace(addr))
+	for _, item := range list {
+		o, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(str(o["emailAddress"]), want) {
+			id := str(o["id"])
+			if id == "" {
+				return "", nil, fmt.Errorf("%w: account id is empty", ErrBadPayload)
+			}
+			return id, o, nil
+		}
+	}
+	return "", nil, fmt.Errorf("%w: account %s not found on engine", ErrNotFoundOnEngine, addr)
+}
+
+// CreateAccount 在当前引擎版本（Stalwart 1.3）创建 User 类型邮箱账号。
+// 账号的 name 只放 local part，域名通过 domainId 关联；列表字段按引擎的对象编码写入。
 func (a *Admin) CreateAccount(ctx context.Context, addr, displayName, password string, quotaBytes int64) error {
+	at := strings.LastIndex(addr, "@")
+	if at <= 0 || at == len(addr)-1 {
+		return fmt.Errorf("%w: invalid address", ErrBadPayload)
+	}
+	local, domain := strings.ToLower(addr[:at]), strings.ToLower(addr[at+1:])
+	did, err := a.domainID(ctx, domain)
+	if err != nil {
+		return err
+	}
 	obj := map[string]any{
-		"name":     addr,
-		"password": password,
-		"email":    addr,
-		"roles":    []string{"user"},
+		"@type":       "User",
+		"name":        local,
+		"domainId":    did,
+		"roles":       map[string]any{"@type": "User"},
+		"permissions": map[string]any{"@type": "Inherit"},
+		"credentials": map[string]any{
+			"0": map[string]any{"@type": "Password", "secret": password},
+		},
 	}
 	if displayName != "" {
 		obj["description"] = displayName
 	}
 	if quotaBytes > 0 {
-		obj["quotas"] = map[string]any{"maxSize": quotaBytes}
+		obj["quotas"] = map[string]any{"maxDiskQuota": quotaBytes}
 	}
 	_, res, err := a.call(ctx, methodCall{
 		name: "x:Account/set",
@@ -245,22 +316,11 @@ func (a *Admin) CreateAccount(ctx context.Context, addr, displayName, password s
 
 // DestroyAccount 在引擎侧删除邮箱账号。
 func (a *Admin) DestroyAccount(ctx context.Context, addr string) error {
-	_, res, err := a.call(ctx, methodCall{
-		name: "x:Account/query",
-		args: map[string]any{
-			"accountId": a.AccountID,
-			"filter":    map[string]any{"name": addr},
-		},
-	})
+	id, _, err := a.FindAccountID(ctx, addr)
 	if err != nil {
 		return err
 	}
-	ids, _ := res["ids"].([]any)
-	if len(ids) == 0 {
-		return fmt.Errorf("%w: account %s not found on engine", ErrNotFoundOnEngine, addr)
-	}
-	id, _ := ids[0].(string)
-	_, res2, err := a.call(ctx, methodCall{
+	_, res, err := a.call(ctx, methodCall{
 		name: "x:Account/set",
 		args: map[string]any{
 			"accountId": a.AccountID,
@@ -270,30 +330,22 @@ func (a *Admin) DestroyAccount(ctx context.Context, addr string) error {
 	if err != nil {
 		return err
 	}
-	if msg := setResult("x:Account/set", res2); msg != "" {
+	if msg := setResult("x:Account/set", res); msg != "" {
 		return fmt.Errorf("%w: %s", ErrConflict, msg)
 	}
 	return nil
 }
 
-// UpdateAccount 修改账号的显示名、配额或启用状态。
+// UpdateAccount 以 JMAP patch 修改账号字段。
 func (a *Admin) UpdateAccount(ctx context.Context, addr string, patch map[string]any) error {
-	_, res, err := a.call(ctx, methodCall{
-		name: "x:Account/query",
-		args: map[string]any{
-			"accountId": a.AccountID,
-			"filter":    map[string]any{"name": addr},
-		},
-	})
+	if len(patch) == 0 {
+		return nil
+	}
+	id, _, err := a.FindAccountID(ctx, addr)
 	if err != nil {
 		return err
 	}
-	ids, _ := res["ids"].([]any)
-	if len(ids) == 0 {
-		return fmt.Errorf("%w: account %s not found on engine", ErrNotFoundOnEngine, addr)
-	}
-	id, _ := ids[0].(string)
-	_, res2, err := a.call(ctx, methodCall{
+	_, res, err := a.call(ctx, methodCall{
 		name: "x:Account/set",
 		args: map[string]any{
 			"accountId": a.AccountID,
@@ -303,8 +355,33 @@ func (a *Admin) UpdateAccount(ctx context.Context, addr string, patch map[string
 	if err != nil {
 		return err
 	}
-	if msg := setResult("x:Account/set", res2); msg != "" {
+	if msg := setResult("x:Account/set", res); msg != "" {
 		return fmt.Errorf("%w: %s", ErrConflict, msg)
 	}
 	return nil
+}
+
+// SetAccountAliases 整体替换账号别名列表；aliases 必须是完整的新列表（可为空）。
+func (a *Admin) SetAccountAliases(ctx context.Context, addr string, aliases []string) error {
+	obj := make(map[string]any, len(aliases))
+	idx := 0
+	for _, raw := range aliases {
+		alias := strings.ToLower(strings.TrimSpace(raw))
+		at := strings.LastIndex(alias, "@")
+		if at <= 0 || at == len(alias)-1 {
+			return fmt.Errorf("%w: invalid alias %q", ErrBadPayload, raw)
+		}
+		local, domain := alias[:at], alias[at+1:]
+		did, err := a.domainID(ctx, domain)
+		if err != nil {
+			return err
+		}
+		obj[fmt.Sprintf("%d", idx)] = map[string]any{
+			"name":     local,
+			"domainId": did,
+			"enable":   true,
+		}
+		idx++
+	}
+	return a.UpdateAccount(ctx, addr, map[string]any{"aliases": obj})
 }

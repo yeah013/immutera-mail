@@ -1,9 +1,10 @@
-// 账号管理接口：在已登记的域名下开设邮箱、调整容量与状态、删除账号。
+// 账号管理接口：在已登记的域名下开设邮箱、调整容量、别名、状态与外发限额。
 // 与域名一致：本地先登记，再推送引擎；推送失败留下待同步标记。
 
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -24,9 +25,12 @@ type accountCreateReq struct {
 }
 
 type accountPatchReq struct {
-	DisplayName *string `json:"display_name"`
-	QuotaBytes  *int64  `json:"quota_bytes"`
-	Disabled    *bool   `json:"disabled"`
+	DisplayName    *string   `json:"display_name"`
+	QuotaBytes     *int64    `json:"quota_bytes"`
+	Disabled       *bool     `json:"disabled"`
+	Aliases        *[]string `json:"aliases"`
+	DailySendLimit *int      `json:"daily_send_limit"`
+	MaxRecipients  *int      `json:"max_recipients"`
 }
 
 // handleAccountList 返回账号列表，可按 domain 查询参数过滤。
@@ -118,7 +122,7 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 	writeJSON(w, http.StatusCreated, item)
 }
 
-// handleAccountPatch 调整显示名、容量或启用状态；口令不通过该接口修改。
+// handleAccountPatch 调整显示名、容量、停用状态、别名与外发风控限额。
 func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, actor string) {
 	addr := strings.ToLower(strings.TrimSpace(r.PathValue("address")))
 	if _, err := validate.Address(addr); err != nil {
@@ -136,6 +140,8 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 	}
 
 	patch := map[string]any{}
+	changed := false
+	wasForwarded := cur.ForwardTo != ""
 	if in.DisplayName != nil {
 		name, err := validate.DisplayName(*in.DisplayName)
 		if err != nil {
@@ -144,6 +150,7 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 		}
 		cur.DisplayName = name
 		patch["description"] = name
+		changed = true
 	}
 	if in.QuotaBytes != nil {
 		if err := validate.QuotaBytes(*in.QuotaBytes); err != nil {
@@ -151,38 +158,282 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 			return
 		}
 		cur.QuotaBytes = *in.QuotaBytes
-		patch["quotas"] = map[string]any{"maxSize": *in.QuotaBytes}
+		patch["quotas"] = map[string]any{"maxDiskQuota": *in.QuotaBytes}
+		changed = true
 	}
 	if in.Disabled != nil {
 		cur.Disabled = *in.Disabled
-		roles := []string{"user"}
 		if *in.Disabled {
-			roles = []string{}
+			patch["permissions"] = map[string]any{
+				"@type":              "Merge",
+				"enabledPermissions": map[string]any{},
+				"disabledPermissions": map[string]any{
+					"authenticate":          true,
+					"authenticateWithAlias": true,
+					"emailSend":             true,
+					"emailReceive":          true,
+				},
+			}
+		} else {
+			// 重新启用时清掉离职交接遗留的转发标记，避免界面状态不一致。
+			cur.ForwardTo = ""
+			cur.ForwardRuleID = ""
+			patch["permissions"] = map[string]any{"@type": "Inherit"}
 		}
-		patch["roles"] = roles
+		changed = true
 	}
-	if len(patch) == 0 {
+	aliasesChanged := false
+	if in.Aliases != nil {
+		clean, err := s.normalizeAliases(addr, *in.Aliases)
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		cur.Aliases = clean
+		aliasesChanged = true
+		changed = true
+	}
+	throttleChanged := false
+	if in.DailySendLimit != nil {
+		n := *in.DailySendLimit
+		if n < 0 || n > 100000 {
+			apiError(w, &validate.FieldError{Field: "daily_send_limit", Message: "单日外发上限需在 0–100000 之间（0 表示不限）"})
+			return
+		}
+		cur.DailySendLimit = n
+		throttleChanged = true
+		changed = true
+	}
+	if in.MaxRecipients != nil {
+		n := *in.MaxRecipients
+		if n < 0 || n > 1000 {
+			apiError(w, &validate.FieldError{Field: "max_recipients", Message: "单封收件人上限需在 0–1000 之间（0 表示默认 100）"})
+			return
+		}
+		cur.MaxRecipients = n
+		changed = true
+	}
+	if !changed {
 		writeJSON(w, http.StatusOK, cur)
 		return
 	}
 
-	if err := s.admin.UpdateAccount(r.Context(), addr, patch); err != nil && err != jmap.ErrNoEngine {
-		cur.State = store.StateFailed
-		cur.LastError = describe(err)
-		s.registry.UpsertAccount(cur)
-		s.registry.AppendAudit(store.Audit{
-			Actor: actor, Action: "account.update", Target: addr, Result: "failed",
-			Detail: describe(err),
-		})
+	// 引擎侧先落地：基础字段、别名列表、外发限速规则。
+	if in.Disabled != nil && !*in.Disabled && wasForwarded {
+		// 直接启用交接中的账号时，顺手清掉引擎里的离职转发规则，避免"已启用却仍在转发"。
+		if err := s.admin.DeleteForwardRules(r.Context(), addr); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+			s.accountPatchFailed(w, actor, addr, err)
+			return
+		}
+	}
+	if len(patch) > 0 {
+		if err := s.admin.UpdateAccount(r.Context(), addr, patch); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+			s.accountPatchFailed(w, actor, addr, err)
+			return
+		}
+	}
+	if aliasesChanged {
+		if err := s.admin.SetAccountAliases(r.Context(), addr, cur.Aliases); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+			s.accountPatchFailed(w, actor, addr, err)
+			return
+		}
+	}
+	if throttleChanged {
+		if err := s.admin.SyncAccountThrottle(r.Context(), addr, cur.DailySendLimit); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+			s.accountPatchFailed(w, actor, addr, err)
+			return
+		}
+	}
+
+	if in.Disabled != nil && *in.Disabled {
+		// 停用即刻让网关网页会话失效，避免旧 Cookie 继续访问。
+		s.registry.RevokeSessions(addr)
+		s.creds.Delete(addr)
+	}
+	cur.State = store.StateSynced
+	cur.LastError = ""
+	out, err := s.registry.UpsertAccount(cur)
+	if err != nil {
 		apiError(w, err)
 		return
 	}
-
-	cur.State = store.StateSynced
-	cur.LastError = ""
-	out, _ := s.registry.UpsertAccount(cur)
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "account.update", Target: addr, Result: "synced",
+	})
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) accountPatchFailed(w http.ResponseWriter, actor, addr string, err error) {
+	s.registry.AppendAudit(store.Audit{
+		Actor: actor, Action: "account.update", Target: addr, Result: "failed",
+		Detail: describe(err),
+	})
+	apiError(w, err)
+}
+
+// normalizeAliases 校验并去重账号别名，确保别名属于已登记域名且不等于主地址。
+func (s *Server) normalizeAliases(primary string, raw []string) ([]string, error) {
+	if len(raw) > 20 {
+		return nil, &validate.FieldError{Field: "aliases", Message: "单个账号最多设置 20 个别名"}
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		addr, err := validate.Address(item)
+		if err != nil {
+			return nil, err
+		}
+		if addr == primary {
+			return nil, &validate.FieldError{Field: "aliases", Message: "别名不能与主邮箱地址相同"}
+		}
+		at := strings.LastIndex(addr, "@")
+		domain := addr[at+1:]
+		if _, ok := s.registry.GetDomain(domain); !ok {
+			return nil, &validate.FieldError{Field: "aliases", Message: "别名所属域名尚未登记：" + domain}
+		}
+		if !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
+		}
+	}
+	return out, nil
+}
+
+type accountOffboardReq struct {
+	Successor string `json:"successor"`
+	KeepCopy  *bool  `json:"keep_copy"`
+}
+
+// handleAccountOffboard 离职交接：冻结登录与外发、保留收信、创建转发规则并踢掉网页会话。
+func (s *Server) handleAccountOffboard(w http.ResponseWriter, r *http.Request, actor string) {
+	addr := strings.ToLower(strings.TrimSpace(r.PathValue("address")))
+	if _, err := validate.Address(addr); err != nil {
+		apiError(w, err)
+		return
+	}
+	if addr == strings.ToLower(strings.TrimSpace(actor)) {
+		writeErr(w, http.StatusBadRequest, "SELF_OFFBOARD", "不能将当前登录账号办理离职交接")
+		return
+	}
+	cur, ok := s.registry.GetAccount(addr)
+	if !ok {
+		apiError(w, store.ErrNotFound)
+		return
+	}
+	if cur.ForwardTo != "" {
+		writeErr(w, http.StatusConflict, "ALREADY_OFFBOARDED", "该账号已设置转发交接，请先恢复")
+		return
+	}
+	if cur.Disabled {
+		writeErr(w, http.StatusConflict, "ACCOUNT_DISABLED", "账号已停用，请先启用后再办理离职交接")
+		return
+	}
+	var in accountOffboardReq
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	successor, err := validate.Address(in.Successor)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	if successor == addr {
+		apiError(w, &validate.FieldError{Field: "successor", Message: "接手人不能是账号本人"})
+		return
+	}
+	next, ok := s.registry.GetAccount(successor)
+	if !ok {
+		apiError(w, &validate.FieldError{Field: "successor", Message: "接手人必须是本系统已开设的正常账号"})
+		return
+	}
+	if next.Disabled || next.ForwardTo != "" {
+		apiError(w, &validate.FieldError{Field: "successor", Message: "接手人账号不可用或同样处于离职交接状态"})
+		return
+	}
+	keepCopy := true
+	if in.KeepCopy != nil {
+		keepCopy = *in.KeepCopy
+	}
+
+	// 保持 emailReceive 开启，否则转发规则收不到新邮件；只冻结登录与外发。
+	perm := map[string]any{
+		"@type":              "Merge",
+		"enabledPermissions": map[string]any{},
+		"disabledPermissions": map[string]any{
+			"authenticate":          true,
+			"authenticateWithAlias": true,
+			"emailSend":             true,
+		},
+	}
+	if err := s.admin.UpdateAccount(r.Context(), addr, map[string]any{"permissions": perm}); err != nil {
+		if errors.Is(err, jmap.ErrNoEngine) {
+			// 本地演示模式：无引擎时仅更新登记簿。
+		} else {
+			s.accountPatchFailed(w, actor, addr, err)
+			return
+		}
+	}
+	ruleID, err := s.admin.EnableForwardRule(r.Context(), addr, successor, keepCopy)
+	if err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+		// 转发规则失败时尽量回滚权限，避免出现"不能登录又没转发"的半成品状态。
+		_ = s.admin.UpdateAccount(r.Context(), addr, map[string]any{"permissions": map[string]any{"@type": "Inherit"}})
+		s.accountPatchFailed(w, actor, addr, err)
+		return
+	}
+	cur.Disabled = true
+	cur.ForwardTo = successor
+	cur.ForwardRuleID = ruleID
+	cur.State = store.StateSynced
+	cur.LastError = ""
+	out, err := s.registry.UpsertAccount(cur)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	s.registry.RevokeSessions(addr)
+	s.creds.Delete(addr)
+	detail := "接手人=" + successor
+	if keepCopy {
+		detail += "，原邮箱保留副本"
+	}
+	s.registry.AppendAudit(store.Audit{
+		Actor: actor, Action: "account.offboard", Target: addr, Result: "ok", Detail: detail,
+	})
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleAccountRestore 恢复被停用或离职交接的账号：删除转发规则并恢复引擎权限。
+func (s *Server) handleAccountRestore(w http.ResponseWriter, r *http.Request, actor string) {
+	addr := strings.ToLower(strings.TrimSpace(r.PathValue("address")))
+	if _, err := validate.Address(addr); err != nil {
+		apiError(w, err)
+		return
+	}
+	cur, ok := s.registry.GetAccount(addr)
+	if !ok {
+		apiError(w, store.ErrNotFound)
+		return
+	}
+	if err := s.admin.DeleteForwardRules(r.Context(), addr); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+		s.accountPatchFailed(w, actor, addr, err)
+		return
+	}
+	if err := s.admin.UpdateAccount(r.Context(), addr, map[string]any{"permissions": map[string]any{"@type": "Inherit"}}); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+		s.accountPatchFailed(w, actor, addr, err)
+		return
+	}
+	cur.Disabled = false
+	cur.ForwardTo = ""
+	cur.ForwardRuleID = ""
+	cur.State = store.StateSynced
+	cur.LastError = ""
+	out, err := s.registry.UpsertAccount(cur)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	s.registry.AppendAudit(store.Audit{
+		Actor: actor, Action: "account.restore", Target: addr, Result: "ok", Detail: "已解除冻结并清除离职转发规则",
 	})
 	writeJSON(w, http.StatusOK, out)
 }
@@ -194,12 +445,17 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, act
 		apiError(w, err)
 		return
 	}
-	if _, ok := s.registry.GetAccount(addr); !ok {
+	cur, ok := s.registry.GetAccount(addr)
+	if !ok {
 		apiError(w, store.ErrNotFound)
 		return
 	}
+	// 清掉可能残留的账号级限速规则，避免引擎里留下无主配置。
+	if cur.DailySendLimit > 0 {
+		_ = s.admin.SyncAccountThrottle(r.Context(), addr, 0)
+	}
 	if err := s.admin.DestroyAccount(r.Context(), addr); err != nil {
-		if err != jmap.ErrNoEngine {
+		if !errors.Is(err, jmap.ErrNoEngine) {
 			apiError(w, err)
 			return
 		}

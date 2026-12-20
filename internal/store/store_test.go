@@ -48,3 +48,48 @@ func TestRegistryPersistsAcrossRestart(t *testing.T) {
 		t.Fatal("new account should persist")
 	}
 }
+
+func TestRegistryPhase4StatePersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.json")
+	r := New(10, path)
+	if _, err := r.UpsertDomain(Domain{Name: "example.com", State: StateSynced}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.SetDomainMeta("example.com", "主域", "catch@example.com", []string{"alias.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.UpsertAccount(Account{Address: "alice@example.com", DisplayName: "Alice", QuotaBytes: 1024, State: StateSynced}); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := r.GetAccount("alice@example.com")
+	cur.Aliases = []string{"sales@example.com"}
+	cur.DailySendLimit = 50
+	cur.MaxRecipients = 20
+	if _, err := r.UpsertAccount(cur); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.ConsumeSendQuota("alice@example.com", "2026-12-21", 1); !ok {
+		t.Fatal("first send should be allowed")
+	}
+	if _, ok := r.ConsumeSendQuota("alice@example.com", "2026-12-21", 1); ok {
+		t.Fatal("second send should hit daily limit")
+	}
+	r.RefundSendQuota("alice@example.com", "2026-12-21")
+	if got := r.SentToday("alice@example.com", "2026-12-21"); got != 0 {
+		t.Fatalf("refund left count=%d, want 0", got)
+	}
+	r.RevokeSessions("alice@example.com")
+
+	r2 := New(10, path)
+	d, ok := r2.GetDomain("example.com")
+	if !ok || d.Description != "主域" || d.CatchAll != "catch@example.com" || len(d.Aliases) != 1 {
+		t.Fatalf("domain meta not restored: %+v ok=%v", d, ok)
+	}
+	a, ok := r2.GetAccount("alice@example.com")
+	if !ok || len(a.Aliases) != 1 || a.DailySendLimit != 50 || a.MaxRecipients != 20 {
+		t.Fatalf("account phase4 fields not restored: %+v ok=%v", a, ok)
+	}
+	if r2.SessionAllowed("alice@example.com", 1) {
+		t.Fatal("old session should remain revoked after restart")
+	}
+}

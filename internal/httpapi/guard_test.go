@@ -5,6 +5,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"gitee.com/l-zhiyuan/immutera-mail/internal/store"
 )
 
 func TestLoginLimiterBackoff(t *testing.T) {
@@ -116,5 +118,22 @@ func TestAttachmentNameAndType(t *testing.T) {
 	}
 	if safeContentType("application/x-msdownload") != "" {
 		t.Error("executables must be rejected")
+	}
+}
+
+func TestSessionRevocationByAddress(t *testing.T) {
+	reg := store.New(10)
+	s := &Server{secret: []byte("test-secret"), revoked: newRevokeSet(), registry: reg}
+	tok := s.sign("alice@example.com", time.Hour)
+	if _, _, ok := s.verify(tok); !ok {
+		t.Fatal("fresh session should verify")
+	}
+	reg.RevokeSessions("alice@example.com")
+	if _, _, ok := s.verify(tok); ok {
+		t.Fatal("session issued before revoke must be rejected")
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if _, _, ok := s.verify(s.sign("alice@example.com", time.Hour)); !ok {
+		t.Fatal("new session issued after revoke should verify")
 	}
 }

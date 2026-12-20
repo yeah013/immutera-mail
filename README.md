@@ -68,6 +68,16 @@ M2 的 Webmail 能力：
 - **域名管理 DNS 记录抽屉重构**：由拥挤的三列表格改为卡片列表，完整展示记录值与说明，长 DKIM/TXT 值不再逐字符换行；每条记录的主机记录、记录值均支持一键复制，并提供「复制全部记录」
 - **登记簿持久化**：域名、账号与操作留痕通过 `IM_STATE_FILE` 原子写入磁盘（生产为 `/var/lib/immutera-mail/registry.json`），控制面重启不再丢失域名/账号登记；引擎已存在同名域名时重新登记按幂等处理
 
+第 4 期能力（v0.9.0）：
+
+- **引擎适配底座**：账号/域名管理全面切换到当前 Stalwart 对象 schema（`@type`、`domainId`、`credentials`、`roles`、`permissions`、`quotas.maxDiskQuota`），创建、编辑、停用、删除与待同步重试均按引擎对象编码提交
+- **多域与别名**：域名支持说明、全收地址（catch-all）与域名别名；账号支持多别名（`x:Account` 的 `aliases`），可用于收件与发件身份
+- **邮件列表**：管理台新增「邮件列表」视图，对接引擎 `x:MailingList`，支持 all@、dev@ 等列表地址的创建、成员维护与删除
+- **离职交接**：账号支持「离职交接」一键流程——冻结登录与外发（保留收信与历史邮件）、创建保留副本的自动转发规则给接手人、立即吊销该账号全部网页会话；支持「恢复」解除冻结并清理转发规则
+- **外发风控**：账号支持单日外发封数上限（同步引擎 `x:MtaOutboundThrottle` 按发件人限速，超限延迟投递不丢信）与单封收件人上限（网页发信超限直接拒绝）；每日计数按北京时间自然日持久化
+- **会话与留痕**：会话票据加入签发时间与按账号全端下线机制；操作留痕覆盖域名修改、账号更新、离职交接、恢复与邮件列表操作
+- **新增接口**：`PATCH /api/v1/domains/{name}`、`POST /api/v1/accounts/{address}/offboard`、`POST /api/v1/accounts/{address}/restore`、`GET|POST /api/v1/mailing-lists`、`PUT|DELETE /api/v1/mailing-lists/{id}`；`PATCH /api/v1/accounts/{address}` 新增 `aliases`、`daily_send_limit`、`max_recipients`
+
 ## 3. 快速开始
 
 ```bash

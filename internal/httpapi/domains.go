@@ -71,7 +71,7 @@ func apiError(w http.ResponseWriter, err error) {
 	case errors.Is(err, jmap.ErrMailAuth):
 		writeErr(w, http.StatusUnauthorized, "MAIL_AUTH_FAILED", "邮箱凭据已失效，请重新登录")
 	case errors.Is(err, jmap.ErrNotFoundOnEngine):
-		writeErr(w, http.StatusNotFound, "NOT_FOUND", "邮件不存在或已被删除")
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "引擎侧对象不存在或已被删除")
 	case errors.Is(err, jmap.ErrNoIdentity):
 		writeErr(w, http.StatusBadRequest, "NO_SENDER_IDENTITY", "引擎侧未配置发件身份")
 	default:
@@ -163,6 +163,106 @@ func (s *Server) handleDomainCreate(w http.ResponseWriter, r *http.Request, acto
 		Actor: actor, Action: "domain.register", Target: name, Result: "synced",
 	})
 	writeJSON(w, http.StatusCreated, item)
+}
+
+type domainPatchReq struct {
+	Description *string   `json:"description"`
+	CatchAll    *string   `json:"catch_all"`
+	Aliases     *[]string `json:"aliases"`
+}
+
+// handleDomainPatch 修改域名说明、全收地址与域名别名，并同步到引擎。
+func (s *Server) handleDomainPatch(w http.ResponseWriter, r *http.Request, actor string) {
+	name := strings.ToLower(strings.TrimSpace(r.PathValue("name")))
+	if _, err := validate.Domain(name); err != nil {
+		apiError(w, err)
+		return
+	}
+	cur, ok := s.registry.GetDomain(name)
+	if !ok {
+		apiError(w, store.ErrNotFound)
+		return
+	}
+	var in domainPatchReq
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	desc, catchAll, aliases := cur.Description, cur.CatchAll, append([]string{}, cur.Aliases...)
+	patch := map[string]any{}
+	if in.Description != nil {
+		desc = strings.TrimSpace(*in.Description)
+		if len([]rune(desc)) > 200 {
+			apiError(w, &validate.FieldError{Field: "description", Message: "域名说明不能超过 200 个字符"})
+			return
+		}
+		if desc == "" {
+			// 引擎的 Text 字段不接受空字符串，清空需提交 null。
+			patch["description"] = nil
+		} else {
+			patch["description"] = desc
+		}
+	}
+	if in.CatchAll != nil {
+		raw := strings.ToLower(strings.TrimSpace(*in.CatchAll))
+		if raw == "" {
+			catchAll = ""
+			patch["catchAllAddress"] = nil
+		} else {
+			addr, err := validate.Address(raw)
+			if err != nil {
+				apiError(w, err)
+				return
+			}
+			if !strings.HasSuffix(addr, "@"+name) {
+				apiError(w, &validate.FieldError{Field: "catch_all", Message: "全收地址必须属于当前域名"})
+				return
+			}
+			catchAll = addr
+			patch["catchAllAddress"] = addr
+		}
+	}
+	if in.Aliases != nil {
+		clean := make([]string, 0, len(*in.Aliases))
+		seen := make(map[string]bool)
+		for _, raw := range *in.Aliases {
+			a, err := validate.Domain(raw)
+			if err != nil {
+				apiError(w, err)
+				return
+			}
+			if a == name {
+				apiError(w, &validate.FieldError{Field: "aliases", Message: "域名别名不能与主域名相同"})
+				return
+			}
+			if !seen[a] {
+				seen[a] = true
+				clean = append(clean, a)
+			}
+		}
+		if len(clean) > 50 {
+			apiError(w, &validate.FieldError{Field: "aliases", Message: "域名别名最多 50 个"})
+			return
+		}
+		aliases = clean
+		m := make(map[string]any, len(clean))
+		for _, a := range clean {
+			m[a] = true
+		}
+		patch["aliases"] = m
+	}
+	if len(patch) > 0 {
+		if err := s.admin.UpdateDomain(r.Context(), name, patch); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
+			apiError(w, err)
+			return
+		}
+	}
+	out, err := s.registry.SetDomainMeta(name, desc, catchAll, aliases)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	s.registry.AppendAudit(store.Audit{Actor: actor, Action: "domain.update", Target: name, Result: "ok"})
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleDomainDelete 删除域名：引擎删除成功后才移除本地登记。

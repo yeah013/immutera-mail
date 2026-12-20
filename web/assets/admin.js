@@ -91,17 +91,26 @@ export async function renderDomains(root, ctx) {
     root.innerHTML = empty('无法读取域名列表', e.message);
     return;
   }
-  const rows = data.items.map((d) => `
+  const rows = data.items.map((d) => {
+    const aliases = Array.isArray(d.aliases) && d.aliases.length
+      ? `<div class="meta-line">别名：${esc(d.aliases.join('、'))}</div>` : '';
+    const catchAll = d.catch_all ? `<div class="meta-line">全收：<code>${esc(d.catch_all)}</code></div>` : '';
+    const desc = d.description ? `<div>${esc(d.description)}</div>` : '';
+    const note = (desc || aliases || catchAll) ? desc + catchAll + aliases : '<span class="muted">—</span>';
+    return `
     <tr>
       <td><b>${esc(d.name)}</b></td>
+      <td class="domain-note">${note}</td>
       <td><code>${esc(d.dkim_selector)}</code></td>
       <td>${badge(d.sync_state)}${d.last_error ? `<div class="err">${esc(d.last_error)}</div>` : ''}</td>
       <td class="muted">${fmtTime(d.created_at)}</td>
       <td class="ops">
         <button class="btn tiny" data-verify="${esc(d.name)}">记录</button>
+        <button class="btn tiny" data-meta="${esc(d.name)}">编辑</button>
         <button class="btn tiny danger" data-del="${esc(d.name)}">${ICONS.trash}</button>
       </td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
 
   root.innerHTML = `
     <section class="page-head">
@@ -116,7 +125,7 @@ export async function renderDomains(root, ctx) {
     </section>
     ${data.count === 0 ? empty('还没有登记域名', '先登记一个客户域名，再开设邮箱账号')
       : `<div class="table-wrap"><table class="grid">
-        <thead><tr><th>域名</th><th>DKIM 选择器</th><th>同步状态</th><th>登记时间</th><th>操作</th></tr></thead>
+        <thead><tr><th>域名</th><th>说明 / 别名 / 全收</th><th>DKIM 选择器</th><th>同步状态</th><th>登记时间</th><th>操作</th></tr></thead>
         <tbody>${rows}</tbody></table></div>`}
     <div id="drawer"></div>`;
 
@@ -148,6 +157,57 @@ export async function renderDomains(root, ctx) {
   });
   root.querySelectorAll('[data-verify]').forEach((b) => {
     b.addEventListener('click', () => dnsDrawer(root, ctx, b.dataset.verify));
+  });
+  root.querySelectorAll('[data-meta]').forEach((b) => {
+    const d = data.items.find((x) => x.name === b.dataset.meta);
+    b.addEventListener('click', () => domainMetaForm(root, ctx, d));
+  });
+}
+
+function domainMetaForm(root, ctx, d) {
+  const box = root.querySelector('#drawer');
+  if (!d) return;
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer" id="dmf">
+      <h3>编辑域名 · ${esc(d.name)}</h3>
+      <label class="field"><span>域名说明</span>
+        <input id="dm-desc" value="${esc(d.description || '')}" placeholder="例如：官网主域名 / 客服专用域" maxlength="200">
+      </label>
+      <label class="field"><span>全收地址（catch-all）</span>
+        <input id="dm-catch" value="${esc(d.catch_all || '')}" placeholder="catch@${esc(d.name)}" autocomplete="off">
+        <em>未匹配到任何账号/别名/列表的来信统一转给该地址；留空表示关闭全收</em>
+      </label>
+      <label class="field"><span>域名别名</span>
+        <textarea id="dm-alias" rows="3" placeholder="每行一个域名，例如 old-brand.com">${esc((d.aliases || []).join('\n'))}</textarea>
+        <em>域名别名仅用于收信兼容旧域；对外发信的品牌域名建议单独登记为独立域名</em>
+      </label>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="dm-cancel">取消</button>
+        <button type="submit" class="btn primary">保存</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#dm-cancel').addEventListener('click', close);
+  box.querySelector('#dmf').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const description = box.querySelector('#dm-desc').value.trim();
+    const catch_all = box.querySelector('#dm-catch').value.trim();
+    const aliases = box.querySelector('#dm-alias').value.split(/[\n,，;；]+/).map((x) => x.trim()).filter(Boolean);
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      await ctx.api(`/domains/${encodeURIComponent(d.name)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ description, catch_all, aliases }),
+      });
+      close();
+      ctx.toast('域名信息已更新', 'ok');
+      renderDomains(root, ctx);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
   });
 }
 
@@ -295,6 +355,18 @@ async function dnsDrawer(root, ctx, name) {
 }
 
 /* ---------------- 账号 ---------------- */
+function accountStatus(a) {
+  if (a.forward_to) return `<span class="badge wait">已离职 · 转 ${esc(a.forward_to)}</span>`;
+  if (a.disabled) return '<span class="badge bad">已停用</span>';
+  return '<span class="badge ok">正常</span>';
+}
+
+function accountRisk(a) {
+  const daily = a.daily_send_limit ? `每日 ${a.daily_send_limit} 封` : '每日不限';
+  const max = a.max_recipients ? `单封 ≤${a.max_recipients} 人` : '单封 ≤100 人';
+  return `<div class="meta-line">${daily}</div><div class="meta-line">${max}</div>`;
+}
+
 export async function renderAccounts(root, ctx) {
   let data;
   try {
@@ -303,31 +375,42 @@ export async function renderAccounts(root, ctx) {
     root.innerHTML = empty('无法读取账号列表', e.message);
     return;
   }
-  const rows = data.items.map((a) => `
+  const rows = data.items.map((a) => {
+    const aliasChips = Array.isArray(a.aliases) && a.aliases.length
+      ? `<div class="chip-line">${a.aliases.map((x) => `<span class="mini-chip">${esc(x)}</span>`).join('')}</div>` : '';
+    const restoreBtn = a.forward_to
+      ? `<button class="btn tiny" data-restore="${esc(a.address)}">恢复</button>`
+      : `<button class="btn tiny" data-offboard="${esc(a.address)}">离职交接</button>`;
+    const toggleBtn = a.forward_to ? ''
+      : `<button class="btn tiny" data-toggle="${esc(a.address)}" data-disabled="${a.disabled}">${a.disabled ? '启用' : '停用'}</button>`;
+    return `
     <tr>
-      <td><b>${esc(a.address)}</b>${a.display_name ? `<div class="err">${esc(a.display_name)}</div>` : ''}</td>
+      <td><b>${esc(a.address)}</b>${a.display_name ? `<div class="err">${esc(a.display_name)}</div>` : ''}${aliasChips}</td>
       <td>${esc(a.domain)}</td>
       <td>${fmtSize(a.quota_bytes)}</td>
-      <td>${a.disabled ? '<span class="badge bad">已停用</span>' : '<span class="badge ok">正常</span>'}</td>
+      <td>${accountRisk(a)}</td>
+      <td>${accountStatus(a)}</td>
       <td>${badge(a.sync_state)}${a.last_error ? `<div class="err">${esc(a.last_error)}</div>` : ''}</td>
       <td class="ops">
-        <button class="btn tiny" data-toggle="${esc(a.address)}" data-disabled="${a.disabled}">
-          ${a.disabled ? '启用' : '停用'}</button>
+        <button class="btn tiny" data-edit="${esc(a.address)}">编辑</button>
+        ${restoreBtn}
+        ${toggleBtn}
         <button class="btn tiny danger" data-del="${esc(a.address)}">${ICONS.trash}</button>
       </td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
 
   root.innerHTML = `
     <section class="page-head">
       <div>
         <h2>账号</h2>
-        <p class="sub">共 ${data.count} 个邮箱，域名需先登记</p>
+        <p class="sub">共 ${data.count} 个邮箱；支持别名、单日外发限额与离职交接</p>
       </div>
       <button class="btn primary" id="a-new">${ICONS.plus}<span>开设邮箱</span></button>
     </section>
     ${data.count === 0 ? empty('还没有邮箱账号', '先登记域名，再为使用者开设邮箱')
       : `<div class="table-wrap"><table class="grid">
-        <thead><tr><th>邮箱</th><th>域名</th><th>容量</th><th>状态</th><th>同步</th><th>操作</th></tr></thead>
+        <thead><tr><th>邮箱 / 别名</th><th>域名</th><th>容量</th><th>外发风控</th><th>状态</th><th>同步</th><th>操作</th></tr></thead>
         <tbody>${rows}</tbody></table></div>`}
     <div id="drawer"></div>`;
 
@@ -353,12 +436,153 @@ export async function renderAccounts(root, ctx) {
           method: 'PATCH',
           body: JSON.stringify({ disabled: next }),
         });
-        ctx.toast(next ? '账号已停用' : '账号已启用', 'ok');
+        ctx.toast(next ? '账号已停用，网页会话已失效' : '账号已启用', 'ok');
         renderAccounts(root, ctx);
       } catch (e) {
         ctx.toast(e.message, 'bad');
       }
     });
+  });
+  root.querySelectorAll('[data-edit]').forEach((b) => {
+    const a = data.items.find((x) => x.address === b.dataset.edit);
+    b.addEventListener('click', () => accountEditForm(root, ctx, a));
+  });
+  root.querySelectorAll('[data-offboard]').forEach((b) => {
+    const a = data.items.find((x) => x.address === b.dataset.offboard);
+    b.addEventListener('click', () => offboardForm(root, ctx, a, data.items));
+  });
+  root.querySelectorAll('[data-restore]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const addr = b.dataset.restore;
+      if (!confirm(`恢复账号 ${addr}？将解除冻结、停止自动转发并允许重新登录。`)) return;
+      try {
+        await ctx.api(`/accounts/${encodeURIComponent(addr)}/restore`, { method: 'POST' });
+        ctx.toast('账号已恢复', 'ok');
+        renderAccounts(root, ctx);
+      } catch (e) {
+        ctx.toast(e.message, 'bad');
+      }
+    });
+  });
+}
+
+function parseAddressLines(text) {
+  return text.split(/[\n,，;；]+/).map((x) => x.trim()).filter(Boolean);
+}
+
+function accountEditForm(root, ctx, a) {
+  const box = root.querySelector('#drawer');
+  if (!a) return;
+  const quotaGb = Math.max(1, Math.round((a.quota_bytes || 0) / (1024 ** 3)));
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer wide" id="aef">
+      <h3>编辑账号 · ${esc(a.address)}</h3>
+      <div class="form-grid">
+        <label class="field"><span>显示名</span>
+          <input id="ae-name" value="${esc(a.display_name || '')}" placeholder="张三" maxlength="64">
+        </label>
+        <label class="field"><span>容量（GB）</span>
+          <input id="ae-quota" type="number" min="1" max="1024" value="${quotaGb}">
+        </label>
+      </div>
+      <label class="field"><span>账号别名</span>
+        <textarea id="ae-alias" rows="3" placeholder="每行一个地址，例如 sales@example.com">${esc((a.aliases || []).join('\n'))}</textarea>
+        <em>别名与主邮箱共用同一收件箱，也可作为发件身份；域名需已登记</em>
+      </label>
+      <div class="form-grid">
+        <label class="field"><span>单日外发上限（封）</span>
+          <input id="ae-daily" type="number" min="0" max="100000" value="${a.daily_send_limit || 0}">
+          <em>0 表示不限；同步到引擎按发件人限速，超限延迟投递</em>
+        </label>
+        <label class="field"><span>单封收件人上限（人）</span>
+          <input id="ae-max" type="number" min="0" max="1000" value="${a.max_recipients || 0}">
+          <em>0 表示默认 100；网页发信超过上限会直接拒绝</em>
+        </label>
+      </div>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="ae-cancel">取消</button>
+        <button type="submit" class="btn primary">保存</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#ae-cancel').addEventListener('click', close);
+  box.querySelector('#aef').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const display_name = box.querySelector('#ae-name').value.trim();
+    const gb = Number(box.querySelector('#ae-quota').value || quotaGb);
+    const aliases = parseAddressLines(box.querySelector('#ae-alias').value);
+    const daily_send_limit = Number(box.querySelector('#ae-daily').value || 0);
+    const max_recipients = Number(box.querySelector('#ae-max').value || 0);
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      await ctx.api(`/accounts/${encodeURIComponent(a.address)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          display_name, quota_bytes: Math.round(gb * 1024 ** 3), aliases,
+          daily_send_limit, max_recipients,
+        }),
+      });
+      close();
+      ctx.toast('账号设置已保存', 'ok');
+      renderAccounts(root, ctx);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
+  });
+}
+
+function offboardForm(root, ctx, a, items) {
+  const box = root.querySelector('#drawer');
+  if (!a) return;
+  const candidates = items.filter((x) => x.address !== a.address && !x.disabled && !x.forward_to);
+  const options = candidates.map((x) =>
+    `<option value="${esc(x.address)}">${esc(x.address)}${x.display_name ? ` · ${esc(x.display_name)}` : ''}</option>`).join('');
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer" id="aof">
+      <h3>离职交接 · ${esc(a.address)}</h3>
+      <div class="notice-box">
+        交接后会立即：<b>冻结该账号登录与外发</b>（保留收信与历史邮件）、
+        将新邮件自动转发给接手人，并让该账号的网页登录会话全部失效。
+      </div>
+      <label class="field"><span>接手人账号</span>
+        <select id="ao-successor" required ${candidates.length === 0 ? 'disabled' : ''}>
+          ${candidates.length ? `<option value="">请选择接手人…</option>${options}`
+            : '<option value="">没有可用的正常账号</option>'}
+        </select>
+        <em>只能选择本系统内处于正常状态的账号</em>
+      </label>
+      <label class="check-row"><input type="checkbox" id="ao-keep" checked> 原邮箱保留一份邮件副本</label>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="ao-cancel">取消</button>
+        <button type="submit" class="btn primary" ${candidates.length === 0 ? 'disabled' : ''}>确认交接</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#ao-cancel').addEventListener('click', close);
+  box.querySelector('#aof').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const successor = box.querySelector('#ao-successor').value;
+    if (!successor) { ctx.toast('请选择接手人', 'warn'); return; }
+    const keep_copy = box.querySelector('#ao-keep').checked;
+    if (!confirm(`确认将 ${a.address} 交接给 ${successor}？账号将无法登录。`)) return;
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      await ctx.api(`/accounts/${encodeURIComponent(a.address)}/offboard`, {
+        method: 'POST',
+        body: JSON.stringify({ successor, keep_copy }),
+      });
+      close();
+      ctx.toast('离职交接已完成：已冻结登录、启用自动转发', 'ok');
+      renderAccounts(root, ctx);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
   });
 }
 
@@ -754,6 +978,117 @@ export async function renderRelay(root, ctx) {
     } catch (e) {
       showResult(false, e.message);
     } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+
+/* ---------------- 邮件列表 ---------------- */
+export async function renderMailingLists(root, ctx) {
+  let data;
+  try {
+    data = await ctx.api('/mailing-lists');
+  } catch (e) {
+    root.innerHTML = empty('无法读取邮件列表', e.message);
+    return;
+  }
+  const rows = data.items.map((m) => {
+    const recips = (m.recipients || []).map((x) => `<span class="mini-chip">${esc(x)}</span>`).join('');
+    return `
+    <tr>
+      <td><b>${esc(m.address)}</b>${m.description ? `<div class="err">${esc(m.description)}</div>` : ''}</td>
+      <td><div class="chip-line">${recips || '<span class="muted">暂无成员</span>'}</div></td>
+      <td class="ops">
+        <button class="btn tiny" data-ml-edit="${esc(m.id)}">编辑</button>
+        <button class="btn tiny danger" data-ml-del="${esc(m.id)}" data-addr="${esc(m.address)}">${ICONS.trash}</button>
+      </td>
+    </tr>`;
+  }).join('');
+
+  root.innerHTML = `
+    <section class="page-head">
+      <div>
+        <h2>邮件列表</h2>
+        <p class="sub">共 ${data.count} 个列表；发往列表地址的邮件会展开给全部成员</p>
+      </div>
+      <button class="btn primary" id="ml-new">${ICONS.plus}<span>新建列表</span></button>
+    </section>
+    ${data.count === 0 ? empty('还没有邮件列表', '创建 all@、dev@ 等列表地址，集中接收团队邮件')
+      : `<div class="table-wrap"><table class="grid">
+        <thead><tr><th>列表地址</th><th>成员</th><th>操作</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`}
+    <div id="drawer"></div>`;
+
+  root.querySelector('#ml-new').addEventListener('click', () => mailingListForm(root, ctx));
+  root.querySelectorAll('[data-ml-edit]').forEach((b) => {
+    const m = data.items.find((x) => x.id === b.dataset.mlEdit);
+    b.addEventListener('click', () => mailingListForm(root, ctx, m));
+  });
+  root.querySelectorAll('[data-ml-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      if (!confirm(`删除邮件列表 ${b.dataset.addr}？`)) return;
+      try {
+        await ctx.api(`/mailing-lists/${encodeURIComponent(b.dataset.mlDel)}`, { method: 'DELETE' });
+        ctx.toast('邮件列表已删除', 'ok');
+        renderMailingLists(root, ctx);
+      } catch (e) {
+        ctx.toast(e.message, 'bad');
+      }
+    });
+  });
+}
+
+function mailingListForm(root, ctx, m = null) {
+  const box = root.querySelector('#drawer');
+  const editing = !!m;
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer wide" id="mlf">
+      <h3>${editing ? '编辑邮件列表' : '新建邮件列表'}</h3>
+      <label class="field"><span>列表地址</span>
+        <input id="ml-addr" value="${editing ? esc(m.address) : ''}" placeholder="all@example.com" autocomplete="off" ${editing ? 'disabled' : 'required'}>
+        <em>${editing ? '列表地址创建后不可修改' : '地址不能与已有账号、别名或其他列表重复'}</em>
+      </label>
+      <label class="field"><span>说明</span>
+        <input id="ml-desc" value="${editing ? esc(m.description || '') : ''}" placeholder="例如：全体员工 / 研发讨论" maxlength="200">
+      </label>
+      <label class="field"><span>成员收件人</span>
+        <textarea id="ml-recips" rows="6" placeholder="每行一个邮箱地址">${esc((m?.recipients || []).join('\n'))}</textarea>
+        <em>每个成员一行，也支持逗号分隔；最多 500 人</em>
+      </label>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="ml-cancel">取消</button>
+        <button type="submit" class="btn primary">${editing ? '保存' : '创建'}</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#ml-cancel').addEventListener('click', close);
+  box.querySelector('#mlf').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const address = box.querySelector('#ml-addr').value.trim();
+    const description = box.querySelector('#ml-desc').value.trim();
+    const recipients = parseAddressLines(box.querySelector('#ml-recips').value);
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      if (editing) {
+        await ctx.api(`/mailing-lists/${encodeURIComponent(m.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ address, description, recipients }),
+        });
+        ctx.toast('邮件列表已更新', 'ok');
+      } else {
+        await ctx.api('/mailing-lists', {
+          method: 'POST',
+          body: JSON.stringify({ address, description, recipients }),
+        });
+        ctx.toast('邮件列表已创建', 'ok');
+      }
+      close();
+      renderMailingLists(root, ctx);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
       btn.disabled = false;
     }
   });

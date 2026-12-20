@@ -63,9 +63,27 @@ func (s *Server) handleResync(w http.ResponseWriter, r *http.Request, actor stri
 			continue
 		}
 		wg.Add(1)
-		go func(name string) {
+		go func(item store.Domain) {
 			defer wg.Done()
+			name := item.Name
 			err := s.admin.CreateDomain(ctx, name)
+			if err == nil {
+				patch := map[string]any{}
+				if item.Description != "" {
+					patch["description"] = item.Description
+				}
+				if item.CatchAll != "" {
+					patch["catchAllAddress"] = item.CatchAll
+				}
+				if len(item.Aliases) > 0 {
+					m := make(map[string]any, len(item.Aliases))
+					for _, a := range item.Aliases {
+						m[a] = true
+					}
+					patch["aliases"] = m
+				}
+				err = s.admin.UpdateDomain(ctx, name, patch)
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -73,12 +91,14 @@ func (s *Server) handleResync(w http.ResponseWriter, r *http.Request, actor stri
 				if len(failures) < 8 {
 					failures = append(failures, map[string]string{"target": name, "reason": describe(err)})
 				}
-				s.registry.UpsertDomain(store.Domain{Name: name, State: store.StateFailed, LastError: describe(err)})
+				item.State, item.LastError = store.StateFailed, describe(err)
+				_, _ = s.registry.UpsertDomain(item)
 				return
 			}
 			repaired++
-			s.registry.UpsertDomain(store.Domain{Name: name, State: store.StateSynced, LastError: ""})
-		}(d.Name)
+			item.State, item.LastError = store.StateSynced, ""
+			_, _ = s.registry.UpsertDomain(item)
+		}(d)
 	}
 	wg.Wait()
 
@@ -87,25 +107,33 @@ func (s *Server) handleResync(w http.ResponseWriter, r *http.Request, actor stri
 		if a.State == store.StateSynced {
 			continue
 		}
-		if err := s.admin.UpdateAccount(ctx, a.Address, map[string]any{
-			"description": a.DisplayName,
-			"quotas":      map[string]any{"maxSize": a.QuotaBytes},
-		}); err != nil {
+		cur, ok := s.registry.GetAccount(a.Address)
+		if !ok {
+			continue
+		}
+		patch := map[string]any{
+			"description": cur.DisplayName,
+			"quotas":      map[string]any{"maxDiskQuota": cur.QuotaBytes},
+		}
+		err := s.admin.UpdateAccount(ctx, cur.Address, patch)
+		if err == nil && len(cur.Aliases) > 0 {
+			err = s.admin.SetAccountAliases(ctx, cur.Address, cur.Aliases)
+		}
+		if err == nil && cur.DailySendLimit > 0 {
+			err = s.admin.SyncAccountThrottle(ctx, cur.Address, cur.DailySendLimit)
+		}
+		if err != nil {
 			failed++
 			if len(failures) < 8 {
-				failures = append(failures, map[string]string{"target": a.Address, "reason": describe(err)})
+				failures = append(failures, map[string]string{"target": cur.Address, "reason": describe(err)})
 			}
-			s.registry.UpsertAccount(store.Account{
-				Address: a.Address, DisplayName: a.DisplayName,
-				QuotaBytes: a.QuotaBytes, State: store.StateFailed, LastError: describe(err),
-			})
+			cur.State, cur.LastError = store.StateFailed, describe(err)
+			_, _ = s.registry.UpsertAccount(cur)
 			continue
 		}
 		repaired++
-		s.registry.UpsertAccount(store.Account{
-			Address: a.Address, DisplayName: a.DisplayName,
-			QuotaBytes: a.QuotaBytes, State: store.StateSynced, LastError: "",
-		})
+		cur.State, cur.LastError = store.StateSynced, ""
+		_, _ = s.registry.UpsertAccount(cur)
 	}
 
 	s.registry.AppendAudit(store.Audit{
