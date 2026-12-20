@@ -396,3 +396,292 @@ export async function renderSettings(root, ctx) {
       与 <code>web/assets/login.js</code> 中的品牌文案，即可整体换牌，无需改动业务代码。</p>
     </section>`;
 }
+
+/* ---------------- 队列投递 ---------------- */
+const QUEUE_STATUS = {
+  scheduled: { label: '等待投递', cls: 'wait' },
+  temporary_failure: { label: '临时失败', cls: 'wait' },
+  permanent_failure: { label: '永久失败', cls: 'bad' },
+  completed: { label: '已完成', cls: 'ok' },
+};
+
+function queueSize(bytes) {
+  if (!bytes) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+function recipientLines(q) {
+  const list = Array.isArray(q.recipients) ? q.recipients : [];
+  if (!list.length) return '<span class="muted">无收件人</span>';
+  return list.map((r) => {
+    const st = QUEUE_STATUS[r.status] || { label: r.status || '未知', cls: 'wait' };
+    const err = r.error ? `<div class="err">${esc(r.error)}</div>` : '';
+    const meta = [];
+    if (r.queue_name) meta.push(`队列 <code>${esc(r.queue_name)}</code>`);
+    meta.push(`已尝试 ${Number(r.retry_count) || 0} 次`);
+    if (r.retry_due) meta.push(`下次 ${fmtTime(r.retry_due)}`);
+    return `<div class="recipient-row">
+      <div class="recipient-head">
+        <b class="mono">${esc(r.address)}</b>
+        <span class="badge ${st.cls}">${esc(st.label)}</span>
+      </div>
+      <div class="muted recipient-meta">${meta.join(' · ')}</div>${err}
+    </div>`;
+  }).join('');
+}
+
+export async function renderQueue(root, ctx, filter = '') {
+  root.innerHTML = `<div class="skeleton-grid">
+    <div class="sk-card"></div><div class="sk-card"></div><div class="sk-card"></div></div>`;
+  let data;
+  try {
+    const qs = filter ? `?q=${encodeURIComponent(filter)}` : '';
+    data = await ctx.api(`/queue${qs}`);
+  } catch (e) {
+    root.innerHTML = empty('无法读取发送队列', e.message);
+    return;
+  }
+  const rows = data.items.map((q) => `
+    <tr>
+      <td class="muted nowrap">${fmtTime(q.created_at)}</td>
+      <td class="wrap"><b class="mono">${esc(q.return_path || '—')}</b>
+        ${q.next_retry ? `<div class="muted">下次重试 ${fmtTime(q.next_retry)}</div>` : ''}
+        <div class="muted">${queueSize(q.size)}${q.priority ? ` · 优先级 ${esc(q.priority)}` : ''}</div></td>
+      <td class="wrap">${recipientLines(q)}</td>
+      <td class="ops">
+        <button class="btn tiny" data-q-retry="${esc(q.id)}">立即重试</button>
+        <button class="btn tiny danger" data-q-cancel="${esc(q.id)}">取消投递</button>
+      </td>
+    </tr>`).join('');
+
+  root.innerHTML = `
+    <section class="page-head">
+      <div>
+        <h2>队列</h2>
+        <p class="sub">发送队列（MTA Queue）· 共 ${data.count} 封${filter ? ` · 筛选「${esc(filter)}」` : ''}</p>
+      </div>
+      <div class="head-ops">
+        <form class="ops-search" id="q-search">
+          <input id="q-filter" placeholder="收件人 / 发件人 / 文本" value="${esc(filter)}" autocomplete="off">
+          <button class="btn ghost" type="submit">查询</button>
+        </form>
+        <button class="btn ghost" id="q-pause">暂停投递</button>
+        <button class="btn ghost" id="q-resume">恢复投递</button>
+        <button class="btn ghost" id="q-refresh">${ICONS.refresh}<span>刷新</span></button>
+      </div>
+    </section>
+    ${data.count === 0 ? empty(filter ? '没有匹配的排队邮件' : '队列为空',
+      filter ? '换一个关键词，或清空筛选查看全部' : '当前没有等待投递的邮件；外发失败或对方临时拒收时会出现在这里')
+      : `<div class="table-wrap"><table class="grid queue-grid">
+        <thead><tr><th>入队时间</th><th>发件人 / 大小</th><th>收件人状态</th><th>操作</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`}
+    <section class="hint-block">
+      <h3>队列说明</h3>
+      <p>「立即重试」会把未永久失败的收件人提前到当前时间重试，永久失败的收件人先恢复为待投递再重排；
+      「取消投递」会从队列中移除整封邮件，不可撤销。暂停状态保存在引擎内存中，引擎重启后会自动恢复投递。</p>
+    </section>`;
+
+  root.querySelector('#q-search').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    renderQueue(root, ctx, root.querySelector('#q-filter').value.trim());
+  });
+  root.querySelector('#q-refresh').addEventListener('click', () => renderQueue(root, ctx, filter));
+  root.querySelector('#q-pause').addEventListener('click', async () => {
+    if (!confirm('暂停所有外发投递？暂停期间新邮件会留在队列中，不会发出。')) return;
+    try {
+      await ctx.api('/queue/pause', { method: 'POST', body: '{}' });
+      ctx.toast('已暂停 MTA 队列投递', 'ok');
+      renderQueue(root, ctx, filter);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+    }
+  });
+  root.querySelector('#q-resume').addEventListener('click', async () => {
+    try {
+      await ctx.api('/queue/resume', { method: 'POST', body: '{}' });
+      ctx.toast('已恢复 MTA 队列投递', 'ok');
+      renderQueue(root, ctx, filter);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+    }
+  });
+  root.querySelectorAll('[data-q-retry]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        await ctx.api(`/queue/${encodeURIComponent(b.dataset.qRetry)}/retry`, { method: 'POST', body: '{}' });
+        ctx.toast('已触发立即重试', 'ok');
+        renderQueue(root, ctx, filter);
+      } catch (e) {
+        ctx.toast(e.message, 'bad');
+        b.disabled = false;
+      }
+    });
+  });
+  root.querySelectorAll('[data-q-cancel]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      if (!confirm('取消这封排队邮件的投递？此操作不可撤销。')) return;
+      b.disabled = true;
+      try {
+        await ctx.api(`/queue/${encodeURIComponent(b.dataset.qCancel)}`, { method: 'DELETE' });
+        ctx.toast('排队邮件已取消', 'ok');
+        renderQueue(root, ctx, filter);
+      } catch (e) {
+        ctx.toast(e.message, 'bad');
+        b.disabled = false;
+      }
+    });
+  });
+}
+
+/* ---------------- 外发中继 ---------------- */
+export async function renderRelay(root, ctx) {
+  root.innerHTML = `<div class="skeleton-grid">
+    <div class="sk-card"></div><div class="sk-card"></div><div class="sk-card"></div></div>`;
+  let cfg;
+  try {
+    cfg = await ctx.api('/relay');
+  } catch (e) {
+    root.innerHTML = empty('无法读取中继配置', e.message);
+    return;
+  }
+  const hasRoute = Boolean(cfg.route_id);
+  const enc = cfg.encryption === 'starttls' ? 'starttls' : 'ssl';
+  root.innerHTML = `
+    <section class="page-head">
+      <div>
+        <h2>中继</h2>
+        <p class="sub">外发中继（SMTP Relay）配置 · 保存后立即应用到引擎</p>
+      </div>
+      <div class="head-ops">
+        <button class="btn ghost" id="r-reload">${ICONS.refresh}<span>重新读取</span></button>
+      </div>
+    </section>
+    <div class="table-wrap relay-summary"><table class="grid"><tbody>
+      <tr><th>当前路由</th><td>${hasRoute ? `<code>${esc(cfg.name)}</code>` : '<span class="badge wait">尚未配置</span>'}</td></tr>
+      <tr><th>默认外发中继</th><td>${cfg.is_default ? '<span class="badge ok">是</span>' : '<span class="badge wait">否</span>'}</td></tr>
+      <tr><th>服务器</th><td>${cfg.host ? `<code>${esc(cfg.host)}:${esc(cfg.port)}</code> · ${enc === 'ssl' ? 'SSL/TLS' : 'STARTTLS'}` : '—'}</td></tr>
+      <tr><th>认证账号</th><td>${cfg.username ? `${esc(cfg.username)} · 密码${cfg.password_set ? '已保存' : '未设置'}` : '—'}</td></tr>
+    </tbody></table></div>
+
+    <form class="relay-form" id="r-form">
+      <div class="relay-grid">
+        <label class="field"><span>中继主机（SMTP Host）</span>
+          <input id="r-host" placeholder="smtp.example.com" value="${esc(cfg.host || '')}" autocomplete="off" required>
+        </label>
+        <label class="field"><span>端口</span>
+          <input id="r-port" type="number" min="1" max="65535" value="${esc(cfg.port || 465)}" required>
+        </label>
+        <label class="field"><span>加密方式</span>
+          <select id="r-enc">
+            <option value="ssl"${enc === 'ssl' ? ' selected' : ''}>SSL/TLS（隐式加密，常见 465）</option>
+            <option value="starttls"${enc === 'starttls' ? ' selected' : ''}>STARTTLS（常见 587）</option>
+          </select>
+        </label>
+        <label class="field"><span>认证用户名</span>
+          <input id="r-user" placeholder="relay-user@example.com" value="${esc(cfg.username || '')}" autocomplete="off" required>
+        </label>
+        <label class="field"><span>认证密码 / API Key</span>
+          <input id="r-pass" type="password" placeholder="${cfg.password_set ? '已保存，留空保持不变；测试时需重新输入' : '必填'}" autocomplete="new-password">
+          <em>密码只写入引擎，不回显、不落入日志与页面</em>
+        </label>
+        <label class="field"><span>备注（可选）</span>
+          <input id="r-desc" placeholder="例如：Brevo 自有域名中继" value="${esc(cfg.description || '')}" autocomplete="off">
+        </label>
+      </div>
+      <label class="relay-check"><input type="checkbox" id="r-default"${(!hasRoute || cfg.is_default) ? ' checked' : ''}>
+        <span>设为默认外发中继（非本域收件人的邮件都走这条路由）</span></label>
+      <div class="relay-actions">
+        <button type="submit" class="btn primary" id="r-save">保存配置</button>
+        <button type="button" class="btn ghost" id="r-test">测试连接与认证</button>
+        <span class="muted" id="r-test-note">测试会真实连接中继并执行 AUTH，但不会发信</span>
+      </div>
+      <div class="test-result" id="r-test-result" role="status" hidden></div>
+    </form>
+
+    <section class="hint-block">
+      <h3>配置提示</h3>
+      <ol>
+        <li>中继服务商必须允许以本域发件地址作为 <code>MAIL FROM</code>（如腾讯企业邮、阿里云邮件推送、Brevo、Mailgun、SMTP2GO 等）。</li>
+        <li>QQ 个人邮箱等消费级邮箱不允许代发其他域名，会返回 <code>501 Mail from address must be same as authorization user</code>。</li>
+        <li>修改用户名时必须重新填写密码；只改主机、端口或加密方式可留空密码保持原有密码。</li>
+        <li>保存后建议在「队列」页观察外发结果；失败邮件会留在队列中，可立即重试或取消。</li>
+      </ol>
+    </section>`;
+
+  root.querySelector('#r-reload').addEventListener('click', () => renderRelay(root, ctx));
+  const form = root.querySelector('#r-form');
+  const showResult = (ok, text) => {
+    const box = root.querySelector('#r-test-result');
+    box.hidden = false;
+    box.className = `test-result ${ok ? 'ok' : 'bad'}`;
+    box.textContent = text;
+  };
+  const readForm = () => ({
+    host: root.querySelector('#r-host').value.trim(),
+    port: Number(root.querySelector('#r-port').value),
+    encryption: root.querySelector('#r-enc').value,
+    username: root.querySelector('#r-user').value.trim(),
+    password: root.querySelector('#r-pass').value,
+    description: root.querySelector('#r-desc').value.trim(),
+    make_default: root.querySelector('#r-default').checked,
+  });
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const f = readForm();
+    if (!f.host || !f.port || !f.username) { ctx.toast('请填写主机、端口和用户名', 'bad'); return; }
+    if (!f.password && (!hasRoute || f.username !== (cfg.username || ''))) {
+      ctx.toast('首次配置或修改用户名时必须填写密码', 'bad');
+      root.querySelector('#r-pass').focus();
+      return;
+    }
+    const btn = root.querySelector('#r-save');
+    btn.disabled = true;
+    try {
+      await ctx.api('/relay', {
+        method: 'PUT',
+        body: JSON.stringify({
+          route_id: cfg.route_id || '',
+          host: f.host, port: f.port, encryption: f.encryption,
+          username: f.username, password: f.password, description: f.description,
+          make_default: f.make_default,
+        }),
+      });
+      ctx.toast('中继配置已保存', 'ok');
+      renderRelay(root, ctx);
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+    }
+  });
+
+  root.querySelector('#r-test').addEventListener('click', async () => {
+    const f = readForm();
+    if (!f.host || !f.port || !f.username) { ctx.toast('请填写主机、端口和用户名', 'bad'); return; }
+    if (!f.password) {
+      showResult(false, '测试连接需要先填写密码（已保存的密码不会回显）');
+      root.querySelector('#r-pass').focus();
+      return;
+    }
+    const btn = root.querySelector('#r-test');
+    btn.disabled = true;
+    showResult(true, '正在连接中继并验证认证…');
+    try {
+      const r = await ctx.api('/relay/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          host: f.host, port: f.port, encryption: f.encryption,
+          username: f.username, password: f.password,
+        }),
+      });
+      showResult(true, r.message || '连接与认证成功');
+    } catch (e) {
+      showResult(false, e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}

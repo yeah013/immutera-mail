@@ -56,6 +56,13 @@ M2 的 Webmail 能力：
 - **历史邮件迁移工具**：`scripts/migrate_imap.py`（纯 Python 标准库，支持文件夹角色映射、`--map`、`--dry-run`、`--limit` 与按 UID 断点续传），详见 `docs/MIGRATION.md`
 - **账号迁移**：管理员在「账号」页开通目标邮箱后，用迁移脚本复制历史邮件；通讯录/日历通过 CardDAV/CalDAV 客户端同步
 
+三期能力（v0.8.0）：
+
+- **发送队列管理**：管理台新增「队列」视图，基于引擎 `x:QueuedMessage` 查看排队邮件、发件人、大小、每个收件人的队列/状态/重试次数/下次重试时间与最近错误；支持单封「立即重试」（永久失败收件人先恢复为 Scheduled 再重排）、「取消投递」、按收件人/发件人/文本筛选，以及「暂停投递 / 恢复投递」（`x:Action` 的 `PauseMtaQueue` / `ResumeMtaQueue`）
+- **外发中继配置**：管理台新增「中继」视图，基于 `x:MtaRoute`（Relay 变体）与 `x:MtaOutboundStrategy` 修改中继主机、端口、SSL/TLS 或 STARTTLS、认证账号与密码，保存后立即生效并可切换为默认外发中继；支持真实 SMTP 连接 + AUTH 测试（不发信、不回显已保存密码）；密码只写入引擎，不落入日志与静态文件
+- **控制面鉴权修复**：管理侧 JMAP 客户端改为携带引擎管理员 Basic 凭据（`IM_ENGINE_USER` / `IM_ENGINE_PASS`），修复域名/账号/队列/中继等 `x:*` 管理对象在真实引擎上返回 401 的问题
+- **新增接口**：`GET /api/v1/queue?q=`、`POST /api/v1/queue/{id}/retry`、`DELETE /api/v1/queue/{id}`、`POST /api/v1/queue/pause`、`POST /api/v1/queue/resume`、`GET|PUT /api/v1/relay`、`POST /api/v1/relay/test`
+
 ## 3. 快速开始
 
 ```bash
@@ -64,6 +71,9 @@ M2 的 Webmail 能力：
 
 # 2) 起控制面
 export IM_ENGINE_URL=http://127.0.0.1:8080
+export IM_ENGINE_ACCOUNT=b
+export IM_ENGINE_USER=admin@example.com      # 引擎管理员账号（管理侧 JMAP 对象鉴权）
+export IM_ENGINE_PASS='替换为引擎管理员密码'  # 只通过环境变量注入，禁止写入仓库
 export IM_LISTEN=:8443
 export IM_BRAND=immutera
 go run ./cmd/gateway

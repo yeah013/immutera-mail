@@ -63,7 +63,7 @@ func New(cfg config.Config, webDir string) *Server {
 	return &Server{
 		cfg:      cfg,
 		engine:   jmap.New(cfg.EngineURL),
-		admin:    jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount),
+		admin:    jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount, cfg.EngineUser, cfg.EnginePass),
 		registry: store.New(500),
 		creds:    creds,
 		limiter:  limiter,
@@ -95,6 +95,18 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/overview", s.authed(s.handleOverview))
 	mux.Handle("GET /api/v1/audit", s.authed(s.handleAudit))
 	mux.Handle("POST /api/v1/sync", s.authed(s.handleResync))
+
+	// 队列投递管理：查看引擎发送队列、重试/取消、暂停/恢复 MTA 投递
+	mux.Handle("GET /api/v1/queue", s.authed(s.handleQueueList))
+	mux.Handle("POST /api/v1/queue/pause", s.authed(s.handleQueuePause))
+	mux.Handle("POST /api/v1/queue/resume", s.authed(s.handleQueueResume))
+	mux.Handle("POST /api/v1/queue/{id}/retry", s.authed(s.handleQueueRetry))
+	mux.Handle("DELETE /api/v1/queue/{id}", s.authed(s.handleQueueCancel))
+
+	// 外发中继：读取/保存引擎 Relay 路由与默认外发策略，测试 SMTP 连接与认证
+	mux.Handle("GET /api/v1/relay", s.authed(s.handleRelayGet))
+	mux.Handle("PUT /api/v1/relay", s.authed(s.handleRelaySave))
+	mux.Handle("POST /api/v1/relay/test", s.authed(s.handleRelayTest))
 
 	// 邮件接口：以当前登录用户的凭据访问引擎，供三栏视图与写信使用
 	mux.Handle("GET /api/v1/mail/mailboxes", s.authed(s.handleMailMailboxes))

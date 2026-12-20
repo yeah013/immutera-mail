@@ -29,17 +29,24 @@ type Admin struct {
 	Base      string
 	AccountID string   // 管理对象所属的 accountId，由引擎会话给出
 	Using     []string // 能力集：core + 引擎的管理能力
+	User      string   // 引擎管理员账号（Basic 认证），为空时兼容旧的无认证调用
+	Pass      string
 	HTTP      *http.Client
 }
 
 // NewAdmin 构造管理客户端；base 为空表示未配置引擎，所有调用返回 ErrNoEngine。
-func NewAdmin(base, accountID string) *Admin {
-	return &Admin{
+// 可选传入 user/pass 作为引擎管理员凭据，用于访问需要鉴权的 x:* 管理对象。
+func NewAdmin(base, accountID string, cred ...string) *Admin {
+	a := &Admin{
 		Base:      strings.TrimRight(base, "/"),
 		AccountID: accountID,
-		Using:     []string{"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"},
+		Using:     []string{"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:stalwart:jmap"},
 		HTTP:      newHTTPClient(10 * time.Second),
 	}
+	if len(cred) >= 2 {
+		a.User, a.Pass = cred[0], cred[1]
+	}
+	return a
 }
 
 type methodCall struct {
@@ -71,6 +78,9 @@ func (a *Admin) call(ctx context.Context, m methodCall) (string, map[string]any,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if a.User != "" {
+		req.SetBasicAuth(a.User, a.Pass)
+	}
 
 	resp, err := a.HTTP.Do(req)
 	if err != nil {
