@@ -31,16 +31,21 @@
   │                          成功 → 签发 HMAC 会话 Cookie（12h），口令暂存进程内存 vault
   ├─ /api/v1/mail/*        → gateway 以会话所属用户的口令调引擎 JMAP
   │                          （Mailbox/get、Email/query、Email/get、Email/set、EmailSubmission/set）
+  │                          含 /mail/batch（批量改标记/移入已删除，一次 Email/set 调用）
+  ├─ GET  /api/v1/mail/attachments/{blobId} → 网关取回附件并重写下载响应头
   ├─ GET  /jmap/*          → gateway 反代到 engine:8080（携带浏览器 Cookie 换取的令牌）
   └─ GET  /healthz         → 引擎可达性 + 版本
 ```
 
 会话设计取舍：
 
-- **Cookie 不落库、无状态**。Cookie = `base64(address|exp).hmac(sha256, IM_SECRET)`，可校验不依赖服务端存储。
+- **Cookie 不落库、无状态**。Cookie = `base64(address|exp|nonce).hmac(sha256, IM_SECRET)`，每次登录序号随机；退出登录的票据记入内存注销名单（按票据摘要，过期即清），在过期前复用会被拒。
 - **口令只驻留内存**。登录成功后把口令放进 `internal/vault`（地址 → 口令，TTL 12h），用于以该用户身份调用 JMAP；退出登录即删，进程重启即清空，不写日志、不落盘。重启后旧 Cookie 仍能校验签名，但取不到口令，接口返回 `SESSION_STALE` 引导重登。
 - **每次登录都向引擎求证**，网关不成为第二认证源，避免"网关密码"与"邮箱密码"两套真相。
 - 失败统一返回 `INVALID_CREDENTIALS`，不区分账号不存在与密码错误。
+- **登录限速**在网关内存完成：账号与来源地址各计连续失败，5 次起锁定 30 秒并逐次翻倍（上限 15 分钟），不依赖存储。
+- **写请求同源校验**：非 GET 请求若携带 `Origin`，主机必须与 `Host` 一致，否则 403。
+- **引擎连接复用**：`internal/jmap` 的所有客户端共用同一 `http.Transport` 连接池。
 
 ## 4. 数据归属
 

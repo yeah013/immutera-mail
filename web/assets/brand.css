@@ -514,6 +514,18 @@ table.grid .err { color: var(--ink-3); font-size: 11.5px; margin-top: 3px; }
 .ml-star.on svg { color: var(--seal); }
 .ml-att svg { width: 13px; height: 13px; color: var(--ink-3); }
 .ml-dot { display: block; width: 7px; height: 7px; border-radius: 50%; background: var(--brand); }
+.ml-chk { margin-top: 8px; width: 15px; height: 15px; flex: 0 0 auto; accent-color: var(--brand); cursor: pointer; }
+.ml-item.picked { background: var(--brand-soft); }
+.ml-batch {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 12px;
+  border-bottom: 1px solid var(--line); background: var(--brand-soft); font-size: 12px;
+}
+.ml-batch[hidden] { display: none; }
+.ml-batch-all { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); cursor: pointer; }
+.ml-batch-all input { accent-color: var(--brand); }
+.ml-batch-n { color: var(--ink-3); margin-right: auto; }
+.ml-more-wrap { display: flex; justify-content: center; padding: 12px; }
+.btn.tiny.on { background: var(--brand); color: #fff; border-color: var(--brand); }
 .ml-skeleton {
   height: 68px; border-bottom: 1px solid var(--line);
   background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface) 50%, var(--surface-2) 75%);

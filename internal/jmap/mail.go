@@ -100,7 +100,7 @@ func NewUser(base, address, password string) *User {
 		Base:     strings.TrimRight(base, "/"),
 		Address:  address,
 		Password: password,
-		HTTP:     &http.Client{Timeout: 12 * time.Second},
+		HTTP:     newHTTPClient(12 * time.Second),
 	}
 }
 
@@ -524,6 +524,34 @@ func (m *MailService) UpdateEmail(ctx context.Context, id string, patch map[stri
 	return nil
 }
 
+// BatchUpdate 用一次 Email/set 调用修改多封邮件，减少往返次数。
+func (m *MailService) BatchUpdate(ctx context.Context, ids []string, patch map[string]any) error {
+	update := make(map[string]any, len(ids))
+	for _, id := range ids {
+		update[id] = patch
+	}
+	args, err := m.call(ctx, "Email/set", map[string]any{"update": update})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("Email/set", args); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}
+
+// DestroyEmails 在一次调用里彻底删除多封邮件。
+func (m *MailService) DestroyEmails(ctx context.Context, ids []string) error {
+	args, err := m.call(ctx, "Email/set", map[string]any{"destroy": ids})
+	if err != nil {
+		return err
+	}
+	if msg := setResult("Email/set", args); msg != "" {
+		return fmt.Errorf("%w: %s", ErrConflict, msg)
+	}
+	return nil
+}
+
 // DestroyEmail 彻底删除邮件（不进回收站）。
 func (m *MailService) DestroyEmail(ctx context.Context, id string) error {
 	args, err := m.call(ctx, "Email/set", map[string]any{
@@ -743,9 +771,14 @@ func expandTemplate(tmpl string, vars map[string]string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	rawPath := u.Path
+	escPath := u.EscapedPath()
 	for k, v := range vars {
-		u.Path = strings.ReplaceAll(u.Path, "{"+k+"}", url.PathEscape(v))
+		rawPath = strings.ReplaceAll(rawPath, "{"+k+"}", v)
+		escPath = strings.ReplaceAll(escPath, "{"+k+"}", url.PathEscape(v))
 	}
+	u.Path = rawPath
+	u.RawPath = escPath
 	q := u.Query()
 	out := url.Values{}
 	for key, list := range q {

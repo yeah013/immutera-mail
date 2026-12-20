@@ -44,6 +44,7 @@ M2 的 Webmail 能力：
 - 阅读面板：发件人、收件人、时间、正文（纯文本原样，HTML 经白名单清洗）、附件清单
 - 操作：回复、转发、加星标、标记未读、移入已删除（无回收站时彻底删除）
 - 附件：阅读面板列出附件名称、类型与大小，点击经网关代理下载（网关以当前用户凭据取回，重写下载响应头，只放行常见文档与图片类型）
+- 批量与分页：列表可切换「选择」模式勾选或全选，批量标为已读、删除（一次请求一次引擎调用）；超过一页时底部提供「加载更多」按位续取
 - 写信：收件人/抄送/主题/正文，Ctrl/⌘+Enter 发送；经 Email/set 建草稿再由 EmailSubmission/set 投递
 
 ## 3. 快速开始
@@ -65,7 +66,14 @@ go run ./cmd/gateway
 
 邮件接口（均要求已登录）：`GET /api/v1/mail/mailboxes`、`GET /api/v1/mail/messages?mailbox=&q=`、
 `GET|PATCH|DELETE /api/v1/mail/messages/{id}`、`POST /api/v1/mail/send`、
-`GET /api/v1/mail/attachments/{blobId}?name=&type=`（附件下载）。
+`GET /api/v1/mail/attachments/{blobId}?name=&type=`（附件下载）、`POST /api/v1/mail/batch`（批量已读/删除，单次上限 200 封）。
+
+安全与稳健性：
+
+- **登录限速**：按账号与来源地址两个维度计连续失败，满 5 次起 30 秒锁定并逐次翻倍（上限 15 分钟），返回 429 与 `Retry-After`。
+- **退出即失效**：会话票据带随机序号，退出登录后进入内存注销名单直至自然过期，旧 Cookie 不能复用。
+- **同源写入校验**：写请求若带 `Origin` 头且与当前主机不一致，直接 403 `CROSS_ORIGIN`。
+- **连接复用**：全部 JMAP 客户端共用一条 HTTP 连接池（空闲 90 秒、单主机 16 条），不再逐请求建连。
 
 > 登录成功后，网关把该会话的邮箱口令暂存在进程内存（`internal/vault`），供后续以用户身份调用 engine 的 JMAP；不落盘、不写日志，退出登录或进程重启即失效。
 

@@ -319,6 +319,83 @@ func safeContentType(t string) string {
 	return ""
 }
 
+type mailBatchReq struct {
+	IDs    []string `json:"ids"`
+	Action string   `json:"action"`
+}
+
+// handleMailBatch 对多封邮件执行同一动作：一次请求、一次引擎调用，避免逐封往返。
+// 支持 mark_read / mark_unread / flag / unflag / trash。
+func (s *Server) handleMailBatch(w http.ResponseWriter, r *http.Request, actor string) {
+	svc, ok := s.openMailbox(w, r, actor)
+	if !ok {
+		return
+	}
+	var in mailBatchReq
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	ids := make([]string, 0, len(in.IDs))
+	seen := make(map[string]bool, len(in.IDs))
+	for _, raw := range in.IDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || len(id) > 128 || strings.ContainsAny(id, " \t\r\n") {
+			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "邮件标识不合法")
+			return
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "请至少选择一封邮件")
+		return
+	}
+	if len(ids) > 200 {
+		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "单次最多处理两百封邮件")
+		return
+	}
+	patch := map[string]any{}
+	destroy := false
+	switch in.Action {
+	case "mark_read":
+		patch["keywords/$seen"] = true
+	case "mark_unread":
+		patch["keywords/$seen"] = nil
+	case "flag":
+		patch["keywords/$flagged"] = true
+	case "unflag":
+		patch["keywords/$flagged"] = nil
+	case "trash":
+		boxes, err := svc.Mailboxes(r.Context())
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		if trash := resolveMailbox(boxes, "trash"); trash != nil {
+			patch["mailboxIds"] = map[string]any{trash.ID: true}
+			patch["keywords/$seen"] = true
+		} else {
+			destroy = true
+		}
+	default:
+		writeErr(w, http.StatusBadRequest, "UNSUPPORTED_ACTION", "不支持的批量动作")
+		return
+	}
+	var err error
+	if destroy {
+		err = svc.DestroyEmails(r.Context(), ids)
+	} else {
+		err = svc.BatchUpdate(r.Context(), ids, patch)
+	}
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(ids), "action": in.Action})
+}
+
 type mailSendReq struct {
 	To      []string `json:"to"`
 	Cc      []string `json:"cc"`

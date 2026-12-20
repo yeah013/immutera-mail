@@ -31,6 +31,8 @@ const state = {
   selected: null,
   detail: null,
   loading: false,
+  picking: false,
+  picked: new Set(),
 };
 
 const ROLE_LABEL = {
@@ -139,8 +141,10 @@ export async function renderMail(root, ctx) {
           <div class="ml-search">${ICON.search}
             <input id="m-search" type="search" placeholder="搜索发件人、主题或正文" value="${esc(state.query)}" spellcheck="false">
           </div>
+          <button class="btn tiny" id="m-pick" title="批量选择">选择</button>
           <button class="btn tiny" id="m-refresh" title="刷新">${ICON.refresh}</button>
         </div>
+        <div class="ml-batch" id="ml-batch" hidden></div>
         <div class="ml-scroll" id="ml-list"></div>
         <div class="ml-foot" id="ml-count"></div>
       </section>
@@ -149,6 +153,9 @@ export async function renderMail(root, ctx) {
 
   root.querySelector('#m-compose').addEventListener('click', () => openCompose(root, ctx, {}));
   root.querySelector('#m-refresh').addEventListener('click', () => refresh(root, ctx));
+  root.querySelector('#m-pick').addEventListener('click', () => {
+    setPicking(root, ctx, !state.picking);
+  });
 
   const search = root.querySelector('#m-search');
   let timer = 0;
@@ -231,6 +238,8 @@ async function loadList(root, ctx) {
   if (!listEl) return;
   listEl.innerHTML = `<div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div>`;
   state.loading = true;
+  state.picking = false;
+  state.picked.clear();
   let data;
   try {
     const p = new URLSearchParams({ mailbox: state.mailbox, limit: '50' });
@@ -244,25 +253,39 @@ async function loadList(root, ctx) {
       listEl.innerHTML = `<div class="ml-empty"><b>邮件列表读取失败</b><span>${esc(e.message)}</span></div>`;
     }
     if (countEl) countEl.textContent = '';
+    syncPickUI(root, ctx);
     return;
   }
   state.loading = false;
   state.messages = data.items || [];
   state.total = data.total || 0;
+  syncPickUI(root, ctx);
+  renderList(root, ctx);
+}
 
+// renderList 只根据内存中的 state.messages 渲染列表、空态、批量栏与"加载更多"，不发起请求。
+function renderList(root, ctx) {
+  const listEl = root.querySelector('#ml-list');
+  const countEl = root.querySelector('#ml-count');
+  if (!listEl) return;
   if (!state.messages.length) {
     listEl.innerHTML = state.query
       ? `<div class="ml-empty"><b>没有匹配的邮件</b><span>试试更短的关键词，或清空搜索</span></div>`
       : `<div class="ml-empty"><b>这里还没有邮件</b><span>收到的新邮件会出现在这里</span></div>`;
   } else {
-    listEl.innerHTML = state.messages.map((m) => {
+    const rows = state.messages.map((m) => {
       const unread = m.unread ? ' unread' : '';
       const sel = m.id === state.selected ? ' selected' : '';
+      const picked = state.picking && state.picked.has(m.id) ? ' picked' : '';
       const who = fromLabel(m);
       const subject = m.subject || '（无主题）';
       const att = m.has_attachment ? `<span class="ml-att">${ICON.paperclip}</span>` : '';
       const star = m.flagged ? `<span class="ml-star on">${ICON.starOn}</span>` : '';
-      return `<button class="ml-item${unread}${sel}" data-id="${esc(m.id)}">
+      const chk = state.picking
+        ? `<input type="checkbox" class="ml-chk" ${state.picked.has(m.id) ? 'checked' : ''} aria-label="选择该邮件">`
+        : '';
+      return `<div class="ml-item${unread}${sel}${picked}" role="button" tabindex="0" data-id="${esc(m.id)}">
+        ${chk}
         <span class="ml-av" style="background:${toneOf(who)}">${esc(initialOf(who))}</span>
         <span class="ml-main">
           <span class="ml-row1"><b class="ml-from">${esc(who)}</b><time>${esc(fmtListTime(m.received_at))}</time></span>
@@ -270,16 +293,114 @@ async function loadList(root, ctx) {
           <span class="ml-prev">${esc(m.preview || '')}</span>
         </span>
         <span class="ml-marks">${star}${att}${m.unread ? '<i class="ml-dot"></i>' : ''}</span>
-      </button>`;
+      </div>`;
     }).join('');
+    const more = state.messages.length < state.total
+      ? `<div class="ml-more-wrap"><button class="btn tiny" id="ml-more">加载更多（还剩 ${state.total - state.messages.length} 封）</button></div>`
+      : '';
+    listEl.innerHTML = rows + more;
     listEl.querySelectorAll('.ml-item').forEach((el) => {
-      el.addEventListener('click', () => openMessage(root, ctx, el.dataset.id));
+      const id = el.dataset.id;
+      const activate = () => { if (state.picking) togglePick(root, ctx, id); else openMessage(root, ctx, id); };
+      el.addEventListener('click', (e) => {
+        if (state.picking && e.target.classList.contains('ml-chk')) return; // 交给 change 事件
+        activate();
+      });
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); }
+      });
     });
+    listEl.querySelectorAll('.ml-chk').forEach((box) => {
+      box.addEventListener('click', (e) => e.stopPropagation());
+      box.addEventListener('change', () => togglePick(root, ctx, box.closest('.ml-item').dataset.id));
+    });
+    const moreBtn = listEl.querySelector('#ml-more');
+    if (moreBtn) moreBtn.addEventListener('click', () => loadMore(root, ctx));
   }
   if (countEl) {
     countEl.textContent = state.query
-      ? `匹配 ${state.total} 封`
+      ? `匹配 ${state.total} 封${state.messages.length < state.total ? `，已显示前 ${state.messages.length} 封` : ''}`
       : `共 ${state.total} 封${state.messages.length < state.total ? `，已显示前 ${state.messages.length} 封` : ''}`;
+  }
+  syncPickUI(root, ctx);
+}
+
+// loadMore 按 position 续取下一页并追加到当前列表，不重排已显示的邮件。
+async function loadMore(root, ctx) {
+  const btn = root.querySelector('#ml-more');
+  if (btn) { btn.disabled = true; btn.textContent = '加载中…'; }
+  const p = new URLSearchParams({ mailbox: state.mailbox, limit: '50', position: String(state.messages.length) });
+  if (state.query) p.set('q', state.query);
+  let data;
+  try {
+    data = await ctx.api('/mail/messages?' + p.toString());
+  } catch (e) {
+    ctx.toast(e.message, 'err');
+    renderList(root, ctx);
+    return;
+  }
+  const seen = new Set(state.messages.map((m) => m.id));
+  for (const m of data.items || []) {
+    if (!seen.has(m.id)) { seen.add(m.id); state.messages.push(m); }
+  }
+  state.total = data.total || state.total;
+  renderList(root, ctx);
+}
+
+/* ---------------- 批量操作 ---------------- */
+function syncPickUI(root, ctx) {
+  const btn = root.querySelector('#m-pick');
+  if (btn) {
+    btn.textContent = state.picking ? '完成' : '选择';
+    btn.classList.toggle('on', state.picking);
+  }
+  const bar = root.querySelector('#ml-batch');
+  if (!bar) return;
+  if (!state.picking) { bar.hidden = true; bar.innerHTML = ''; return; }
+  bar.hidden = false;
+  const n = state.picked.size;
+  const allChecked = state.messages.length > 0 && state.messages.every((m) => state.picked.has(m.id));
+  bar.innerHTML = `
+    <label class="ml-batch-all"><input type="checkbox" id="ml-all" ${allChecked ? 'checked' : ''}>全选</label>
+    <span class="ml-batch-n">已选 ${n} 封</span>
+    <button class="btn tiny" data-act="mark_read" ${n ? '' : 'disabled'}>标为已读</button>
+    <button class="btn tiny" data-act="trash" ${n ? '' : 'disabled'}>删除</button>`;
+  bar.querySelector('#ml-all').addEventListener('change', (e) => {
+    if (e.target.checked) state.messages.forEach((m) => state.picked.add(m.id));
+    else state.picked.clear();
+    renderList(root, ctx);
+  });
+  bar.querySelectorAll('button[data-act]').forEach((b) => {
+    b.addEventListener('click', () => runBatch(root, ctx, b.dataset.act));
+  });
+}
+
+function setPicking(root, ctx, on) {
+  state.picking = on;
+  state.picked.clear();
+  renderList(root, ctx);
+}
+
+function togglePick(root, ctx, id) {
+  if (state.picked.has(id)) state.picked.delete(id);
+  else state.picked.add(id);
+  renderList(root, ctx);
+}
+
+async function runBatch(root, ctx, action) {
+  const ids = [...state.picked];
+  if (!ids.length) return;
+  if (action === 'trash' && !window.confirm(`确定删除选中的 ${ids.length} 封邮件？`)) return;
+  try {
+    const r = await ctx.api('/mail/batch', { method: 'POST', body: JSON.stringify({ ids, action }) });
+    ctx.toast(action === 'trash' ? `已删除 ${r.count} 封邮件` : `已将 ${r.count} 封邮件标为已读`);
+    if (action === 'trash' && state.selected && ids.includes(state.selected)) {
+      state.selected = null; state.detail = null;
+      renderReaderPlaceholder(root);
+    }
+    await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
+  } catch (e) {
+    ctx.toast(e.message, 'err');
   }
 }
 

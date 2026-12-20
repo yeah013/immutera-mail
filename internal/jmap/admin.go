@@ -38,7 +38,7 @@ func NewAdmin(base, accountID string) *Admin {
 		Base:      strings.TrimRight(base, "/"),
 		AccountID: accountID,
 		Using:     []string{"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"},
-		HTTP:      &http.Client{Timeout: 10 * time.Second},
+		HTTP:      newHTTPClient(10 * time.Second),
 	}
 }
 

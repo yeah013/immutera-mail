@@ -31,10 +31,25 @@ type Client struct {
 	HTTP *http.Client
 }
 
+// sharedTransport 在所有 JMAP 客户端之间复用连接池：引擎同源，长连接与 TLS 会话只建立一次。
+var sharedTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          100,
+	MaxIdleConnsPerHost:   16,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
+func newHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: sharedTransport}
+}
+
 func New(base string) *Client {
 	return &Client{
 		Base: base,
-		HTTP: &http.Client{Timeout: 6 * time.Second},
+		HTTP: newHTTPClient(6 * time.Second),
 	}
 }
 

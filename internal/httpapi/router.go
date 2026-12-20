@@ -33,6 +33,8 @@ type Server struct {
 	admin    *jmap.Admin
 	registry *store.Registry
 	creds    *vault.Vault
+	limiter  *loginLimiter
+	revoked  *revokeSet
 	secret   []byte
 	webDir   string
 }
@@ -48,10 +50,14 @@ func New(cfg config.Config, webDir string) *Server {
 		log.Println("[warn] IM_SECRET 未设置，本次启动随机生成；重启后所有会话失效")
 	}
 	creds := vault.New()
+	limiter := newLoginLimiter()
+	revoked := newRevokeSet()
 	go func() {
 		t := time.NewTicker(10 * time.Minute)
 		for range t.C {
 			creds.Sweep()
+			limiter.Sweep()
+			revoked.Sweep()
 		}
 	}()
 	return &Server{
@@ -60,6 +66,8 @@ func New(cfg config.Config, webDir string) *Server {
 		admin:    jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount),
 		registry: store.New(500),
 		creds:    creds,
+		limiter:  limiter,
+		revoked:  revoked,
 		secret:   secret,
 		webDir:   webDir,
 	}
@@ -95,6 +103,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PATCH /api/v1/mail/messages/{id}", s.authed(s.handleMailPatch))
 	mux.Handle("DELETE /api/v1/mail/messages/{id}", s.authed(s.handleMailDelete))
 	mux.Handle("POST /api/v1/mail/send", s.authed(s.handleMailSend))
+	mux.Handle("POST /api/v1/mail/batch", s.authed(s.handleMailBatch))
 	mux.Handle("GET /api/v1/mail/attachments/{blobId}", s.authed(s.handleMailAttachment))
 
 	// 引擎 JMAP 端点反代：前端只认网关一个源，避免 CORS 与混合内容
@@ -104,7 +113,7 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	mux.Handle("/", s.static())
-	return logRequests(securityHeaders(mux))
+	return logRequests(securityHeaders(sameOriginWrites(mux)))
 }
 
 // ---------- 健康与元信息 ----------
@@ -160,6 +169,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	keys := []string{"ip:" + clientIP(r), "addr:" + in.Address}
+	if left, blocked := s.limiter.Blocked(keys...); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(RetryAfterSeconds(left)))
+		writeErr(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", "登录尝试过于频繁，请稍后再试")
+		return
+	}
+
 	sess, err := s.engine.Authenticate(r.Context(), in.Address, in.Password)
 	if err != nil {
 		if errors.Is(err, jmap.ErrUnreachable) {
@@ -168,9 +184,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// 不区分"账号不存在"与"密码错误"，避免枚举账号
+		s.limiter.Fail(keys...)
 		writeErr(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "邮箱或密码不正确")
 		return
 	}
+	s.limiter.Reset(keys...)
 
 	// 登录成功：凭据暂存内存，供本次会话以用户身份调用引擎
 	s.creds.Put(in.Address, in.Password, 12*time.Hour)
@@ -193,8 +211,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		if addr, _, ok := s.verify(c.Value); ok {
+		if addr, exp, ok := s.verifyRaw(c.Value); ok {
 			s.creds.Delete(addr)
+			s.revoked.Revoke(c.Value, exp)
 		}
 	}
 	http.SetCookie(w, &http.Cookie{
@@ -222,14 +241,31 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) sign(address string, ttl time.Duration) string {
 	exp := time.Now().Add(ttl).Unix()
-	payload := address + "|" + strconv.FormatInt(exp, 10)
+	nonce := make([]byte, 9)
+	if _, err := rand.Read(nonce); err != nil {
+		panic("cannot init session nonce: " + err.Error())
+	}
+	payload := address + "|" + strconv.FormatInt(exp, 10) + "|" + base64.RawURLEncoding.EncodeToString(nonce)
 	mac := hmac.New(sha256.New, s.secret)
 	mac.Write([]byte(payload))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." +
 		base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// verify 在签名校验之外再查注销名单：退出登录后的旧票据在过期前一律拒绝。
 func (s *Server) verify(v string) (string, time.Time, bool) {
+	addr, exp, ok := s.verifyRaw(v)
+	if !ok {
+		return "", time.Time{}, false
+	}
+	if s.revoked != nil && !s.revoked.Allowed(v) {
+		return "", time.Time{}, false
+	}
+	return addr, exp, true
+}
+
+// verifyRaw 只校验签名与过期时间，不查注销名单（供退出登录时登记注销使用）。
+func (s *Server) verifyRaw(v string) (string, time.Time, bool) {
 	parts := strings.SplitN(v, ".", 2)
 	if len(parts) != 2 {
 		return "", time.Time{}, false
@@ -247,8 +283,8 @@ func (s *Server) verify(v string) (string, time.Time, bool) {
 	if !hmac.Equal(sig, mac.Sum(nil)) {
 		return "", time.Time{}, false
 	}
-	f := strings.SplitN(string(payload), "|", 2)
-	if len(f) != 2 {
+	f := strings.Split(string(payload), "|")
+	if len(f) < 2 {
 		return "", time.Time{}, false
 	}
 	exp, err := strconv.ParseInt(f[1], 10, 64)
@@ -313,6 +349,24 @@ func securityHeaders(next http.Handler) http.Handler {
 				"connect-src 'self'; font-src 'self'; frame-ancestors 'self'")
 		if r.TLS != nil {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sameOriginWrites 拒绝跨站发起的写请求：浏览器若带 Origin 头，其主机必须与本次请求的 Host 一致。
+func sameOriginWrites(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+		default:
+			if o := r.Header.Get("Origin"); o != "" {
+				u, err := url.Parse(o)
+				if err != nil || !strings.EqualFold(u.Host, r.Host) {
+					writeErr(w, http.StatusForbidden, "CROSS_ORIGIN", "不允许跨站写入请求")
+					return
+				}
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
