@@ -9,6 +9,8 @@ const ICON = {
   inbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.7 4H7.3a2 2 0 0 0-1.8 1.1Z"/></svg>',
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.2 3.9A2 2 0 0 0 7.5 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
   edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  menu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>',
+  back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>',
   search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>',
   star: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9Z"/></svg>',
@@ -167,6 +169,25 @@ function sanitizeHTML(html) {
   return doc.body.innerHTML;
 }
 
+/* ---------------- 移动端单栏切换 ---------------- */
+function setMobileReading(root, reading) {
+  const appEl = root.querySelector('.mail-app');
+  if (appEl) appEl.classList.toggle('reading', !!reading);
+  if (!reading) closeFolderDrawer(root);
+}
+
+function closeFolderDrawer(root) {
+  root.querySelector('.mb-pane')?.classList.remove('open');
+  const bd = root.querySelector('#mb-backdrop');
+  if (bd) bd.hidden = true;
+}
+
+function openFolderDrawer(root) {
+  root.querySelector('.mb-pane')?.classList.add('open');
+  const bd = root.querySelector('#mb-backdrop');
+  if (bd) bd.hidden = false;
+}
+
 /* ---------------- 入口 ---------------- */
 export async function renderMail(root, ctx) {
   root.innerHTML = `
@@ -185,8 +206,10 @@ export async function renderMail(root, ctx) {
         <div class="mb-list" id="mb-list"></div>
         <div class="mb-foot">邮件由网关会话代为收发</div>
       </aside>
+      <div class="mb-backdrop" id="mb-backdrop" hidden></div>
       <section class="ml-pane">
         <div class="ml-head">
+          <button class="btn tiny m-only" id="m-folders" aria-label="打开文件夹" title="文件夹">${ICON.menu}</button>
           <div class="ml-search">${ICON.search}
             <input id="m-search" type="search" placeholder="搜索发件人、主题或正文" value="${esc(state.query)}" spellcheck="false">
           </div>
@@ -201,15 +224,20 @@ export async function renderMail(root, ctx) {
       <section class="mr-pane" id="mr-pane"></section>
     </div>`;
 
+  root.querySelector('#m-folders')?.addEventListener('click', () => openFolderDrawer(root));
+  root.querySelector('#mb-backdrop')?.addEventListener('click', () => closeFolderDrawer(root));
   root.querySelector('#m-compose').addEventListener('click', () => {
+    closeFolderDrawer(root);
     if (!canCompose()) { ctx.toast(state.sharedRole === 'reply' ? '当前为可回复权限，请在邮件工具栏中回复或转发' : '当前共享邮箱为只读权限，不能写信', 'warn'); return; }
     openCompose(root, ctx, {});
   });
   root.querySelector('#m-filters').addEventListener('click', () => {
+    closeFolderDrawer(root);
     if (state.shared) { ctx.toast('请切换到个人邮箱后配置过滤规则（共享邮箱暂不支持）', 'warn'); return; }
     openFiltersModal(root, ctx);
   });
   root.querySelector('#m-vacation').addEventListener('click', () => {
+    closeFolderDrawer(root);
     if (state.shared) { ctx.toast('请切换到个人邮箱后配置休假回复（共享邮箱暂不支持）', 'warn'); return; }
     openVacationModal(root, ctx);
   });
@@ -252,6 +280,11 @@ export async function renderMail(root, ctx) {
   if (rawPreset) {
     sessionStorage.removeItem('im_compose_preset');
     try { openCompose(root, ctx, JSON.parse(rawPreset)); } catch { /* 忽略损坏的预填数据 */ }
+  }
+  // PWA 快捷方式 /?compose=1：登录后直接打开写信抽屉
+  if (new URLSearchParams(location.search).get('compose') === '1') {
+    try { history.replaceState(null, '', location.pathname + location.hash); } catch { /* ignore */ }
+    if (canCompose()) openCompose(root, ctx, {});
   }
 }
 
@@ -412,12 +445,14 @@ function renderFolders(root, ctx) {
   box.querySelectorAll('.mb-item').forEach((el) => {
     el.addEventListener('click', () => {
       const key = el.dataset.box;
+      closeFolderDrawer(root);
       if (key === state.mailbox) return;
       state.mailbox = key;
       sessionStorage.setItem('im_mailbox', key);
       state.selected = null; state.detail = null;
       renderFolders(root, ctx);
       renderReaderPlaceholder(root);
+      setMobileReading(root, false);
       loadList(root, ctx);
     });
   });
@@ -632,6 +667,7 @@ function markSelected(root, id) {
 async function openMessage(root, ctx, id, { quiet = false } = {}) {
   state.selected = id;
   markSelected(root, id);
+  setMobileReading(root, true);
   if (!quiet) renderReaderLoading(root);
   let d;
   try {
@@ -724,6 +760,7 @@ function renderReader(root, ctx, d, thread = []) {
   pane.innerHTML = `
     <div class="mr-toolbar">
       <div class="mr-actions">
+        <button class="btn tiny m-only mr-back" id="mr-back">${ICON.back}<span>返回</span></button>
         ${canReply ? `<button class="btn tiny" id="mr-reply">${ICON.reply}<span>回复</span></button>
         <button class="btn tiny" id="mr-forward">${ICON.forward}<span>转发</span></button>` : ''}
         ${d.draft && canEdit ? `<button class="btn tiny" id="mr-edit">${ICON.edit}<span>继续编辑</span></button>` : ''}
@@ -759,6 +796,12 @@ function renderReader(root, ctx, d, thread = []) {
     btn.addEventListener('click', () => {
       if (btn.dataset.id !== d.id) openMessage(root, ctx, btn.dataset.id);
     });
+  });
+  pane.querySelector('#mr-back')?.addEventListener('click', () => {
+    state.selected = null; state.detail = null;
+    markSelected(root, '');
+    renderReaderPlaceholder(root);
+    setMobileReading(root, false);
   });
   pane.querySelector('#mr-reply')?.addEventListener('click', () => openCompose(root, ctx, {
     to: from.email || '',
@@ -810,6 +853,7 @@ function renderReader(root, ctx, d, thread = []) {
       await loadList(root, ctx);
       state.selected = null; state.detail = null;
       renderReaderPlaceholder(root);
+      setMobileReading(root, false);
     } catch (e) { ctx.toast(e.message, 'bad'); }
   });
   pane.querySelector('#mr-delete')?.addEventListener('click', async () => {
@@ -820,6 +864,7 @@ function renderReader(root, ctx, d, thread = []) {
       if (state.mailbox !== 'trash') await loadList(root, ctx);
       state.selected = null; state.detail = null;
       renderReaderPlaceholder(root);
+      setMobileReading(root, false);
     } catch (e) { ctx.toast(e.message, 'bad'); }
   });
 }
@@ -920,7 +965,7 @@ function openCompose(root, ctx, preset = {}) {
           <textarea id="c-text" spellcheck="false" placeholder="写点什么…">${esc(preset.text || preset.quote || '')}</textarea>
           <div class="compose-sig-hint" id="c-sig-hint" hidden></div>
         </div>
-        <div class="cf"><label>发送时机</label>
+        <div class="cf compose-when"><label>发送时机</label>
           <div class="compose-sched">
             <select id="c-undo" class="c-select" title="发送后延迟发出，可撤回拦截">
               <option value="0">发送后立即发出（不可撤回）</option>
@@ -1296,6 +1341,7 @@ function closeCompose() {
 /* 导出给路由层用于清理 */
 export function teardownMail() {
   closeCompose();
+  document.querySelectorAll('.p7-modal-mask').forEach((x) => x.remove());
   state.selected = null;
   state.detail = null;
   state.messages = [];

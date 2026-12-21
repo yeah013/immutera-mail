@@ -41,6 +41,7 @@ type Server struct {
 	cloud    cloudstore.Store
 	cloudMax int64
 	cloudTTL time.Duration
+	push     *pushService
 }
 
 // New 构造 Server；webDir 为白标前端目录。
@@ -104,8 +105,10 @@ func New(cfg config.Config, webDir string) *Server {
 		cloud:    cloud,
 		cloudMax: cloudMax,
 		cloudTTL: cloudTTL,
+		push:     newPushService(cfg),
 	}
 	srv.startWebhookPoller()
+	srv.startPushPoller()
 	return srv
 }
 
@@ -234,6 +237,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /api/v1/webhooks/{id}", s.authedAdmin(s.handleWebhookUpdate))
 	mux.Handle("DELETE /api/v1/webhooks/{id}", s.authedAdmin(s.handleWebhookDelete))
 	mux.Handle("POST /api/v1/webhooks/{id}/test", s.authedAdmin(s.handleWebhookTest))
+	// 第 8 期：移动端 PWA 新邮件 Web Push
+	mux.Handle("GET /api/v1/push/config", s.authed(s.handlePushConfig))
+	mux.Handle("POST /api/v1/push/subscribe", s.authed(s.handlePushSubscribe))
+	mux.Handle("POST /api/v1/push/unsubscribe", s.authed(s.handlePushUnsubscribe))
+	mux.Handle("POST /api/v1/push/test", s.authed(s.handlePushTest))
 
 	// 通讯录与日历：走引擎 JMAP Contacts / Calendars，与 CardDAV / CalDAV 数据一致
 	mux.Handle("GET /api/v1/contacts", s.authed(s.handleContactList))
@@ -476,12 +484,24 @@ func (s *Server) static() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := filepath.Join(s.webDir, filepath.Clean(r.URL.Path))
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			if !s.cfg.DevMode {
-				// 资源带版本查询串时长期缓存；其余交给协商缓存
-				if r.URL.RawQuery != "" {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				} else {
-					w.Header().Set("Cache-Control", "no-cache")
+			base := filepath.Base(p)
+			switch base {
+			case "sw.js":
+				// Service Worker 必须每次检查更新，且允许控制站点根作用域
+				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+				w.Header().Set("Service-Worker-Allowed", "/")
+			case "manifest.webmanifest":
+				w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache")
+			default:
+				if !s.cfg.DevMode {
+					// 资源带版本查询串时长期缓存；其余交给协商缓存
+					if r.URL.RawQuery != "" {
+						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					} else {
+						w.Header().Set("Cache-Control", "no-cache")
+					}
 				}
 			}
 			fs.ServeHTTP(w, r)
@@ -503,7 +523,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "same-origin")
 		h.Set("Content-Security-Policy",
 			"default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
-				"connect-src 'self'; font-src 'self'; frame-ancestors 'self'")
+				"connect-src 'self'; font-src 'self'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'self'")
 		if r.TLS != nil {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}

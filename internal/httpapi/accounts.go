@@ -544,6 +544,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 	s.registry.RemoveSharedMember(addr)
+	s.registry.DeletePushForAddress(addr)
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "account.delete", Target: addr, Result: "ok",
 	})

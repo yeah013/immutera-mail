@@ -37,31 +37,45 @@ type Config struct {
 	S3AccessKey  string
 	S3SecretKey  string
 	S3PathStyle  bool
+	// 第 8 期：PWA Web Push（VAPID）。Public/Private 为空时自动生成并持久化到 VAPIDKeyFile。
+	VAPIDPublicKey  string
+	VAPIDPrivateKey string
+	VAPIDSubject    string
+	VAPIDKeyFile    string
+	PushPollSeconds int
+	// PushAllowInsecure 仅用于本机冒烟测试：允许 http://127.0.0.1 测试推送端点。生产默认关闭。
+	PushAllowInsecure bool
 }
 
 func Load() Config {
 	return Config{
-		Listen:        env("IM_LISTEN", ":8443"),
-		EngineURL:     strings.TrimRight(env("IM_ENGINE_URL", ""), "/"),
-		Brand:         env("IM_BRAND", "immutera"),
-		Version:       env("IM_VERSION", "0.6.0-m2"),
-		Secret:        env("IM_SECRET", ""),
-		EngineAccount: env("IM_ENGINE_ACCOUNT", ""),
-		EngineUser:    env("IM_ENGINE_USER", ""),
-		EnginePass:    env("IM_ENGINE_PASS", ""),
-		StateFile:     env("IM_STATE_FILE", ""),
-		DevMode:       env("IM_DEV", "") == "1",
-		CloudDir:      env("IM_CLOUD_DIR", ""),
-		CloudMaxBytes: int64(envInt("IM_CLOUD_MAX_BYTES", 2<<30)),
-		CloudTTLHours: envInt("IM_CLOUD_TTL_HOURS", 168),
-		PublicURL:     strings.TrimRight(env("IM_PUBLIC_URL", ""), "/"),
-		CloudBackend:  strings.ToLower(env("IM_CLOUD_BACKEND", "local")),
-		S3Endpoint:    strings.TrimRight(env("IM_S3_ENDPOINT", ""), "/"),
-		S3Region:      env("IM_S3_REGION", "us-east-1"),
-		S3Bucket:      env("IM_S3_BUCKET", ""),
-		S3AccessKey:   env("IM_S3_ACCESS_KEY", ""),
-		S3SecretKey:   env("IM_S3_SECRET_KEY", ""),
-		S3PathStyle:   env("IM_S3_PATH_STYLE", "1") != "0",
+		Listen:            env("IM_LISTEN", ":8443"),
+		EngineURL:         strings.TrimRight(env("IM_ENGINE_URL", ""), "/"),
+		Brand:             env("IM_BRAND", "immutera"),
+		Version:           env("IM_VERSION", "0.6.0-m2"),
+		Secret:            env("IM_SECRET", ""),
+		EngineAccount:     env("IM_ENGINE_ACCOUNT", ""),
+		EngineUser:        env("IM_ENGINE_USER", ""),
+		EnginePass:        env("IM_ENGINE_PASS", ""),
+		StateFile:         env("IM_STATE_FILE", ""),
+		DevMode:           env("IM_DEV", "") == "1",
+		CloudDir:          env("IM_CLOUD_DIR", ""),
+		CloudMaxBytes:     int64(envInt("IM_CLOUD_MAX_BYTES", 2<<30)),
+		CloudTTLHours:     envInt("IM_CLOUD_TTL_HOURS", 168),
+		PublicURL:         strings.TrimRight(env("IM_PUBLIC_URL", ""), "/"),
+		CloudBackend:      strings.ToLower(env("IM_CLOUD_BACKEND", "local")),
+		S3Endpoint:        strings.TrimRight(env("IM_S3_ENDPOINT", ""), "/"),
+		S3Region:          env("IM_S3_REGION", "us-east-1"),
+		S3Bucket:          env("IM_S3_BUCKET", ""),
+		S3AccessKey:       env("IM_S3_ACCESS_KEY", ""),
+		S3SecretKey:       env("IM_S3_SECRET_KEY", ""),
+		S3PathStyle:       env("IM_S3_PATH_STYLE", "1") != "0",
+		VAPIDPublicKey:    strings.TrimSpace(env("IM_VAPID_PUBLIC_KEY", "")),
+		VAPIDPrivateKey:   strings.TrimSpace(env("IM_VAPID_PRIVATE_KEY", "")),
+		VAPIDSubject:      strings.TrimSpace(env("IM_VAPID_SUBJECT", "mailto:noreply@ysdv.cn")),
+		VAPIDKeyFile:      strings.TrimSpace(env("IM_VAPID_KEY_FILE", "")),
+		PushPollSeconds:   envInt("IM_PUSH_POLL_SECONDS", 8),
+		PushAllowInsecure: env("IM_PUSH_ALLOW_INSECURE", "") == "1",
 	}
 }
 

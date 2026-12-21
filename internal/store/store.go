@@ -197,6 +197,31 @@ type Webhook struct {
 	UpdatedAt     time.Time         `json:"updated_at"`
 }
 
+// PushSubscription 是 PWA Web Push 的一台设备订阅；Endpoint 与密钥由浏览器 PushManager 生成。
+type PushSubscription struct {
+	ID         string    `json:"id"`
+	Address    string    `json:"address"`
+	Endpoint   string    `json:"endpoint"`
+	P256dh     string    `json:"p256dh"`
+	Auth       string    `json:"auth"`
+	UserAgent  string    `json:"user_agent,omitempty"`
+	DeviceName string    `json:"device_name,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// PushAccount 是开启新邮件推送的账号状态：Secret 为加密后的邮箱密码（后台轮询用），
+// LastSeenAt 是已通知过的最新邮件时间游标，避免补推历史邮件。
+type PushAccount struct {
+	Address    string    `json:"address"`
+	Secret     string    `json:"secret,omitempty"`
+	LastSeenAt time.Time `json:"last_seen_at,omitempty"`
+	LastPollAt time.Time `json:"last_poll_at,omitempty"`
+	LastResult string    `json:"last_result,omitempty"`
+	LastPushAt time.Time `json:"last_push_at,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at,omitempty"`
+}
+
 // Audit 是一条操作留痕，用于界面展示与事后追责。
 type Audit struct {
 	At     time.Time `json:"at"`
@@ -232,23 +257,27 @@ type Registry struct {
 	sieveRules      map[string][]SieveRule // address -> rules
 	vacations       map[string]VacationConfig
 	webhooks        map[string]*Webhook
+	pushSubs        map[string]*PushSubscription
+	pushAccounts    map[string]PushAccount
 }
 
 type persistedState struct {
-	Domains          []Domain                  `json:"domains"`
-	Accounts         []Account                 `json:"accounts"`
-	Audit            []Audit                   `json:"audit"`
-	RevokedBefore    map[string]int64          `json:"session_revoked_before,omitempty"`
-	SendCounts       map[string]sendCounter    `json:"send_counts,omitempty"`
-	SharedMailboxes  []SharedMailbox           `json:"shared_mailboxes,omitempty"`
-	Departments      []Department              `json:"departments,omitempty"`
-	DirectorySync    DirectorySync             `json:"directory_sync,omitempty"`
-	CloudAttachments []CloudAttachment         `json:"cloud_attachments,omitempty"`
-	Templates        []MailTemplate            `json:"templates,omitempty"`
-	Signature        SignatureConfig           `json:"signature,omitempty"`
-	SieveRules       map[string][]SieveRule    `json:"sieve_rules,omitempty"`
-	Vacations        map[string]VacationConfig `json:"vacations,omitempty"`
-	Webhooks         []Webhook                 `json:"webhooks,omitempty"`
+	Domains           []Domain                  `json:"domains"`
+	Accounts          []Account                 `json:"accounts"`
+	Audit             []Audit                   `json:"audit"`
+	RevokedBefore     map[string]int64          `json:"session_revoked_before,omitempty"`
+	SendCounts        map[string]sendCounter    `json:"send_counts,omitempty"`
+	SharedMailboxes   []SharedMailbox           `json:"shared_mailboxes,omitempty"`
+	Departments       []Department              `json:"departments,omitempty"`
+	DirectorySync     DirectorySync             `json:"directory_sync,omitempty"`
+	CloudAttachments  []CloudAttachment         `json:"cloud_attachments,omitempty"`
+	Templates         []MailTemplate            `json:"templates,omitempty"`
+	Signature         SignatureConfig           `json:"signature,omitempty"`
+	SieveRules        map[string][]SieveRule    `json:"sieve_rules,omitempty"`
+	Vacations         map[string]VacationConfig `json:"vacations,omitempty"`
+	Webhooks          []Webhook                 `json:"webhooks,omitempty"`
+	PushSubscriptions []PushSubscription        `json:"push_subscriptions,omitempty"`
+	PushAccounts      []PushAccount             `json:"push_accounts,omitempty"`
 }
 
 // New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
@@ -269,6 +298,8 @@ func New(auditMax int, statePath ...string) *Registry {
 		sieveRules:      make(map[string][]SieveRule),
 		vacations:       make(map[string]VacationConfig),
 		webhooks:        make(map[string]*Webhook),
+		pushSubs:        make(map[string]*PushSubscription),
+		pushAccounts:    make(map[string]PushAccount),
 	}
 	if len(statePath) > 0 {
 		r.path = strings.TrimSpace(statePath[0])
@@ -371,6 +402,21 @@ func (r *Registry) load() {
 		}
 		r.webhooks[w.ID] = &w
 	}
+	for i := range st.PushSubscriptions {
+		ps := st.PushSubscriptions[i]
+		if ps.ID == "" || ps.Address == "" {
+			continue
+		}
+		ps.Address = strings.ToLower(strings.TrimSpace(ps.Address))
+		r.pushSubs[ps.ID] = &ps
+	}
+	for _, pa := range st.PushAccounts {
+		pa.Address = strings.ToLower(strings.TrimSpace(pa.Address))
+		if pa.Address == "" {
+			continue
+		}
+		r.pushAccounts[pa.Address] = pa
+	}
 }
 
 // saveLocked 原子写入状态文件；调用方必须已持有写锁。
@@ -379,20 +425,22 @@ func (r *Registry) saveLocked() {
 		return
 	}
 	st := persistedState{
-		Domains:          make([]Domain, 0, len(r.domains)),
-		Accounts:         make([]Account, 0, len(r.accounts)),
-		Audit:            r.audit,
-		RevokedBefore:    r.revokedBefore,
-		SendCounts:       r.sendCounts,
-		SharedMailboxes:  make([]SharedMailbox, 0, len(r.sharedMailboxes)),
-		Departments:      make([]Department, 0, len(r.departments)),
-		DirectorySync:    r.directory,
-		CloudAttachments: make([]CloudAttachment, 0, len(r.cloud)),
-		Templates:        make([]MailTemplate, 0, len(r.templates)),
-		Signature:        r.signature,
-		SieveRules:       r.sieveRules,
-		Vacations:        r.vacations,
-		Webhooks:         make([]Webhook, 0, len(r.webhooks)),
+		Domains:           make([]Domain, 0, len(r.domains)),
+		Accounts:          make([]Account, 0, len(r.accounts)),
+		Audit:             r.audit,
+		RevokedBefore:     r.revokedBefore,
+		SendCounts:        r.sendCounts,
+		SharedMailboxes:   make([]SharedMailbox, 0, len(r.sharedMailboxes)),
+		Departments:       make([]Department, 0, len(r.departments)),
+		DirectorySync:     r.directory,
+		CloudAttachments:  make([]CloudAttachment, 0, len(r.cloud)),
+		Templates:         make([]MailTemplate, 0, len(r.templates)),
+		Signature:         r.signature,
+		SieveRules:        r.sieveRules,
+		Vacations:         r.vacations,
+		Webhooks:          make([]Webhook, 0, len(r.webhooks)),
+		PushSubscriptions: make([]PushSubscription, 0, len(r.pushSubs)),
+		PushAccounts:      make([]PushAccount, 0, len(r.pushAccounts)),
 	}
 	for _, d := range r.domains {
 		st.Domains = append(st.Domains, *d)
@@ -415,6 +463,12 @@ func (r *Registry) saveLocked() {
 	for _, w := range r.webhooks {
 		st.Webhooks = append(st.Webhooks, *w)
 	}
+	for _, ps := range r.pushSubs {
+		st.PushSubscriptions = append(st.PushSubscriptions, *ps)
+	}
+	for _, pa := range r.pushAccounts {
+		st.PushAccounts = append(st.PushAccounts, pa)
+	}
 	sort.Slice(st.Domains, func(i, j int) bool { return st.Domains[i].Name < st.Domains[j].Name })
 	sort.Slice(st.Accounts, func(i, j int) bool { return st.Accounts[i].Address < st.Accounts[j].Address })
 	sort.Slice(st.SharedMailboxes, func(i, j int) bool { return st.SharedMailboxes[i].Address < st.SharedMailboxes[j].Address })
@@ -422,6 +476,8 @@ func (r *Registry) saveLocked() {
 	sort.Slice(st.CloudAttachments, func(i, j int) bool { return st.CloudAttachments[i].ID < st.CloudAttachments[j].ID })
 	sort.Slice(st.Templates, func(i, j int) bool { return st.Templates[i].ID < st.Templates[j].ID })
 	sort.Slice(st.Webhooks, func(i, j int) bool { return st.Webhooks[i].ID < st.Webhooks[j].ID })
+	sort.Slice(st.PushSubscriptions, func(i, j int) bool { return st.PushSubscriptions[i].ID < st.PushSubscriptions[j].ID })
+	sort.Slice(st.PushAccounts, func(i, j int) bool { return st.PushAccounts[i].Address < st.PushAccounts[j].Address })
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		log.Printf("[store] 序列化状态失败: %v", err)
@@ -1260,6 +1316,189 @@ func (r *Registry) MutateWebhook(id string, fn func(*Webhook)) bool {
 	if len(w.Deliveries) > 30 {
 		w.Deliveries = w.Deliveries[len(w.Deliveries)-30:]
 	}
+	r.saveLocked()
+	return true
+}
+
+// ---------- PWA Web Push 订阅 ----------
+
+// ErrPushLimit 表示单账号订阅设备数达到上限。
+var ErrPushLimit = errors.New("推送设备数达到上限")
+
+// UpsertPushSubscription 新增或更新一台设备的推送订阅；新设备超过 maxPerAddress 时返回 ErrPushLimit。
+func (r *Registry) UpsertPushSubscription(in PushSubscription, maxPerAddress int) (PushSubscription, int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	in.ID = strings.TrimSpace(in.ID)
+	in.Address = strings.ToLower(strings.TrimSpace(in.Address))
+	in.Endpoint = strings.TrimSpace(in.Endpoint)
+	in.P256dh = strings.TrimSpace(in.P256dh)
+	in.Auth = strings.TrimSpace(in.Auth)
+	if in.ID == "" || in.Address == "" || in.Endpoint == "" {
+		return PushSubscription{}, 0, ErrNotFound
+	}
+	now := time.Now().UTC()
+	if cur, ok := r.pushSubs[in.ID]; ok {
+		// 同一 endpoint 不允许改挂到其他账号；同账号重新订阅时保留创建时间
+		if cur.Address != in.Address {
+			return PushSubscription{}, 0, ErrExists
+		}
+		cur.Endpoint, cur.P256dh, cur.Auth = in.Endpoint, in.P256dh, in.Auth
+		if in.UserAgent != "" {
+			cur.UserAgent = in.UserAgent
+		}
+		if in.DeviceName != "" {
+			cur.DeviceName = in.DeviceName
+		}
+		cur.UpdatedAt = now
+	} else {
+		count := 0
+		for _, ps := range r.pushSubs {
+			if ps.Address == in.Address {
+				count++
+			}
+		}
+		if maxPerAddress > 0 && count >= maxPerAddress {
+			return PushSubscription{}, count, ErrPushLimit
+		}
+		if in.CreatedAt.IsZero() {
+			in.CreatedAt = now
+		}
+		in.UpdatedAt = now
+		cp := in
+		r.pushSubs[cp.ID] = &cp
+	}
+	count := r.pushCountLocked(in.Address)
+	r.saveLocked()
+	return *r.pushSubs[in.ID], count, nil
+}
+
+func (r *Registry) pushCountLocked(addr string) int {
+	n := 0
+	for _, ps := range r.pushSubs {
+		if ps.Address == addr {
+			n++
+		}
+	}
+	return n
+}
+
+// DeletePushSubscription 删除指定账号名下的一台设备订阅；删到零台时同时清理该账号的轮询凭据与游标。
+func (r *Registry) DeletePushSubscription(id, address string) (int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	addr := strings.ToLower(strings.TrimSpace(address))
+	ps, ok := r.pushSubs[id]
+	if !ok || (addr != "" && ps.Address != addr) {
+		return 0, false
+	}
+	owner := ps.Address
+	delete(r.pushSubs, id)
+	left := r.pushCountLocked(owner)
+	if left == 0 {
+		delete(r.pushAccounts, owner)
+	}
+	r.saveLocked()
+	return left, true
+}
+
+// ListPushSubscriptionsByAddress 返回某账号名下全部设备订阅。
+func (r *Registry) ListPushSubscriptionsByAddress(addr string) []PushSubscription {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	out := make([]PushSubscription, 0)
+	for _, ps := range r.pushSubs {
+		if ps.Address == addr {
+			out = append(out, *ps)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+// CountPushSubscriptions 返回某账号当前订阅设备数。
+func (r *Registry) CountPushSubscriptions(addr string) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.pushCountLocked(strings.ToLower(strings.TrimSpace(addr)))
+}
+
+// DeletePushForAddress 清理某账号的全部推送订阅与轮询状态（删除账号时调用）。
+func (r *Registry) DeletePushForAddress(addr string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	changed := false
+	for id, ps := range r.pushSubs {
+		if ps.Address == addr {
+			delete(r.pushSubs, id)
+			changed = true
+		}
+	}
+	if _, ok := r.pushAccounts[addr]; ok {
+		delete(r.pushAccounts, addr)
+		changed = true
+	}
+	if changed {
+		r.saveLocked()
+	}
+}
+
+// PutPushAccount 保存/更新账号的推送轮询凭据；首次创建或 resetCursor=true 时把游标设为当前时间，只推送之后的新邮件。
+func (r *Registry) PutPushAccount(addr, encSecret string, resetCursor bool) PushAccount {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	now := time.Now().UTC()
+	pa, ok := r.pushAccounts[addr]
+	if !ok {
+		pa = PushAccount{Address: addr, LastSeenAt: now}
+	}
+	if encSecret != "" {
+		pa.Secret = encSecret
+	}
+	if resetCursor || pa.LastSeenAt.IsZero() {
+		pa.LastSeenAt = now
+	}
+	pa.UpdatedAt = now
+	r.pushAccounts[addr] = pa
+	r.saveLocked()
+	return pa
+}
+
+// GetPushAccount 读取账号推送轮询状态。
+func (r *Registry) GetPushAccount(addr string) (PushAccount, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	pa, ok := r.pushAccounts[strings.ToLower(strings.TrimSpace(addr))]
+	return pa, ok
+}
+
+// ListPushAccounts 返回全部开启推送的账号，供后台轮询器遍历。
+func (r *Registry) ListPushAccounts() []PushAccount {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]PushAccount, 0, len(r.pushAccounts))
+	for _, pa := range r.pushAccounts {
+		out = append(out, pa)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
+	return out
+}
+
+// MutatePushAccount 在锁内更新账号轮询状态。
+func (r *Registry) MutatePushAccount(addr string, fn func(*PushAccount)) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	pa, ok := r.pushAccounts[addr]
+	if !ok {
+		return false
+	}
+	fn(&pa)
+	pa.UpdatedAt = time.Now().UTC()
+	r.pushAccounts[addr] = pa
 	r.saveLocked()
 	return true
 }

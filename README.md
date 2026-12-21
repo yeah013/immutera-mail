@@ -105,6 +105,16 @@ M2 的 Webmail 能力：
 - **新增接口**：`POST|GET /api/v1/cloud/attachments`、`DELETE /api/v1/cloud/attachments/{id}`、`GET|POST /c/{id}`（公开提取页）、`GET /api/v1/mail/templates`、`GET|POST /api/v1/templates`、`PUT|DELETE /api/v1/templates/{id}`、`GET /api/v1/mail/signature`、`GET|PUT /api/v1/signature`、`GET|PUT /api/v1/mail/filters`、`GET|PUT /api/v1/mail/vacation`、`GET /api/v1/mail/submissions/{id}`、`POST /api/v1/mail/submissions/{id}/cancel`、`GET|POST /api/v1/webhooks`、`PUT|DELETE /api/v1/webhooks/{id}`、`POST /api/v1/webhooks/{id}/test`；`POST /api/v1/mail/send` 新增 `cloud_attachments`、`undo_seconds`、`scheduled_at` 字段
 - **部署注意**：nginx 需提高 `client_max_body_size`（建议 `2g`）、关闭 `proxy_request_buffering` 并延长代理读写超时，以支持超大附件流式上传；网关环境变量新增 `IM_CLOUD_DIR`、`IM_CLOUD_MAX_BYTES`、`IM_CLOUD_TTL_HOURS`、`IM_PUBLIC_URL`，可选 `IM_CLOUD_BACKEND=s3` 与 `IM_S3_ENDPOINT/REGION/BUCKET/ACCESS_KEY/SECRET_KEY/PATH_STYLE`
 
+第 8 期能力（v1.3.0）：
+
+- **移动端 PWA（可安装）**：新增 `manifest.webmanifest`、`sw.js` 与一套 8 位 PNG 图标（192/512/maskable/apple-touch/badge），支持 Android Chrome / Edge 及 iOS 16.4+ Safari「添加到主屏幕」独立窗口运行；应用快捷方式支持直接打开写信（`/?compose=1`）
+- **离线应用外壳**：Service Worker 预缓存应用外壳静态资源（HTML/CSS/JS/图标），断网启动时展示离线提示页；**离线只缓存界面外壳，不缓存 `/api/`、`/jmap/`、`/scim/` 等接口响应，也不缓存任何邮件正文、附件或通讯录数据**
+- **新邮件 Web Push 通知**：网关内置 VAPID（ES256，标准库实现）与 RFC 8291 `aes128gcm` 加密推送，无需额外依赖；登录后可在「App 与通知」面板一键开启，支持多设备订阅（每账号最多 10 台）、发送测试通知与关闭；后台每 8 秒轮询已绑定账号的收件箱，只推送发件人与主题（不推送正文/预览），点击通知直达 Webmail；端点返回 404/410 时自动清理失效订阅
+- **VAPID 密钥持久化**：优先读取 `IM_VAPID_PUBLIC_KEY` / `IM_VAPID_PRIVATE_KEY`；未配置时自动生成并保存到 `<StateFile>.vapid.json`（权限 0600，也可用 `IM_VAPID_KEY_FILE` 指定），重启与多设备订阅保持一致
+- **移动端 Webmail 单栏体验**（≤760px）：底部导航（邮件/通讯录/日历/更多）、「更多」底部面板（全部功能入口、主题切换、App 与通知、退出）、文件夹抽屉、列表 → 阅读 → 返回的单栏切换、写信全屏适配安全区；桌面端布局保持不变
+- **新增接口**：`GET /api/v1/push/config`、`POST /api/v1/push/subscribe`、`POST /api/v1/push/unsubscribe`、`POST /api/v1/push/test`（均需登录）
+- **部署注意**：网关环境变量可选 `IM_VAPID_PUBLIC_KEY`、`IM_VAPID_PRIVATE_KEY`、`IM_VAPID_SUBJECT`（默认 `mailto:noreply@ysdv.cn`）、`IM_VAPID_KEY_FILE`、`IM_PUSH_POLL_SECONDS`（默认 8）；`IM_PUSH_ALLOW_INSECURE` 仅用于本机 `http://127.0.0.1` 冒烟测试，生产保持关闭。网关运行用户需可写状态目录以生成 VAPID 密钥文件；对外必须使用 HTTPS（Web Push 与 Service Worker 的硬性要求）。`sw.js` 由网关设置 `Cache-Control: no-cache` 与 `Service-Worker-Allowed: /`，`.webmanifest` 返回 `application/manifest+json`
+
 ## 3. 快速开始
 
 ```bash
@@ -153,7 +163,8 @@ internal/httpapi/     路由与处理器
 internal/jmap/        引擎会话探测、管理侧与用户侧 JMAP 客户端
 internal/vault/       会话凭据内存保管箱（不落盘、不写日志）
 internal/cloudstore/  第 7 期：超大附件私有存储（本地云盘 / S3-MinIO SigV4）
-web/                  白标前端（无构建步骤，原生 ESM）
+internal/httpapi/push.go  第 8 期：VAPID / Web Push 加密推送与新邮件轮询
+web/                  白标前端（无构建步骤，原生 ESM；第 8 期含 PWA manifest / Service Worker / 图标）
 docs/BRAND.md         品牌规范：命名、色板、字体、文案语气
 docs/ARCHITECTURE.md  组件、端口、数据流、故障域
 docs/MIGRATION.md     历史邮件与账号迁移指南

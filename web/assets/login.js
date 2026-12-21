@@ -5,10 +5,11 @@ import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
   renderTemplates, renderWebhooks,
-} from './admin.js';
-import { renderMail, teardownMail } from './mail.js';
-import { renderContacts } from './contacts.js';
-import { renderCalendar } from './calendar.js';
+} from './admin.js?v=1.3.0';
+import { renderMail, teardownMail } from './mail.js?v=1.3.0';
+import { renderContacts } from './contacts.js?v=1.3.0';
+import { renderCalendar } from './calendar.js?v=1.3.0';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.3.0';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -35,6 +36,7 @@ const ICON = {
   directory: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 12h7M4 17h7"/><path d="M17 9v9M14 15l3 3 3-3"/></svg>',
   template: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2.5"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
   webhook: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.8 15.8 7.2M8.2 13.2l7.6 3.6"/></svg>',
+  bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
 };
 
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="var(--brand)"/><rect x="13" y="19" width="38" height="26" rx="4" fill="none" stroke="var(--surface)" stroke-width="3.4"/><path d="M14.5 21.5 32 35l17.5-13.5" fill="none" stroke="var(--surface)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="47" cy="46" r="7" fill="var(--seal)"/></svg>`;
@@ -90,14 +92,36 @@ async function api(path, opts = {}) {
 }
 
 /* ---------------- 启动 ---------------- */
+initPWA();
 (async function boot() {
   try {
     const s = await api('/session');
     renderShell(s.address, s.is_admin);
-  } catch {
-    renderLogin();
+  } catch (err) {
+    // 网络不可达（离线）或服务端暂时异常时显示离线外壳，而不是误导为“未登录”
+    if (!err || !err.status || err.status >= 500) renderOffline(err);
+    else renderLogin();
   }
 })();
+
+// renderOffline：断网时 Service Worker 会回退缓存的应用外壳；这里提示离线并提供重试，
+// 不缓存任何邮件内容，恢复网络后自动重新加载。
+function renderOffline(err) {
+  app.innerHTML = `
+    <div class="offline-page">
+      <div class="card offline-card">
+        <div class="brand-mobile">${LOGO}<div class="brand-name">立言邮<small>IMMUTERA MAIL</small></div></div>
+        <div class="offline-icon">${ICON.globe}</div>
+        <h2>当前处于离线状态</h2>
+        <div class="sub">已从本机缓存打开应用外壳。邮件内容不会离线缓存在设备上，恢复网络后即可重新连接。</div>
+        <div class="offline-err">${esc(err && err.status ? err.message : '无法连接服务器，请检查网络后重试')}</div>
+        <button class="btn primary block" id="offline-retry" type="button">重新连接</button>
+        <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.3.0</span></div>
+      </div>
+    </div>`;
+  app.querySelector('#offline-retry').addEventListener('click', () => location.reload());
+  window.addEventListener('online', () => location.reload(), { once: true });
+}
 
 /* ---------------- 登录 ---------------- */
 function renderLogin() {
@@ -148,7 +172,7 @@ function renderLogin() {
             </div>
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.2.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.3.0</span></div>
         </div>
       </main>
     </div>`;
@@ -241,15 +265,26 @@ function currentView() {
   return VIEWS[raw] && (!VIEWS[raw].admin || shellState.isAdmin) ? raw : 'mail';
 }
 
+const MOBILE_PRIMARY = ['mail', 'contacts', 'calendar'];
+
+async function doLogout() {
+  const ctx = { api, toast };
+  // 共享设备退出前关闭本设备推送订阅，避免下一位使用者收到上一位的新邮件提醒
+  await logoutCleanup(ctx);
+  try { await fetch('/api/v1/session', { method: 'DELETE' }); } catch {}
+  renderLogin();
+}
+
 function renderShell(address, isAdmin = false) {
   document.title = `${address} · 立言邮`;
   shellState.address = address;
   shellState.isAdmin = !!isAdmin;
   const name = address.split('@')[0];
-  const items = Object.entries(VIEWS)
-    .filter(([, v]) => !v.admin || shellState.isAdmin)
-    .map(([key, v]) => `
+  const allowed = Object.entries(VIEWS).filter(([, v]) => !v.admin || shellState.isAdmin);
+  const items = allowed.map(([key, v]) => `
     <button class="nav-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`).join('');
+  const extraItems = allowed.filter(([key]) => !MOBILE_PRIMARY.includes(key)).map(([key, v]) => `
+    <button class="mob-more-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`).join('');
 
   app.innerHTML = `
     <div class="shell">
@@ -265,28 +300,89 @@ function renderShell(address, isAdmin = false) {
         </div>
       </nav>
       <div class="main">
+        <div class="net-banner" id="net-banner" hidden>当前网络已断开，恢复后将自动重新连接</div>
         <div class="topbar">
-          <h3 id="view-title">${VIEWS.mail.title}</h3>
+          <h3 id="view-title">${VIEWS[shellState.view]?.title || VIEWS.mail.title}</h3>
+          <button class="top-action" id="pwa-open" title="安装 App 与新邮件通知" aria-label="安装 App 与新邮件通知">${ICON.bell}<span>App 与通知</span></button>
           <span class="theme-pick" style="margin-left:auto"><span class="label">配色</span>${themeDots()}</span>
           <span class="chip" id="engine-chip" style="margin-left:0"><span class="dot"></span><span>检测中</span></span>
         </div>
         <div class="content" id="view"></div>
       </div>
+      <nav class="mob-nav" aria-label="移动端主导航">
+        <button class="mob-nav-item" data-view="mail">${ICON.mail}<span>邮件</span></button>
+        <button class="mob-nav-item" data-view="contacts">${ICON.contacts}<span>通讯录</span></button>
+        <button class="mob-nav-item" data-view="calendar">${ICON.calendar}<span>日历</span></button>
+        <button class="mob-nav-item" data-mob="more">${ICON.grid}<span>更多</span></button>
+      </nav>
+      <div class="mob-more-mask" id="mob-more-mask" hidden></div>
+      <section class="mob-more" id="mob-more" aria-label="更多功能" hidden>
+        <div class="mob-more-head">
+          <div class="who">
+            <span class="av">${esc(name.slice(0, 1).toUpperCase())}</span>
+            <div class="meta"><b>${esc(name)}</b><span>${esc(address)}</span></div>
+          </div>
+          <button class="mob-more-x" id="mob-more-x" aria-label="关闭">✕</button>
+        </div>
+        <div class="mob-more-scroll">
+          ${extraItems ? `<div class="mob-more-title">全部功能</div>
+          <div class="mob-more-grid">${extraItems}</div>` : ''}
+          <div class="mob-more-title">外观与设备</div>
+          <div class="mob-more-row"><span>配色主题</span>${themeDots()}</div>
+          <button class="btn block" id="mob-pwa-btn">${ICON.bell}<span>安装 App 与通知</span></button>
+          <button class="btn ghost block mob-logout" id="mob-logout">${ICON.logout}<span>退出登录</span></button>
+          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.3.0</span></div>
+        </div>
+      </section>
       <div class="toasts" id="toasts"></div>
     </div>`;
 
-  app.querySelectorAll('.nav-item[data-view]').forEach((b) => {
-    b.addEventListener('click', () => { location.hash = '#/' + b.dataset.view; });
+  const closeMore = () => {
+    const sheet = app.querySelector('#mob-more');
+    const mask = app.querySelector('#mob-more-mask');
+    if (sheet) sheet.hidden = true;
+    if (mask) mask.hidden = true;
+  };
+  const openMore = () => {
+    const sheet = app.querySelector('#mob-more');
+    const mask = app.querySelector('#mob-more-mask');
+    if (sheet) sheet.hidden = false;
+    if (mask) mask.hidden = false;
+  };
+  app.querySelectorAll('.nav-item[data-view], .mob-more-item[data-view]').forEach((b) => {
+    b.addEventListener('click', () => { closeMore(); location.hash = '#/' + b.dataset.view; });
   });
-  app.querySelector('#logout').addEventListener('click', async () => {
-    try { await fetch('/api/v1/session', { method: 'DELETE' }); } catch {}
-    renderLogin();
+  app.querySelectorAll('.mob-nav-item[data-view]').forEach((b) => {
+    b.addEventListener('click', () => { closeMore(); location.hash = '#/' + b.dataset.view; });
   });
+  app.querySelector('.mob-nav-item[data-mob="more"]').addEventListener('click', openMore);
+  app.querySelector('#mob-more-x').addEventListener('click', closeMore);
+  app.querySelector('#mob-more-mask').addEventListener('click', closeMore);
+  app.querySelector('#mob-pwa-btn').addEventListener('click', () => { closeMore(); openPWAPanel({ api, toast }); });
+  app.querySelector('#mob-logout').addEventListener('click', doLogout);
+  app.querySelector('#pwa-open').addEventListener('click', () => openPWAPanel({ api, toast }));
+  app.querySelector('#logout').addEventListener('click', doLogout);
+
+  const netBanner = app.querySelector('#net-banner');
+  const syncNet = () => { if (netBanner) netBanner.hidden = navigator.onLine; };
+  if (window._imNetSync) {
+    window.removeEventListener('online', window._imNetSync);
+    window.removeEventListener('offline', window._imNetSync);
+  }
+  window._imNetSync = syncNet;
+  window.addEventListener('online', syncNet);
+  window.addEventListener('offline', syncNet);
+  if (window._imNetOnline) window.removeEventListener('online', window._imNetOnline);
+  window._imNetOnline = () => { syncNet(); refreshChip(); toast('网络已恢复', 'ok'); };
+  window.addEventListener('online', window._imNetOnline);
+  syncNet();
 
   window.removeEventListener('hashchange', route);
   window.addEventListener('hashchange', route);
   route();
   refreshChip();
+  // 已授权过的设备在登录后静默同步推送订阅（例如密码修改后刷新服务端凭据）
+  syncPushSubscription({ api, toast }).catch(() => {});
 }
 
 function route() {
@@ -296,6 +392,11 @@ function route() {
   app.querySelectorAll('.nav-item[data-view]').forEach((b) => {
     b.classList.toggle('active', b.dataset.view === view);
   });
+  app.querySelectorAll('.mob-nav-item[data-view]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === view);
+  });
+  const moreBtn = app.querySelector('.mob-nav-item[data-mob="more"]');
+  if (moreBtn) moreBtn.classList.toggle('active', !MOBILE_PRIMARY.includes(view));
   const title = app.querySelector('#view-title');
   if (title) title.textContent = VIEWS[view].title;
 
