@@ -51,6 +51,7 @@ KEY="$HOME_DIR/.ssh/im_deploy_key"
 umask 077
 
 echo "[ci] preparing deploy key..."
+echo "[ci] key lens: 1=${#IM_DEPLOY_KEY_1} 2=${#IM_DEPLOY_KEY_2} 3=${#IM_DEPLOY_KEY_3} b64=${#IM_DEPLOY_KEY_B64}"
 if [ -n "${IM_DEPLOY_KEY_B64:-}" ]; then
   printf '%s' "$IM_DEPLOY_KEY_B64" | tr -d '\r\n ' | base64 -d > "$KEY"
 elif [ -n "${IM_DEPLOY_KEY_1:-}" ]; then

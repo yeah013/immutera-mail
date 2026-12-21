@@ -30,7 +30,7 @@ stages:
           - printf '%s' "$VERSION" > dist/release/VERSION
           - tar -czf dist/release.tgz -C dist/release .
           - ls -lh dist/release.tgz
-          - 'IM_DEPLOY_KEY_1="${{IM_DEPLOY_KEY_1}}" IM_DEPLOY_KEY_2="${{IM_DEPLOY_KEY_2}}" IM_DEPLOY_KEY_3="${{IM_DEPLOY_KEY_3}}" sh deploy/ci-pipeline-deploy.sh dist/release.tgz'
+          - IM_DEPLOY_KEY_1="${{IM_DEPLOY_KEY_1}}" IM_DEPLOY_KEY_2="${{IM_DEPLOY_KEY_2}}" IM_DEPLOY_KEY_3="${{IM_DEPLOY_KEY_3}}" sh deploy/ci-pipeline-deploy.sh dist/release.tgz
         artifacts:
           - name: BUILD_ARTIFACT
             path:
