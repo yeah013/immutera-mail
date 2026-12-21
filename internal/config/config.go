@@ -3,6 +3,7 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -23,6 +24,19 @@ type Config struct {
 	// StateFile 是域名/账号登记簿的持久化文件路径；为空时仅保存在内存。
 	StateFile string
 	DevMode   bool // 开发模式：放宽静态资源缓存
+	// 第 7 期：超大附件中转站与公开链接
+	CloudDir      string // 本地云盘目录（默认 cloud-data）
+	CloudMaxBytes int64  // 单个超大附件上限，默认 2 GiB
+	CloudTTLHours int    // 提取链接有效期（小时），默认 168
+	PublicURL     string // 对外访问基地址，如 https://mail.ysdv.cn；为空时按请求 Host/Proto 推断
+	// 对象存储（S3/MinIO）配置：IM_CLOUD_BACKEND=local|s3
+	CloudBackend string
+	S3Endpoint   string
+	S3Region     string
+	S3Bucket     string
+	S3AccessKey  string
+	S3SecretKey  string
+	S3PathStyle  bool
 }
 
 func Load() Config {
@@ -37,6 +51,17 @@ func Load() Config {
 		EnginePass:    env("IM_ENGINE_PASS", ""),
 		StateFile:     env("IM_STATE_FILE", ""),
 		DevMode:       env("IM_DEV", "") == "1",
+		CloudDir:      env("IM_CLOUD_DIR", ""),
+		CloudMaxBytes: int64(envInt("IM_CLOUD_MAX_BYTES", 2<<30)),
+		CloudTTLHours: envInt("IM_CLOUD_TTL_HOURS", 168),
+		PublicURL:     strings.TrimRight(env("IM_PUBLIC_URL", ""), "/"),
+		CloudBackend:  strings.ToLower(env("IM_CLOUD_BACKEND", "local")),
+		S3Endpoint:    strings.TrimRight(env("IM_S3_ENDPOINT", ""), "/"),
+		S3Region:      env("IM_S3_REGION", "us-east-1"),
+		S3Bucket:      env("IM_S3_BUCKET", ""),
+		S3AccessKey:   env("IM_S3_ACCESS_KEY", ""),
+		S3SecretKey:   env("IM_S3_SECRET_KEY", ""),
+		S3PathStyle:   env("IM_S3_PATH_STYLE", "1") != "0",
 	}
 }
 
@@ -45,4 +70,16 @@ func env(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func envInt(k string, def int) int {
+	v := os.Getenv(k)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
 }

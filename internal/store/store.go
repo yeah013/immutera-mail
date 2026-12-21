@@ -112,6 +112,91 @@ type DirectorySync struct {
 	UpdatedAt      time.Time `json:"updated_at,omitempty"`
 }
 
+// CloudAttachment 是超大附件中转站的文件元数据。文件本体在私有对象存储/本地云盘，提取码只保存哈希。
+type CloudAttachment struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Type      string    `json:"type"`
+	Size      int64     `json:"size"`
+	Owner     string    `json:"owner"`
+	Key       string    `json:"key"`
+	CodeHash  string    `json:"code_hash"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
+	Downloads int       `json:"downloads"`
+}
+
+// MailTemplate 是邮件模板；Owner 为空表示管理员下发的全局模板。
+type MailTemplate struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Subject   string    `json:"subject"`
+	Body      string    `json:"body"`
+	Owner     string    `json:"owner,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// SignatureConfig 是统一企业签名档；Enabled 时所有 Webmail 外发邮件自动追加。
+type SignatureConfig struct {
+	Enabled   bool      `json:"enabled"`
+	Text      string    `json:"text"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}
+
+// SieveRule 是用户侧可视化 Sieve 过滤规则。
+type SieveRule struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Enabled   bool   `json:"enabled"`
+	Field     string `json:"field"` // from / to / subject / body / any
+	Contains  string `json:"contains"`
+	MoveTo    string `json:"move_to,omitempty"`
+	Label     string `json:"label,omitempty"`
+	Star      bool   `json:"star,omitempty"`
+	MarkRead  bool   `json:"mark_read,omitempty"`
+	ForwardTo string `json:"forward_to,omitempty"`
+}
+
+// VacationConfig 是休假自动回复配置，按账号保存。
+type VacationConfig struct {
+	Enabled   bool      `json:"enabled"`
+	Subject   string    `json:"subject,omitempty"`
+	TextBody  string    `json:"text_body,omitempty"`
+	FromDate  string    `json:"from_date,omitempty"`
+	ToDate    string    `json:"to_date,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}
+
+// WebhookDelivery 是一次 Webhook 投递摘要。
+type WebhookDelivery struct {
+	ID        string    `json:"id"`
+	Event     string    `json:"event"`
+	MessageID string    `json:"message_id,omitempty"`
+	Subject   string    `json:"subject,omitempty"`
+	Status    string    `json:"status"`
+	Code      int       `json:"code,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	At        time.Time `json:"at"`
+}
+
+// Webhook 是邮箱新邮件联动订阅。MailboxSecret 是加密后的邮箱密码（共享邮箱为空，轮询时复用共享邮箱密文）。
+type Webhook struct {
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Address       string            `json:"address"`
+	URL           string            `json:"url"`
+	SigningSecret string            `json:"signing_secret"`
+	MailboxSecret string            `json:"mailbox_secret,omitempty"`
+	Enabled       bool              `json:"enabled"`
+	LastSeenAt    time.Time         `json:"last_seen_at,omitempty"`
+	LastPollAt    time.Time         `json:"last_poll_at,omitempty"`
+	LastResult    string            `json:"last_result,omitempty"`
+	Deliveries    []WebhookDelivery `json:"deliveries,omitempty"`
+	CreatedAt     time.Time         `json:"created_at"`
+	UpdatedAt     time.Time         `json:"updated_at"`
+}
+
 // Audit 是一条操作留痕，用于界面展示与事后追责。
 type Audit struct {
 	At     time.Time `json:"at"`
@@ -141,17 +226,29 @@ type Registry struct {
 	sharedMailboxes map[string]*SharedMailbox
 	departments     map[string]*Department // key 为 normalizeDeptName
 	directory       DirectorySync
+	cloud           map[string]*CloudAttachment
+	templates       map[string]*MailTemplate
+	signature       SignatureConfig
+	sieveRules      map[string][]SieveRule // address -> rules
+	vacations       map[string]VacationConfig
+	webhooks        map[string]*Webhook
 }
 
 type persistedState struct {
-	Domains         []Domain               `json:"domains"`
-	Accounts        []Account              `json:"accounts"`
-	Audit           []Audit                `json:"audit"`
-	RevokedBefore   map[string]int64       `json:"session_revoked_before,omitempty"`
-	SendCounts      map[string]sendCounter `json:"send_counts,omitempty"`
-	SharedMailboxes []SharedMailbox        `json:"shared_mailboxes,omitempty"`
-	Departments     []Department           `json:"departments,omitempty"`
-	DirectorySync   DirectorySync          `json:"directory_sync,omitempty"`
+	Domains          []Domain                  `json:"domains"`
+	Accounts         []Account                 `json:"accounts"`
+	Audit            []Audit                   `json:"audit"`
+	RevokedBefore    map[string]int64          `json:"session_revoked_before,omitempty"`
+	SendCounts       map[string]sendCounter    `json:"send_counts,omitempty"`
+	SharedMailboxes  []SharedMailbox           `json:"shared_mailboxes,omitempty"`
+	Departments      []Department              `json:"departments,omitempty"`
+	DirectorySync    DirectorySync             `json:"directory_sync,omitempty"`
+	CloudAttachments []CloudAttachment         `json:"cloud_attachments,omitempty"`
+	Templates        []MailTemplate            `json:"templates,omitempty"`
+	Signature        SignatureConfig           `json:"signature,omitempty"`
+	SieveRules       map[string][]SieveRule    `json:"sieve_rules,omitempty"`
+	Vacations        map[string]VacationConfig `json:"vacations,omitempty"`
+	Webhooks         []Webhook                 `json:"webhooks,omitempty"`
 }
 
 // New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
@@ -167,6 +264,11 @@ func New(auditMax int, statePath ...string) *Registry {
 		sendCounts:      make(map[string]sendCounter),
 		sharedMailboxes: make(map[string]*SharedMailbox),
 		departments:     make(map[string]*Department),
+		cloud:           make(map[string]*CloudAttachment),
+		templates:       make(map[string]*MailTemplate),
+		sieveRules:      make(map[string][]SieveRule),
+		vacations:       make(map[string]VacationConfig),
+		webhooks:        make(map[string]*Webhook),
 	}
 	if len(statePath) > 0 {
 		r.path = strings.TrimSpace(statePath[0])
@@ -241,6 +343,34 @@ func (r *Registry) load() {
 		r.departments[normalizeDeptName(d.Name)] = &d
 	}
 	r.directory = st.DirectorySync
+	for i := range st.CloudAttachments {
+		c := st.CloudAttachments[i]
+		if c.ID == "" {
+			continue
+		}
+		r.cloud[c.ID] = &c
+	}
+	for i := range st.Templates {
+		t := st.Templates[i]
+		if t.ID == "" {
+			continue
+		}
+		r.templates[t.ID] = &t
+	}
+	r.signature = st.Signature
+	for addr, rules := range st.SieveRules {
+		r.sieveRules[strings.ToLower(strings.TrimSpace(addr))] = rules
+	}
+	for addr, vac := range st.Vacations {
+		r.vacations[strings.ToLower(strings.TrimSpace(addr))] = vac
+	}
+	for i := range st.Webhooks {
+		w := st.Webhooks[i]
+		if w.ID == "" {
+			continue
+		}
+		r.webhooks[w.ID] = &w
+	}
 }
 
 // saveLocked 原子写入状态文件；调用方必须已持有写锁。
@@ -249,14 +379,20 @@ func (r *Registry) saveLocked() {
 		return
 	}
 	st := persistedState{
-		Domains:         make([]Domain, 0, len(r.domains)),
-		Accounts:        make([]Account, 0, len(r.accounts)),
-		Audit:           r.audit,
-		RevokedBefore:   r.revokedBefore,
-		SendCounts:      r.sendCounts,
-		SharedMailboxes: make([]SharedMailbox, 0, len(r.sharedMailboxes)),
-		Departments:     make([]Department, 0, len(r.departments)),
-		DirectorySync:   r.directory,
+		Domains:          make([]Domain, 0, len(r.domains)),
+		Accounts:         make([]Account, 0, len(r.accounts)),
+		Audit:            r.audit,
+		RevokedBefore:    r.revokedBefore,
+		SendCounts:       r.sendCounts,
+		SharedMailboxes:  make([]SharedMailbox, 0, len(r.sharedMailboxes)),
+		Departments:      make([]Department, 0, len(r.departments)),
+		DirectorySync:    r.directory,
+		CloudAttachments: make([]CloudAttachment, 0, len(r.cloud)),
+		Templates:        make([]MailTemplate, 0, len(r.templates)),
+		Signature:        r.signature,
+		SieveRules:       r.sieveRules,
+		Vacations:        r.vacations,
+		Webhooks:         make([]Webhook, 0, len(r.webhooks)),
 	}
 	for _, d := range r.domains {
 		st.Domains = append(st.Domains, *d)
@@ -270,10 +406,22 @@ func (r *Registry) saveLocked() {
 	for _, d := range r.departments {
 		st.Departments = append(st.Departments, *d)
 	}
+	for _, c := range r.cloud {
+		st.CloudAttachments = append(st.CloudAttachments, *c)
+	}
+	for _, t := range r.templates {
+		st.Templates = append(st.Templates, *t)
+	}
+	for _, w := range r.webhooks {
+		st.Webhooks = append(st.Webhooks, *w)
+	}
 	sort.Slice(st.Domains, func(i, j int) bool { return st.Domains[i].Name < st.Domains[j].Name })
 	sort.Slice(st.Accounts, func(i, j int) bool { return st.Accounts[i].Address < st.Accounts[j].Address })
 	sort.Slice(st.SharedMailboxes, func(i, j int) bool { return st.SharedMailboxes[i].Address < st.SharedMailboxes[j].Address })
 	sort.Slice(st.Departments, func(i, j int) bool { return st.Departments[i].Name < st.Departments[j].Name })
+	sort.Slice(st.CloudAttachments, func(i, j int) bool { return st.CloudAttachments[i].ID < st.CloudAttachments[j].ID })
+	sort.Slice(st.Templates, func(i, j int) bool { return st.Templates[i].ID < st.Templates[j].ID })
+	sort.Slice(st.Webhooks, func(i, j int) bool { return st.Webhooks[i].ID < st.Webhooks[j].ID })
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		log.Printf("[store] 序列化状态失败: %v", err)
@@ -874,6 +1022,246 @@ func (r *Registry) RecordDirectorySync(target, result string) {
 	r.directory.LastSyncTarget = target
 	r.directory.LastSyncResult = result
 	r.saveLocked()
+}
+
+// ---------- 第 7 期：云附件、模板签名、Sieve/休假与 Webhook ----------
+
+func (r *Registry) PutCloudAttachment(a CloudAttachment) CloudAttachment {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = time.Now().UTC()
+	}
+	cp := a
+	r.cloud[a.ID] = &cp
+	r.saveLocked()
+	return a
+}
+
+func (r *Registry) GetCloudAttachment(id string) (CloudAttachment, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	c, ok := r.cloud[strings.TrimSpace(id)]
+	if !ok {
+		return CloudAttachment{}, false
+	}
+	return *c, true
+}
+
+func (r *Registry) DeleteCloudAttachment(id string) (CloudAttachment, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.cloud[id]
+	if !ok {
+		return CloudAttachment{}, false
+	}
+	delete(r.cloud, id)
+	r.saveLocked()
+	return *c, true
+}
+
+func (r *Registry) ListCloudAttachments() []CloudAttachment {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]CloudAttachment, 0, len(r.cloud))
+	for _, c := range r.cloud {
+		out = append(out, *c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out
+}
+
+// BumpCloudDownload 记录下载次数（调用方已校验提取码）。
+func (r *Registry) BumpCloudDownload(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.cloud[id]; ok {
+		c.Downloads++
+		r.saveLocked()
+	}
+}
+
+func (r *Registry) ListTemplates() []MailTemplate {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]MailTemplate, 0, len(r.templates))
+	for _, t := range r.templates {
+		out = append(out, *t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if (out[i].Owner == "") != (out[j].Owner == "") {
+			return out[i].Owner == "" // 全局模板在前
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
+func (r *Registry) GetTemplate(id string) (MailTemplate, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.templates[id]
+	if !ok {
+		return MailTemplate{}, false
+	}
+	return *t, true
+}
+
+func (r *Registry) PutTemplate(t MailTemplate) MailTemplate {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now().UTC()
+	if t.CreatedAt.IsZero() {
+		if old, ok := r.templates[t.ID]; ok {
+			t.CreatedAt = old.CreatedAt
+		} else {
+			t.CreatedAt = now
+		}
+	}
+	t.UpdatedAt = now
+	cp := t
+	r.templates[t.ID] = &cp
+	r.saveLocked()
+	return t
+}
+
+func (r *Registry) DeleteTemplate(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.templates[id]; !ok {
+		return false
+	}
+	delete(r.templates, id)
+	r.saveLocked()
+	return true
+}
+
+func (r *Registry) GetSignature() SignatureConfig {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.signature
+}
+
+func (r *Registry) SetSignature(in SignatureConfig) SignatureConfig {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	in.UpdatedAt = time.Now().UTC()
+	r.signature = in
+	r.saveLocked()
+	return in
+}
+
+func normalizeAccountKey(addr string) string { return strings.ToLower(strings.TrimSpace(addr)) }
+
+func (r *Registry) GetSieveRules(addr string) []SieveRule {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	src := r.sieveRules[normalizeAccountKey(addr)]
+	out := make([]SieveRule, len(src))
+	copy(out, src)
+	return out
+}
+
+func (r *Registry) SetSieveRules(addr string, rules []SieveRule) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := make([]SieveRule, len(rules))
+	copy(cp, rules)
+	r.sieveRules[normalizeAccountKey(addr)] = cp
+	r.saveLocked()
+}
+
+func (r *Registry) GetVacation(addr string) (VacationConfig, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	v, ok := r.vacations[normalizeAccountKey(addr)]
+	return v, ok
+}
+
+func (r *Registry) SetVacation(addr string, in VacationConfig) VacationConfig {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	in.UpdatedAt = time.Now().UTC()
+	r.vacations[normalizeAccountKey(addr)] = in
+	r.saveLocked()
+	return in
+}
+
+func (r *Registry) ListWebhooks() []Webhook {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Webhook, 0, len(r.webhooks))
+	for _, w := range r.webhooks {
+		cp := *w
+		cp.Deliveries = append([]WebhookDelivery(nil), w.Deliveries...)
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+func (r *Registry) GetWebhook(id string) (Webhook, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	w, ok := r.webhooks[id]
+	if !ok {
+		return Webhook{}, false
+	}
+	cp := *w
+	cp.Deliveries = append([]WebhookDelivery(nil), w.Deliveries...)
+	return cp, true
+}
+
+func (r *Registry) PutWebhook(in Webhook) Webhook {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now().UTC()
+	if old, ok := r.webhooks[in.ID]; ok {
+		if in.CreatedAt.IsZero() {
+			in.CreatedAt = old.CreatedAt
+		}
+		if len(old.Deliveries) > len(in.Deliveries) {
+			in.Deliveries = old.Deliveries
+		}
+	} else if in.CreatedAt.IsZero() {
+		in.CreatedAt = now
+	}
+	in.UpdatedAt = now
+	cp := in
+	r.webhooks[in.ID] = &cp
+	r.saveLocked()
+	return in
+}
+
+func (r *Registry) DeleteWebhook(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.webhooks[id]; !ok {
+		return false
+	}
+	delete(r.webhooks, id)
+	r.saveLocked()
+	return true
+}
+
+// MutateWebhook 在锁内修改 Webhook，供轮询器更新状态与投递记录。
+func (r *Registry) MutateWebhook(id string, fn func(*Webhook)) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w, ok := r.webhooks[id]
+	if !ok {
+		return false
+	}
+	fn(w)
+	w.UpdatedAt = time.Now().UTC()
+	if len(w.Deliveries) > 30 {
+		w.Deliveries = w.Deliveries[len(w.Deliveries)-30:]
+	}
+	r.saveLocked()
+	return true
 }
 
 // ---------- 留痕与统计 ----------

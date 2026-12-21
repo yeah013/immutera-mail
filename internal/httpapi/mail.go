@@ -732,14 +732,17 @@ func (s *Server) handleMailBatch(w http.ResponseWriter, r *http.Request, actor s
 }
 
 type mailSendReq struct {
-	To          []string           `json:"to"`
-	Cc          []string           `json:"cc"`
-	Bcc         []string           `json:"bcc"`
-	Subject     string             `json:"subject"`
-	Text        string             `json:"text"`
-	DraftID     string             `json:"draft_id"`
-	ReplyTo     string             `json:"reply_to"`
-	Attachments []mailAttachmentIn `json:"attachments"`
+	To               []string           `json:"to"`
+	Cc               []string           `json:"cc"`
+	Bcc              []string           `json:"bcc"`
+	Subject          string             `json:"subject"`
+	Text             string             `json:"text"`
+	DraftID          string             `json:"draft_id"`
+	ReplyTo          string             `json:"reply_to"`
+	Attachments      []mailAttachmentIn `json:"attachments"`
+	CloudAttachments []mailCloudRef     `json:"cloud_attachments"`
+	UndoSeconds      int                `json:"undo_seconds"`
+	ScheduledAt      string             `json:"scheduled_at"`
 }
 
 // splitAddrs 允许调用方把多个收件人写在同一个字符串里（逗号、分号或换行分隔）。
@@ -852,6 +855,65 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 	}
 	out.Attachments = atts
 
+	// 第 7 期：超大附件下载链接块（校验归属/提取码/有效期）
+	if len(in.CloudAttachments) > 0 {
+		text, cerr := s.appendCloudLinks(r, actor, out.Text, in.CloudAttachments)
+		if cerr != nil {
+			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", cerr.Error())
+			return
+		}
+		out.Text = text
+	}
+	// 第 7 期：管理员强制统一企业签名档（仅 Webmail/网关外发生效，直连 SMTP 不经过此处）
+	if sig := s.registry.GetSignature(); sig.Enabled && strings.TrimSpace(sig.Text) != "" {
+		st := strings.TrimSpace(sig.Text)
+		if !strings.HasSuffix(strings.TrimSpace(out.Text), st) {
+			out.Text = strings.TrimRight(out.Text, "\n") + "\n\n" + sig.Text
+		}
+	}
+	if len(out.Text) > 768<<10 {
+		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "正文（含签名与超大附件链接）过长")
+		return
+	}
+
+	// 第 7 期：定时发送 / 延迟发送撤回窗口。优先用引擎 FUTURERELEASE（HOLDFOR 秒数）实现，
+	// 网关无需维护定时队列：到点由引擎自动释放，窗口内可撤回（undoStatus=canceled）。
+	var hold time.Duration
+	schedLabel := ""
+	if strings.TrimSpace(in.ScheduledAt) != "" {
+		if in.UndoSeconds != 0 {
+			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "定时发送与发送后撤回窗口不能同时指定")
+			return
+		}
+		t, perr := time.Parse(time.RFC3339, strings.TrimSpace(in.ScheduledAt))
+		if perr != nil {
+			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "定时发送时间格式不正确（需 ISO 8601）")
+			return
+		}
+		now := time.Now()
+		if !t.After(now.Add(2 * time.Second)) {
+			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "定时发送时间必须晚于当前时间")
+			return
+		}
+		if t.After(now.Add(30 * 24 * time.Hour)) {
+			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "定时发送最多支持 30 天内")
+			return
+		}
+		secs := int64(t.Sub(now) / time.Second)
+		if t.Sub(now)%time.Second != 0 {
+			secs++
+		}
+		hold = time.Duration(secs) * time.Second
+		schedLabel = "；定时发送=" + t.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04")
+	} else if in.UndoSeconds != 0 {
+		if in.UndoSeconds < 0 || in.UndoSeconds > 300 {
+			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "撤回等待时间需在 1～300 秒之间")
+			return
+		}
+		hold = time.Duration(in.UndoSeconds) * time.Second
+		schedLabel = "；延迟发送撤回窗口=" + strconv.Itoa(in.UndoSeconds) + "秒"
+	}
+
 	// 外发风控：单封收件人上限 + 当日外发封数上限（按北京时间自然日）。
 	// 普通账号按登录账号计数；共享邮箱按共享地址独立计数，沿用共享邮箱自己的限额。
 	totalRecipients := len(out.To) + len(out.Cc) + len(out.Bcc)
@@ -905,7 +967,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		out.Sender = actor
 		out.SharedActor = actor
 	}
-	draftID, err := svc.Send(r.Context(), out)
+	res, err := svc.SendWithHold(r.Context(), out, hold)
 	if err != nil {
 		if reserved {
 			s.registry.RefundSendQuota(quotaKey, day)
@@ -918,6 +980,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		if replyTo != "" {
 			detail += "；回复原邮件=" + replyTo
 		}
+		detail += schedLabel
 		s.registry.AppendAudit(store.Audit{
 			Actor: actor, Action: "shared_mail.send", Target: acc.mailbox,
 			Result: "ok", Detail: detail,
@@ -925,10 +988,18 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 	} else {
 		s.registry.AppendAudit(store.Audit{
 			Actor: actor, Action: "mail.send", Target: strings.Join(out.To, ","),
-			Result: "ok", Detail: out.Subject,
+			Result: "ok", Detail: out.Subject + schedLabel,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": draftID})
+	resp := map[string]any{
+		"ok": true, "id": res.DraftID, "submission_id": res.SubmissionID,
+		"send_at": res.SendAt, "undo_seconds": in.UndoSeconds,
+	}
+	if in.UndoSeconds > 0 {
+		resp["undo_until"] = time.Now().Add(hold).UTC().Format(time.RFC3339)
+		resp["undo_until_ts"] = time.Now().Add(hold).Unix()
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // todayCST 返回北京时间自然日字符串，用于外发日限额计数。

@@ -94,6 +94,17 @@ M2 的 Webmail 能力：
 - **管理面权限加固**：域名、账号、重置密码、邮件列表、共享邮箱、部门、目录同步、概览、审计、队列与中继等管理接口统一要求管理员权限，普通账号访问返回 403
 - **新增接口**：`GET /api/v1/shared-mailboxes/{address}/client-credentials`、`POST /api/v1/shared-mailboxes/{address}/client-password/rotate`、`POST /api/v1/accounts/{address}/password`、`POST /api/v1/directory/import`、`GET|PATCH /api/v1/directory/scim`、`POST|DELETE /api/v1/directory/scim/token`、`/scim/v2/*`
 
+
+第 7 期能力（v1.2.0）：
+
+- **超大附件中转站（Cloud Attachment）**：超过 10 MB 的文件自动（或手动点击「超大附件」）流式上传到私有云盘（默认本地目录 `IM_CLOUD_DIR`，默认单文件上限 2 GiB，可切换 `IM_CLOUD_BACKEND=s3` + `IM_S3_*` 对接 S3/MinIO），生成带 6 位提取码与有效期（默认 168 小时，`IM_CLOUD_TTL_HOURS`）的公开下载页链接 `/c/{id}`，发信时自动把文件名、下载链接、提取码、有效期追加到正文；提取码只存 HMAC 哈希，错误次数由登录限速器按链接+IP 锁定
+- **邮件模板与强制企业签名档**：管理台「模板签名」视图维护全局模板与统一签名档（`templates` / `signature` 登记簿持久化）；Webmail 写信抽屉下拉套用模板；启用签名档后由服务端在发信时强制追加（不重复追加），直连 SMTP 客户端不经过网关不在约束范围
+- **Sieve 服务端过滤规则与休假自动回复**：Webmail 侧边栏「过滤规则」提供可视化规则（发件人/收件人/主题/正文/任意位置包含关键词 → 移动文件夹/打标签/星标/标已读/转发，最多 1 条转发），保存时编译为 Sieve 脚本经 JMAP blob 上传并写入 `immutera-rules`；标签以 `label-<hex>` 关键字写入邮件并在列表/阅读区显示；「休假回复」读写引擎 `VacationResponse` singleton（开关/主题/正文/生效起止时间）
+- **定时发送与延迟撤回**：写信抽屉支持指定时间定时发送，或默认 15 秒（可选 10/15/30 秒或立即）延迟发送；基于引擎 `FUTURERELEASE`（`envelope.mailFrom.parameters.HOLDFOR`）实现，无需网关定时队列；发送后浮条倒计时内可点击「撤回发送」调用 `POST /api/v1/mail/submissions/{id}/cancel` 将 `undoStatus` 置为 `canceled` 并删除已发送副本、退回当日外发额度；超过窗口无法撤回
+- **跨系统联动 Webhook**：管理台「Webhook」视图配置监听邮箱（普通账号需填密码并 AES-GCM 加密保存；共享邮箱复用共享凭据）、接收 URL 与签名密钥；网关每 5 秒轮询启用订阅的收件箱，把新邮件（from/to/cc/subject/preview/text_body/附件摘要）以 JSON POST 推送，附带 `X-Immutera-Event`、`X-Immutera-Delivery`、`X-Immutera-Timestamp`、`X-Immutera-Signature: sha256=HMAC_SHA256(secret, timestamp + "." + rawBody)`；网络错误/5xx 自动重试一次；管理页展示最近 30 条投递记录并支持发送测试通知
+- **新增接口**：`POST|GET /api/v1/cloud/attachments`、`DELETE /api/v1/cloud/attachments/{id}`、`GET|POST /c/{id}`（公开提取页）、`GET /api/v1/mail/templates`、`GET|POST /api/v1/templates`、`PUT|DELETE /api/v1/templates/{id}`、`GET /api/v1/mail/signature`、`GET|PUT /api/v1/signature`、`GET|PUT /api/v1/mail/filters`、`GET|PUT /api/v1/mail/vacation`、`GET /api/v1/mail/submissions/{id}`、`POST /api/v1/mail/submissions/{id}/cancel`、`GET|POST /api/v1/webhooks`、`PUT|DELETE /api/v1/webhooks/{id}`、`POST /api/v1/webhooks/{id}/test`；`POST /api/v1/mail/send` 新增 `cloud_attachments`、`undo_seconds`、`scheduled_at` 字段
+- **部署注意**：nginx 需提高 `client_max_body_size`（建议 `2g`）、关闭 `proxy_request_buffering` 并延长代理读写超时，以支持超大附件流式上传；网关环境变量新增 `IM_CLOUD_DIR`、`IM_CLOUD_MAX_BYTES`、`IM_CLOUD_TTL_HOURS`、`IM_PUBLIC_URL`，可选 `IM_CLOUD_BACKEND=s3` 与 `IM_S3_ENDPOINT/REGION/BUCKET/ACCESS_KEY/SECRET_KEY/PATH_STYLE`
+
 ## 3. 快速开始
 
 ```bash
@@ -141,6 +152,7 @@ internal/config/      环境变量配置
 internal/httpapi/     路由与处理器
 internal/jmap/        引擎会话探测、管理侧与用户侧 JMAP 客户端
 internal/vault/       会话凭据内存保管箱（不落盘、不写日志）
+internal/cloudstore/  第 7 期：超大附件私有存储（本地云盘 / S3-MinIO SigV4）
 web/                  白标前端（无构建步骤，原生 ESM）
 docs/BRAND.md         品牌规范：命名、色板、字体、文案语气
 docs/ARCHITECTURE.md  组件、端口、数据流、故障域

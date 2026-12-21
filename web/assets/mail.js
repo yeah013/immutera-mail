@@ -103,6 +103,10 @@ function fmtSize(n) {
   return `${(n / 1048576).toFixed(1)} MB`;
 }
 
+function labelChips(m) {
+  return (m.labels || []).map((l) => `<span class="ml-label">${esc(l)}</span>`).join('');
+}
+
 function fromLabel(m) {
   const f = (m.from || [])[0];
   if (!f) return '（无发件人）';
@@ -174,6 +178,10 @@ export async function renderMail(root, ctx) {
           <div id="mb-shared-note" class="mb-shared-note" hidden></div>
         </div>
         <button class="btn primary block" id="m-compose">${ICON.edit}<span>写信</span></button>
+        <div class="mb-tools">
+          <button class="btn ghost tiny" id="m-filters" title="可视化 Sieve 服务端过滤规则">过滤规则</button>
+          <button class="btn ghost tiny" id="m-vacation" title="休假自动回复 Out of Office">休假回复</button>
+        </div>
         <div class="mb-list" id="mb-list"></div>
         <div class="mb-foot">邮件由网关会话代为收发</div>
       </aside>
@@ -196,6 +204,14 @@ export async function renderMail(root, ctx) {
   root.querySelector('#m-compose').addEventListener('click', () => {
     if (!canCompose()) { ctx.toast(state.sharedRole === 'reply' ? '当前为可回复权限，请在邮件工具栏中回复或转发' : '当前共享邮箱为只读权限，不能写信', 'warn'); return; }
     openCompose(root, ctx, {});
+  });
+  root.querySelector('#m-filters').addEventListener('click', () => {
+    if (state.shared) { ctx.toast('请切换到个人邮箱后配置过滤规则（共享邮箱暂不支持）', 'warn'); return; }
+    openFiltersModal(root, ctx);
+  });
+  root.querySelector('#m-vacation').addEventListener('click', () => {
+    if (state.shared) { ctx.toast('请切换到个人邮箱后配置休假回复（共享邮箱暂不支持）', 'warn'); return; }
+    openVacationModal(root, ctx);
   });
   root.querySelector('#m-refresh').addEventListener('click', () => refresh(root, ctx));
   root.querySelector('#m-pick').addEventListener('click', () => {
@@ -460,6 +476,7 @@ function renderList(root, ctx) {
         ? `<span class="ml-thread" title="会话内共 ${m.thread_count} 封邮件">${m.thread_count}</span>` : '';
       const att = m.has_attachment ? `<span class="ml-att">${ICON.paperclip}</span>` : '';
       const star = m.flagged ? `<span class="ml-star on">${ICON.starOn}</span>` : '';
+      const labels = labelChips(m);
       const proxy = (m.sender || []).length
         ? `<span class="ml-proxy" title="代发人：${esc(m.sender[0].email || '')}">代发</span>` : '';
       const chk = state.picking
@@ -470,7 +487,7 @@ function renderList(root, ctx) {
         <span class="ml-av" style="background:${toneOf(who)}">${esc(initialOf(who))}</span>
         <span class="ml-main">
           <span class="ml-row1"><b class="ml-from">${esc(who)}</b>${proxy}${thread}<time>${esc(fmtListTime(m.received_at))}</time></span>
-          <span class="ml-subj">${esc(subject)}</span>
+          <span class="ml-subj">${labels}${esc(subject)}</span>
           <span class="ml-prev">${esc(m.preview || '')}</span>
         </span>
         <span class="ml-marks">${star}${att}${m.unread ? '<i class="ml-dot"></i>' : ''}</span>
@@ -722,6 +739,7 @@ function renderReader(root, ctx, d, thread = []) {
       ${threadHtml}
       <article class="mr-article">
         <h1 class="mr-subject">${esc(d.subject || '（无主题）')}</h1>
+        ${(d.labels || []).length ? `<div class="mr-labels">${labelChips(d)}</div>` : ''}
         <div class="mr-sender">
           <span class="ml-av big" style="background:${toneOf(who)}">${esc(initialOf(who))}</span>
           <div class="mr-meta">
@@ -834,6 +852,28 @@ async function uploadAttachment(file) {
   return body;
 }
 
+// uploadCloudAttachment 把文件上传到超大附件中转站，返回 {id,code,name,size,url,expires_at}。
+async function uploadCloudAttachment(file) {
+  const fd = new FormData();
+  fd.append('file', file, file.name);
+  let res;
+  try {
+    const upUrl = '/api/v1/cloud/attachments' + (state.shared ? '?mb=' + encodeURIComponent(state.shared) : '');
+    res = await fetch(upUrl, { method: 'POST', body: fd });
+  } catch {
+    throw new Error('网络异常，超大附件上传失败');
+  }
+  let body = {};
+  try { body = await res.json(); } catch {}
+  if (!res.ok) {
+    const err = new Error(body.error || `超大附件上传失败 (${res.status})`);
+    err.code = body.code;
+    err.status = res.status;
+    throw err;
+  }
+  return body;
+}
+
 function openCompose(root, ctx, preset = {}) {
   if (composeCtl) composeCtl.abort();
   else closeCompose();
@@ -864,18 +904,40 @@ function openCompose(root, ctx, preset = {}) {
         <div class="cf"><label for="c-subj">主题</label>
           <input id="c-subj" type="text" placeholder="邮件主题" value="${esc(preset.subject || '')}" autocomplete="off">
         </div>
+        <div class="cf"><label for="c-tpl">模板</label>
+          <select id="c-tpl" class="c-select"><option value="">不使用模板</option></select>
+        </div>
         <div class="cf"><label>附件</label>
           <div class="compose-atts" id="c-atts" hidden></div>
           <input type="file" id="c-file" multiple hidden>
         </div>
+        <div class="cf"><label>超大附件</label>
+          <div class="compose-clouds" id="c-clouds" hidden></div>
+          <input type="file" id="c-cloud-file" hidden>
+          <em class="c-cloud-tip">超过 10 MB 的文件会自动转入「超大附件中转站」，生成带提取码与有效期的下载链接</em>
+        </div>
         <div class="cf grow"><label for="c-text">正文</label>
           <textarea id="c-text" spellcheck="false" placeholder="写点什么…">${esc(preset.text || preset.quote || '')}</textarea>
+          <div class="compose-sig-hint" id="c-sig-hint" hidden></div>
+        </div>
+        <div class="cf"><label>发送时机</label>
+          <div class="compose-sched">
+            <select id="c-undo" class="c-select" title="发送后延迟发出，可撤回拦截">
+              <option value="0">发送后立即发出（不可撤回）</option>
+              <option value="10">10 秒后发出（可撤回）</option>
+              <option value="15" selected>15 秒后发出（可撤回）</option>
+              <option value="30">30 秒后发出（可撤回）</option>
+            </select>
+            <input id="c-sched" type="datetime-local" class="c-input" title="定时发送（留空表示不上定时）">
+          </div>
+          <em class="c-cloud-tip" id="c-undo-hint">默认进入 15 秒撤回窗口：发出前可点击浮条「撤回发送」拦截；填写定时时间后按指定时间发出</em>
         </div>
       </div>
       <div class="compose-foot">
         <span class="compose-hint">Ctrl/⌘ + Enter 发送 <em id="c-status"></em></span>
         <div class="compose-btns">
-          <button class="btn ghost" id="c-attach" type="button" title="添加附件（单个不超过 10 MB）">${ICON.paperclip}<span>附件</span></button>
+          <button class="btn ghost" id="c-cloud-attach" type="button" title="把任意文件作为超大附件上传到中转站（最大 2 GB）">☁<span>超大附件</span></button>
+          <button class="btn ghost" id="c-attach" type="button" title="添加普通附件（单个不超过 10 MB；更大的自动转超大附件）">${ICON.paperclip}<span>附件</span></button>
           <button class="btn ghost" id="c-cancel" type="button">取消</button>
           <button class="btn primary" id="c-send" type="button">${ICON.reply}<span>发送</span></button>
         </div>
@@ -886,12 +948,15 @@ function openCompose(root, ctx, preset = {}) {
 
   const q = (sel) => mask.querySelector(sel);
   const toEl = q('#c-to'), ccEl = q('#c-cc'), subjEl = q('#c-subj'), textEl = q('#c-text');
-  const sendBtn = q('#c-send'), fileEl = q('#c-file'), statusEl = q('#c-status');
+  const sendBtn = q('#c-send'), fileEl = q('#c-file'), cloudFileEl = q('#c-cloud-file'), statusEl = q('#c-status');
+  const tplEl = q('#c-tpl'), schedEl = q('#c-sched'), undoEl = q('#c-undo');
 
   let draftId = preset.draftId || null;
   let atts = Array.isArray(preset.attachments)
     ? preset.attachments.map((a) => ({ blob_id: a.blob_id, name: a.name || '附件', type: a.type || '', size: a.size || 0 }))
     : [];
+  let clouds = []; // 超大附件：{ id, code, name, size, expires_at, url }
+  let templates = [];
   let closed = false, sending = false, timer = 0;
   let chain = Promise.resolve(true);
   let uploading = 0;
@@ -930,6 +995,68 @@ function openCompose(root, ctx, preset = {}) {
       });
     });
   }
+
+  function renderClouds() {
+    const box = q('#c-clouds');
+    if (!clouds.length) { box.hidden = true; box.innerHTML = ''; return; }
+    box.hidden = false;
+    box.innerHTML = clouds.map((c, i) => `
+      <span class="c-att c-cloud">☁<span>${esc(c.name)}</span><em>${esc(fmtSize(c.size))} · 提取码 <b>${esc(c.code)}</b></em>
+        <button type="button" class="c-att-x" data-ci="${i}" title="移除超大附件" aria-label="移除超大附件">${ICON.close}</button>
+      </span>`).join('');
+    box.querySelectorAll('.c-att-x').forEach((b) => {
+      b.addEventListener('click', () => {
+        clouds.splice(Number(b.dataset.ci), 1);
+        renderClouds();
+        markDirty();
+      });
+    });
+  }
+
+  async function fillTemplates() {
+    try {
+      const r = await ctx.api('/mail/templates');
+      templates = r.templates || [];
+      if (closed) return;
+      tplEl.innerHTML = `<option value="">不使用模板${templates.length ? `（${templates.length} 个可用）` : '（暂无模板）'}</option>` +
+        templates.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('');
+    } catch {
+      tplEl.innerHTML = '<option value="">模板加载失败</option>';
+    }
+  }
+
+  tplEl.addEventListener('change', () => {
+    const t = templates.find((x) => x.id === tplEl.value);
+    if (!t) return;
+    if (textEl.value.trim() && !confirm(`用模板「${t.name}」替换当前主题与正文？`)) { tplEl.value = ''; return; }
+    subjEl.value = t.subject || '';
+    textEl.value = t.body || '';
+    markDirty();
+    setStatus(`已套用模板：${t.name}`);
+    textEl.focus();
+  });
+
+  // 统一企业签名档提示（实际追加在服务端完成，避免客户端被绕过）
+  ctx.api('/mail/signature').then((sig) => {
+    if (closed) return;
+    const hint = q('#c-sig-hint');
+    if (sig && sig.enabled && (sig.text || '').trim()) {
+      hint.hidden = false;
+      hint.innerHTML = `<b>企业签名档已启用</b>：发送时服务端自动在正文末尾追加统一签名档`;
+    }
+  }).catch(() => {});
+
+  function syncSchedUI() {
+    const hasSched = !!schedEl.value;
+    undoEl.disabled = hasSched;
+    const hint = q('#c-undo-hint');
+    if (hint) hint.textContent = hasSched
+      ? '已设置定时发送：将在指定时间由服务器自动发出；本次不使用发送后撤回窗口'
+      : '默认进入 15 秒撤回窗口：发出前可点击浮条「撤回发送」拦截；填写定时时间后按指定时间发出';
+  }
+  schedEl.addEventListener('change', syncSchedUI);
+  undoEl.addEventListener('change', syncSchedUI);
+  syncSchedUI();
 
   // saveNow 把当前内容写入草稿：已有 draftId 则覆盖，否则新建并把返回标识记住。
   async function saveNow() {
@@ -994,6 +1121,8 @@ function openCompose(root, ctx, preset = {}) {
   };
 
   renderAtts();
+  renderClouds();
+  fillTemplates();
   setStatus(preset.draftId ? '正在编辑草稿' : '');
   setTimeout(() => { (preset.to ? subjEl : toEl).focus(); }, 30);
 
@@ -1002,13 +1131,41 @@ function openCompose(root, ctx, preset = {}) {
   q('#c-cancel').addEventListener('click', () => closeWithSave(true));
   mask.addEventListener('mousedown', (e) => { if (e.target === mask) closeWithSave(true); });
 
+  async function uploadCloudFlow(f) {
+    if (clouds.length >= 10) { ctx.toast('超大附件最多 10 个', 'warn'); return; }
+    uploading++;
+    setStatus(`云附件上传中：${f.name}（${fmtSize(f.size)}）…`);
+    try {
+      const up = await uploadCloudAttachment(f);
+      clouds.push({ id: up.id, code: up.code, name: up.name || f.name, size: up.size || f.size, url: up.url || '', expires_at: up.expires_at || '' });
+      renderClouds();
+      markDirty();
+      ctx.toast(`「${up.name || f.name}」已转超大附件，提取码 ${up.code}`, 'ok');
+    } catch (e) {
+      ctx.toast(e.message, 'bad');
+    } finally {
+      uploading--;
+    }
+  }
+
   q('#c-attach').addEventListener('click', () => fileEl.click());
+  q('#c-cloud-attach').addEventListener('click', () => cloudFileEl.click());
+  cloudFileEl.addEventListener('change', async () => {
+    const files = Array.from(cloudFileEl.files || []);
+    cloudFileEl.value = '';
+    for (const f of files) await uploadCloudFlow(f);
+    if (!closed && uploading === 0 && statusEl.textContent.startsWith('云附件上传中')) setStatus('未保存');
+  });
   fileEl.addEventListener('change', async () => {
     const files = Array.from(fileEl.files || []);
     fileEl.value = '';
     for (const f of files) {
-      if (atts.length >= 10) { ctx.toast('附件最多 10 个', 'warn'); break; }
-      if (f.size > MAX_UPLOAD) { ctx.toast(`「${f.name}」超过 10 MB，未上传`, 'warn'); continue; }
+      if (f.size > MAX_UPLOAD) {
+        // 超过普通附件上限：自动走超大附件中转站，不再直接拒收
+        await uploadCloudFlow(f);
+        continue;
+      }
+      if (atts.length >= 10) { ctx.toast('普通附件最多 10 个', 'warn'); break; }
       uploading++;
       setStatus(`附件上传中：${f.name}`);
       try {
@@ -1022,7 +1179,7 @@ function openCompose(root, ctx, preset = {}) {
         uploading--;
       }
     }
-    if (!closed && uploading === 0 && statusEl.textContent.startsWith('附件上传中')) setStatus('未保存');
+    if (!closed && uploading === 0 && (statusEl.textContent.startsWith('附件上传中') || statusEl.textContent.startsWith('云附件上传中'))) setStatus('未保存');
   });
 
   async function doSend() {
@@ -1031,6 +1188,14 @@ function openCompose(root, ctx, preset = {}) {
     if (!p.to.length) { ctx.toast('请填写收件人', 'warn'); toEl.focus(); return; }
     if (!p.text.trim()) { ctx.toast('正文不能为空', 'warn'); textEl.focus(); return; }
     if (uploading > 0) { ctx.toast('附件仍在上传，请稍候', 'warn'); return; }
+    let scheduledAt = '';
+    if (schedEl.value) {
+      const d = new Date(schedEl.value);
+      if (Number.isNaN(d.getTime())) { ctx.toast('定时发送时间格式不正确', 'warn'); return; }
+      if (d.getTime() <= Date.now() + 2000) { ctx.toast('定时发送时间必须晚于当前时间', 'warn'); return; }
+      scheduledAt = d.toISOString();
+    }
+    const undoSeconds = scheduledAt ? 0 : Number(undoEl.value || 0);
     sending = true;
     sendBtn.disabled = true;
     sendBtn.classList.add('loading');
@@ -1038,15 +1203,25 @@ function openCompose(root, ctx, preset = {}) {
     clearTimeout(timer);
     try {
       await enqueueSave(); // 先把最新内容落到草稿，保证 draftId 可用
-      await mailApi(ctx, '/mail/send', {
-        method: 'POST',
-        body: JSON.stringify({ ...p, draft_id: draftId || '', ...(replyTo ? { reply_to: replyTo } : {}) }),
-      });
+      const sendBody = {
+        ...p, draft_id: draftId || '', ...(replyTo ? { reply_to: replyTo } : {}),
+        cloud_attachments: clouds.map((c) => ({ id: c.id, code: c.code })),
+      };
+      if (scheduledAt) sendBody.scheduled_at = scheduledAt;
+      else if (undoSeconds > 0) sendBody.undo_seconds = undoSeconds;
+      const r = await mailApi(ctx, '/mail/send', { method: 'POST', body: JSON.stringify(sendBody) });
       closed = true;
       mask.remove();
       document.body.classList.remove('compose-open');
       composeCtl = null;
-      ctx.toast('邮件已发送');
+      if (r.undo_seconds > 0 && r.submission_id) {
+        ctx.toast(`已进入 ${r.undo_seconds} 秒撤回窗口，可在倒计时内撤回`, 'ok');
+        showUndoBar(root, ctx, r);
+      } else if (scheduledAt) {
+        ctx.toast(`已设置定时发送：${fmtFullTime(r.send_at || scheduledAt)}`, 'ok');
+      } else {
+        ctx.toast('邮件已发送', 'ok');
+      }
       await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
     } catch (e) {
       sending = false;
@@ -1063,6 +1238,54 @@ function openCompose(root, ctx, preset = {}) {
   });
 }
 
+// showUndoBar 在发送后显示撤回倒计时浮条；倒计时内点击可拦截未释放的引擎提交。
+function showUndoBar(root, ctx, r) {
+  document.querySelectorAll('.undo-bar').forEach((x) => x.remove());
+  const bar = document.createElement('div');
+  bar.className = 'undo-bar';
+  bar.innerHTML = `<span class="undo-dot"></span><span>邮件将在 <b id="undo-left">${Number(r.undo_seconds) || 15}</b> 秒后发出</span>
+    <button class="btn tiny primary" id="undo-btn" type="button">撤回发送</button>`;
+  document.body.appendChild(bar);
+  const until = r.undo_until_ts ? Number(r.undo_until_ts) * 1000 : Date.now() + (Number(r.undo_seconds) || 15) * 1000;
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    clearInterval(tm);
+    bar.remove();
+  };
+  const tick = () => {
+    if (done) return;
+    const left = Math.ceil((until - Date.now()) / 1000);
+    const el = bar.querySelector('#undo-left');
+    if (el) el.textContent = Math.max(0, left);
+    if (left <= 0) {
+      finish();
+      ctx.toast('邮件已由服务器发出');
+      loadFolders(root, ctx);
+      loadList(root, ctx);
+    }
+  };
+  const tm = setInterval(tick, 250);
+  tick();
+  bar.querySelector('#undo-btn').addEventListener('click', async () => {
+    if (done) return;
+    const btn = bar.querySelector('#undo-btn');
+    btn.disabled = true;
+    btn.textContent = '撤回中…';
+    try {
+      await mailApi(ctx, '/mail/submissions/' + encodeURIComponent(r.submission_id) + '/cancel', { method: 'POST', body: '{}' });
+      finish();
+      ctx.toast('已撤回发送，邮件未发出', 'ok');
+      await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = '撤回发送';
+      ctx.toast(e.message, 'bad');
+    }
+  });
+}
+
 function closeCompose() {
   if (composeCtl) { composeCtl.abort(); composeCtl = null; }
   const old = document.getElementById('compose-mask');
@@ -1076,4 +1299,173 @@ export function teardownMail() {
   state.selected = null;
   state.detail = null;
   state.messages = [];
+}
+/* ---------------- 第 7 期：过滤规则与休假自动回复弹窗 ---------------- */
+function closeP7Modal() {
+  document.querySelectorAll('.p7-modal-mask').forEach((x) => x.remove());
+}
+
+function openFiltersModal(root, ctx) {
+  closeP7Modal();
+  const mask = document.createElement('div');
+  mask.className = 'p7-modal-mask';
+  mask.innerHTML = `<div class="p7-modal" role="dialog" aria-label="过滤规则">
+    <div class="sm-audit-head">
+      <h3>服务端过滤规则 · Sieve</h3>
+      <button class="compose-x" id="flt-x" aria-label="关闭">${ICON.close}</button>
+    </div>
+    <div class="p7-modal-body" id="flt-body"><div class="ml-skeleton"></div><div class="ml-skeleton"></div></div>
+    <div class="p7-modal-foot">
+      <button class="btn ghost" id="flt-add" type="button">＋ 添加规则</button>
+      <span class="muted">规则保存在邮件引擎（Sieve 脚本 <code>immutera-rules</code>），对新收到的邮件生效</span>
+      <button class="btn primary" id="flt-save" type="button">保存并生效</button>
+    </div>
+  </div>`;
+  document.body.appendChild(mask);
+  mask.addEventListener('mousedown', (e) => { if (e.target === mask) closeP7Modal(); });
+  mask.querySelector('#flt-x').addEventListener('click', closeP7Modal);
+
+  const fieldOpts = [
+    ['any', '任意位置（发件人/收件人/主题/正文）'], ['from', '发件人'], ['to', '收件人/抄送'], ['subject', '主题'], ['body', '正文'],
+  ];
+  const rowHtml = (r = {}) => `<div class="flt-rule" data-id="${esc(r.id || '')}">
+    <div class="flt-rule-top">
+      <label class="flt-on"><input type="checkbox" class="f-enabled"${r.enabled !== false ? ' checked' : ''}><span>启用</span></label>
+      <input class="f-name c-input" placeholder="规则名称，例如：客户询价自动归档" value="${esc(r.name || '')}" maxlength="80">
+      <button type="button" class="btn tiny danger flt-del" title="删除这条规则">${ICON.trash}</button>
+    </div>
+    <div class="flt-cond">
+      <span class="muted">当</span>
+      <select class="f-field c-select">${fieldOpts.map(([v, l]) => `<option value="${v}"${(r.field || 'any') === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
+      <span class="muted">包含</span>
+      <input class="f-contains c-input" placeholder="关键词（最多 200 字符）" value="${esc(r.contains || '')}" maxlength="200">
+    </div>
+    <div class="flt-actions">
+      <label><span>移动到文件夹</span><input class="f-move c-input" placeholder="可留空，如：客户询价" value="${esc(r.move_to || '')}" maxlength="100"></label>
+      <label><span>打标签</span><input class="f-label c-input" placeholder="可留空，如：询价" value="${esc(r.label || '')}" maxlength="30"></label>
+      <label><span>自动转发到</span><input class="f-forward c-input" placeholder="可留空（整箱最多 1 条转发规则）" value="${esc(r.forward_to || '')}" maxlength="254"></label>
+      <div class="flt-checks">
+        <label><input type="checkbox" class="f-star"${r.star ? ' checked' : ''}><span>加星标</span></label>
+        <label><input type="checkbox" class="f-read"${r.mark_read ? ' checked' : ''}><span>标为已读</span></label>
+      </div>
+    </div>
+  </div>`;
+
+  const bodyEl = mask.querySelector('#flt-body');
+  const collect = () => Array.from(bodyEl.querySelectorAll('.flt-rule')).map((el, i) => ({
+    id: el.dataset.id || '',
+    enabled: el.querySelector('.f-enabled').checked,
+    name: el.querySelector('.f-name').value.trim() || `规则 ${i + 1}`,
+    field: el.querySelector('.f-field').value,
+    contains: el.querySelector('.f-contains').value.trim(),
+    move_to: el.querySelector('.f-move').value.trim(),
+    label: el.querySelector('.f-label').value.trim(),
+    star: el.querySelector('.f-star').checked,
+    mark_read: el.querySelector('.f-read').checked,
+    forward_to: el.querySelector('.f-forward').value.trim(),
+  }));
+
+  ctx.api('/mail/filters').then((data) => {
+    const rules = data.rules || [];
+    bodyEl.innerHTML = rules.length
+      ? rules.map(rowHtml).join('')
+      : `<div class="ml-empty"><b>还没有过滤规则</b><span>点击「添加规则」创建第一条，例如把 subject 包含「询价」的邮件自动移到「客户询价」文件夹并打上标签</span></div>`;
+  }).catch((e) => {
+    bodyEl.innerHTML = `<div class="ml-empty"><b>读取过滤规则失败</b><span>${esc(e.message)}</span></div>`;
+  });
+
+  bodyEl.addEventListener('click', (e) => {
+    const del = e.target.closest('.flt-del');
+    if (del) del.closest('.flt-rule').remove();
+  });
+  mask.querySelector('#flt-add').addEventListener('click', () => {
+    const empty = bodyEl.querySelector('.ml-empty');
+    if (empty) bodyEl.innerHTML = '';
+    bodyEl.insertAdjacentHTML('beforeend', rowHtml({ enabled: true, field: 'any' }));
+    bodyEl.lastElementChild?.querySelector('.f-contains')?.focus();
+  });
+  mask.querySelector('#flt-save').addEventListener('click', async () => {
+    const rules = collect();
+    for (const r of rules) {
+      if (!r.contains) { ctx.toast(`规则「${r.name}」的匹配关键词不能为空`, 'warn'); return; }
+      if (!r.move_to && !r.label && !r.star && !r.mark_read && !r.forward_to) {
+        ctx.toast(`规则「${r.name}」至少设置一个动作（移动/标签/星标/已读/转发）`, 'warn'); return;
+      }
+    }
+    const btn = mask.querySelector('#flt-save');
+    btn.disabled = true; btn.textContent = '同步到邮件引擎…';
+    try {
+      const r = await ctx.api('/mail/filters', { method: 'PUT', body: JSON.stringify({ rules }) });
+      ctx.toast(`过滤规则已保存并生效（启用 ${r.enabled_count} 条 / 共 ${(r.rules || []).length} 条）`, 'ok');
+      closeP7Modal();
+    } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; btn.textContent = '保存并生效'; }
+  });
+}
+
+function isoToLocalInput(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function openVacationModal(root, ctx) {
+  closeP7Modal();
+  const mask = document.createElement('div');
+  mask.className = 'p7-modal-mask';
+  mask.innerHTML = `<div class="p7-modal narrow" role="dialog" aria-label="休假自动回复">
+    <div class="sm-audit-head">
+      <h3>休假自动回复 · Out of Office</h3>
+      <button class="compose-x" id="vac-x" aria-label="关闭">${ICON.close}</button>
+    </div>
+    <div class="p7-modal-body" id="vac-body"><div class="ml-skeleton"></div><div class="ml-skeleton"></div></div>
+    <div class="p7-modal-foot">
+      <span class="muted">由邮件引擎 VacationResponse 自动回复，仅在设定时间段内对来信生效</span>
+      <button class="btn primary" id="vac-save" type="button">保存并生效</button>
+    </div>
+  </div>`;
+  document.body.appendChild(mask);
+  mask.addEventListener('mousedown', (e) => { if (e.target === mask) closeP7Modal(); });
+  mask.querySelector('#vac-x').addEventListener('click', closeP7Modal);
+  const bodyEl = mask.querySelector('#vac-body');
+
+  ctx.api('/mail/vacation').then((v) => {
+    bodyEl.innerHTML = `<div class="vac-form">
+      <label class="vac-switch"><input type="checkbox" id="vac-enabled"${v.enabled ? ' checked' : ''}>
+        <span><b>启用休假自动回复</b><em>开启后，在生效时间内收到的邮件会自动回复下面这段内容</em></span></label>
+      <label class="field"><span>自动回复主题</span>
+        <input id="vac-subject" class="c-input" maxlength="200" placeholder="例如：休假中，将在 12 月 28 日返岗" value="${esc(v.subject || '')}">
+      </label>
+      <label class="field"><span>自动回复正文</span>
+        <textarea id="vac-text" rows="6" placeholder="您好，我正在休假，将于 X 月 X 日返岗，紧急事务请联系 xxx@ysdv.cn。">${esc(v.text_body || '')}</textarea>
+      </label>
+      <div class="vac-dates">
+        <label class="field"><span>开始时间（可选，留空=立即生效）</span><input id="vac-from" type="datetime-local" class="c-input" value="${esc(isoToLocalInput(v.from_date || ''))}"></label>
+        <label class="field"><span>结束时间（可选，留空=长期生效）</span><input id="vac-to" type="datetime-local" class="c-input" value="${esc(isoToLocalInput(v.to_date || ''))}"></label>
+      </div>
+      <div class="compose-sig-hint" id="vac-updated">${v.updated_at ? '上次更新：' + esc(fmtFullTime(v.updated_at)) : '尚未在管理端保存过配置'}</div>
+    </div>`;
+  }).catch((e) => {
+    bodyEl.innerHTML = `<div class="ml-empty"><b>读取休假配置失败</b><span>${esc(e.message)}</span></div>`;
+  });
+
+  mask.querySelector('#vac-save').addEventListener('click', async () => {
+    const enabled = mask.querySelector('#vac-enabled')?.checked || false;
+    const subject = mask.querySelector('#vac-subject')?.value.trim() || '';
+    const text_body = mask.querySelector('#vac-text')?.value || '';
+    const fromRaw = mask.querySelector('#vac-from')?.value || '';
+    const toRaw = mask.querySelector('#vac-to')?.value || '';
+    if (enabled && !text_body.trim()) { ctx.toast('启用休假自动回复时正文不能为空', 'warn'); return; }
+    const from_date = fromRaw ? new Date(fromRaw).toISOString() : '';
+    const to_date = toRaw ? new Date(toRaw).toISOString() : '';
+    if (from_date && to_date && new Date(to_date) <= new Date(from_date)) { ctx.toast('结束时间必须晚于开始时间', 'warn'); return; }
+    const btn = mask.querySelector('#vac-save');
+    btn.disabled = true; btn.textContent = '写入邮件引擎…';
+    try {
+      await ctx.api('/mail/vacation', { method: 'PUT', body: JSON.stringify({ enabled, subject, text_body, from_date, to_date }) });
+      ctx.toast(enabled ? '休假自动回复已启用' : '休假自动回复已关闭', 'ok');
+      closeP7Modal();
+    } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; btn.textContent = '保存并生效'; }
+  });
 }

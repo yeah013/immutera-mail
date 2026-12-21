@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"gitee.com/l-zhiyuan/immutera-mail/internal/cloudstore"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/config"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/jmap"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/store"
@@ -37,6 +38,9 @@ type Server struct {
 	revoked  *revokeSet
 	secret   []byte
 	webDir   string
+	cloud    cloudstore.Store
+	cloudMax int64
+	cloudTTL time.Duration
 }
 
 // New 构造 Server；webDir 为白标前端目录。
@@ -60,7 +64,34 @@ func New(cfg config.Config, webDir string) *Server {
 			revoked.Sweep()
 		}
 	}()
-	return &Server{
+	cloudMax := cfg.CloudMaxBytes
+	if cloudMax <= 0 {
+		cloudMax = 2 << 30
+	}
+	cloudTTL := time.Duration(cfg.CloudTTLHours) * time.Hour
+	if cloudTTL <= 0 {
+		cloudTTL = 168 * time.Hour
+	}
+	var cloud cloudstore.Store
+	if strings.EqualFold(cfg.CloudBackend, "s3") {
+		if st, err := cloudstore.NewS3(cloudstore.S3Options{
+			Endpoint: cfg.S3Endpoint, Region: cfg.S3Region, Bucket: cfg.S3Bucket,
+			AccessKey: cfg.S3AccessKey, SecretKey: cfg.S3SecretKey, PathStyle: cfg.S3PathStyle,
+		}); err != nil {
+			log.Printf("[cloud] S3 配置无效，回退本地云盘: %v", err)
+		} else {
+			cloud = st
+		}
+	}
+	if cloud == nil {
+		dir := cfg.CloudDir
+		if strings.TrimSpace(dir) == "" {
+			dir = "cloud-data"
+		}
+		st, _ := cloudstore.NewLocal(dir)
+		cloud = st
+	}
+	srv := &Server{
 		cfg:      cfg,
 		engine:   jmap.New(cfg.EngineURL),
 		admin:    jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount, cfg.EngineUser, cfg.EnginePass),
@@ -70,7 +101,12 @@ func New(cfg config.Config, webDir string) *Server {
 		revoked:  revoked,
 		secret:   secret,
 		webDir:   webDir,
+		cloud:    cloud,
+		cloudMax: cloudMax,
+		cloudTTL: cloudTTL,
 	}
+	srv.startWebhookPoller()
+	return srv
 }
 
 // Handler 返回完整路由。
@@ -82,6 +118,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/session", s.handleLogin)
 	mux.HandleFunc("DELETE /api/v1/session", s.handleLogout)
 	mux.HandleFunc("GET /api/v1/session", s.handleSession)
+	// 第 7 期：超大附件公开提取下载页（凭提取码访问，无需登录）
+	mux.HandleFunc("GET /c/{id}", s.handleCloudPage)
+	mux.HandleFunc("POST /c/{id}", s.handleCloudPageDownload)
 
 	// 管理接口：统一要求管理员会话，普通账号仅能访问邮件/通讯录/日历
 	mux.Handle("GET /api/v1/domains", s.authedAdmin(s.handleDomainList))
@@ -171,6 +210,30 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/mail/drafts", s.authed(s.handleDraftCreate))
 	mux.Handle("PUT /api/v1/mail/drafts/{id}", s.authed(s.handleDraftUpdate))
 	mux.Handle("DELETE /api/v1/mail/drafts/{id}", s.authed(s.handleDraftDelete))
+	// 第 7 期：超大附件、模板/签名、过滤规则/休假自动回复、提交状态与撤回
+	mux.Handle("POST /api/v1/cloud/attachments", s.authed(s.handleCloudUpload))
+	mux.Handle("GET /api/v1/cloud/attachments", s.authed(s.handleCloudList))
+	mux.Handle("DELETE /api/v1/cloud/attachments/{id}", s.authed(s.handleCloudDelete))
+	mux.Handle("GET /api/v1/mail/templates", s.authed(s.handleTemplateList))
+	mux.Handle("GET /api/v1/mail/signature", s.authed(s.handleSignatureGet))
+	mux.Handle("GET /api/v1/mail/filters", s.authed(s.handleFiltersGet))
+	mux.Handle("PUT /api/v1/mail/filters", s.authed(s.handleFiltersSave))
+	mux.Handle("GET /api/v1/mail/vacation", s.authed(s.handleVacationGet))
+	mux.Handle("PUT /api/v1/mail/vacation", s.authed(s.handleVacationSave))
+	mux.Handle("GET /api/v1/mail/submissions/{id}", s.authed(s.handleSubmissionGet))
+	mux.Handle("POST /api/v1/mail/submissions/{id}/cancel", s.authed(s.handleSubmissionCancel))
+	// 第 7 期管理端：模板与强制企业签名档、Webhook 订阅
+	mux.Handle("GET /api/v1/templates", s.authed(s.handleTemplateList))
+	mux.Handle("POST /api/v1/templates", s.authedAdmin(s.handleTemplateCreate))
+	mux.Handle("PUT /api/v1/templates/{id}", s.authedAdmin(s.handleTemplateUpdate))
+	mux.Handle("DELETE /api/v1/templates/{id}", s.authedAdmin(s.handleTemplateDelete))
+	mux.Handle("GET /api/v1/signature", s.authed(s.handleSignatureGet))
+	mux.Handle("PUT /api/v1/signature", s.authedAdmin(s.handleSignatureSave))
+	mux.Handle("GET /api/v1/webhooks", s.authedAdmin(s.handleWebhookList))
+	mux.Handle("POST /api/v1/webhooks", s.authedAdmin(s.handleWebhookCreate))
+	mux.Handle("PUT /api/v1/webhooks/{id}", s.authedAdmin(s.handleWebhookUpdate))
+	mux.Handle("DELETE /api/v1/webhooks/{id}", s.authedAdmin(s.handleWebhookDelete))
+	mux.Handle("POST /api/v1/webhooks/{id}/test", s.authedAdmin(s.handleWebhookTest))
 
 	// 通讯录与日历：走引擎 JMAP Contacts / Calendars，与 CardDAV / CalDAV 数据一致
 	mux.Handle("GET /api/v1/contacts", s.authed(s.handleContactList))

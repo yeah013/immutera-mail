@@ -1832,3 +1832,309 @@ export async function renderDirectory(root, ctx, highlightToken = '') {
     runImport(false);
   });
 }
+
+/* ---------------- 模板与统一企业签名档（第 7 期） ---------------- */
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand('copy'); ta.remove(); return ok;
+  } catch { return false; }
+}
+
+export async function renderTemplates(root, ctx) {
+  let sig, tplData;
+  try {
+    [sig, tplData] = await Promise.all([ctx.api('/signature'), ctx.api('/templates')]);
+  } catch (e) {
+    root.innerHTML = empty('无法读取模板与签名档', e.message);
+    return;
+  }
+  const templates = tplData.templates || [];
+  const rows = templates.map((t) => `
+    <tr>
+      <td><b>${esc(t.name)}</b>${t.owner === '' || !t.owner ? ' <span class="badge info">全局</span>' : ''}</td>
+      <td>${esc(t.subject || '（空主题）')}</td>
+      <td class="muted">${esc(fmtTime(t.updated_at))}</td>
+      <td class="ops">
+        <button class="btn tiny" data-tpl-edit="${esc(t.id)}">编辑</button>
+        <button class="btn tiny danger" data-tpl-del="${esc(t.id)}" data-name="${esc(t.name)}">${ICONS.trash}</button>
+      </td>
+    </tr>`).join('');
+  root.innerHTML = `
+    <section class="page-head">
+      <div>
+        <h2>模板与签名</h2>
+        <p class="sub">邮件模板供写信时一键套用；统一企业签名档启用后由服务端强制追加到所有 Webmail 外发邮件</p>
+      </div>
+      <div class="head-ops">
+        <button class="btn ghost" id="tpl-reload">${ICONS.refresh}<span>刷新</span></button>
+      </div>
+    </section>
+    <div class="p7-grid">
+      <section class="panel-card p7-card">
+        <div class="panel-head"><div><h3>统一企业签名档</h3><p class="muted">强制下发 · 仅对经网关的 Webmail 发信生效（直连 SMTP 客户端不经过网关）</p></div>
+          <span class="badge ${sig.enabled ? 'ok' : 'wait'}" id="sig-state">${sig.enabled ? '已启用' : '未启用'}</span></div>
+        <label class="relay-check"><input type="checkbox" id="sig-enabled"${sig.enabled ? ' checked' : ''}>
+          <span>启用强制统一签名档（所有成员的 Webmail 外发邮件末尾自动追加）</span></label>
+        <label class="field"><span>签名内容</span>
+          <textarea id="sig-text" rows="7" placeholder="例如：&#10;——&#10;深圳市优思迪科技有限公司&#10;联系人：张三 · 0755-xxxxxxx&#10;官网：https://www.ysdv.cn">${esc(sig.text || '')}</textarea>
+          <em>最多 4000 字符；纯文本，自动空一行追加在正文与超大附件链接之后，不重复追加</em>
+        </label>
+        <div class="relay-actions"><button class="btn primary" id="sig-save">保存签名档</button>
+          <span class="muted" id="sig-updated">${sig.updated_at ? '上次更新：' + esc(fmtTime(sig.updated_at)) : ''}</span></div>
+      </section>
+      <section class="panel-card p7-card">
+        <div class="panel-head"><div><h3>邮件模板（${templates.length}）</h3><p class="muted">统一话术、报价单说明、售后回复等常用正文</p></div>
+          <button class="btn primary" id="tpl-new">${ICONS.plus}<span>新建模板</span></button></div>
+        ${templates.length === 0 ? `<div class="p7-empty">还没有模板，点击右上角「新建模板」创建第一条。</div>` : `
+        <div class="table-wrap"><table class="grid">
+          <thead><tr><th>模板名称</th><th>默认主题</th><th>更新时间</th><th>操作</th></tr></thead>
+          <tbody>${rows}</tbody></table></div>`}
+      </section>
+    </div>
+    <div id="tpl-drawer"></div>`;
+
+  root.querySelector('#tpl-reload').addEventListener('click', () => renderTemplates(root, ctx));
+  root.querySelector('#sig-save').addEventListener('click', async () => {
+    const enabled = root.querySelector('#sig-enabled').checked;
+    const text = root.querySelector('#sig-text').value;
+    if (enabled && !text.trim()) { ctx.toast('启用签名档时签名内容不能为空', 'warn'); return; }
+    const btn = root.querySelector('#sig-save');
+    btn.disabled = true;
+    try {
+      const r = await ctx.api('/signature', { method: 'PUT', body: JSON.stringify({ enabled, text }) });
+      root.querySelector('#sig-state').className = `badge ${r.signature.enabled ? 'ok' : 'wait'}`;
+      root.querySelector('#sig-state').textContent = r.signature.enabled ? '已启用' : '未启用';
+      root.querySelector('#sig-updated').textContent = '上次更新：' + fmtTime(r.signature.updated_at);
+      ctx.toast(r.signature.enabled ? '签名档已保存并生效' : '签名档已保存（未启用）', 'ok');
+    } catch (e) { ctx.toast(e.message, 'bad'); }
+    finally { btn.disabled = false; }
+  });
+  root.querySelector('#tpl-new').addEventListener('click', () => templateDrawer(root, ctx, null));
+  root.querySelectorAll('[data-tpl-edit]').forEach((b) => {
+    const t = templates.find((x) => x.id === b.dataset.tplEdit);
+    b.addEventListener('click', () => templateDrawer(root, ctx, t));
+  });
+  root.querySelectorAll('[data-tpl-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      if (!confirm(`删除模板「${b.dataset.name}」？`)) return;
+      try {
+        await ctx.api('/templates/' + encodeURIComponent(b.dataset.tplDel), { method: 'DELETE' });
+        ctx.toast('模板已删除', 'ok');
+        renderTemplates(root, ctx);
+      } catch (e) { ctx.toast(e.message, 'bad'); }
+    });
+  });
+}
+
+function templateDrawer(root, ctx, tpl) {
+  const box = root.querySelector('#tpl-drawer');
+  const editing = !!tpl;
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer wide" id="tpl-form">
+      <h3>${editing ? '编辑模板' : '新建模板'}</h3>
+      <label class="field"><span>模板名称</span>
+        <input id="tpl-name" maxlength="80" required placeholder="例如：报价回复 / 售后跟进" value="${editing ? esc(tpl.name) : ''}">
+      </label>
+      <label class="field"><span>默认主题</span>
+        <input id="tpl-subject" maxlength="400" placeholder="例如：关于您的询价——优思迪科技" value="${editing ? esc(tpl.subject || '') : ''}">
+      </label>
+      <label class="field"><span>正文</span>
+        <textarea id="tpl-body" rows="12" placeholder="模板正文（纯文本），写信时选择后会自动填入">${editing ? esc(tpl.body || '') : ''}</textarea>
+      </label>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="tpl-cancel">取消</button>
+        <button type="submit" class="btn primary">${editing ? '保存' : '创建'}</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#tpl-cancel').addEventListener('click', close);
+  box.querySelector('#tpl-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const payload = {
+      name: box.querySelector('#tpl-name').value.trim(),
+      subject: box.querySelector('#tpl-subject').value.trim(),
+      body: box.querySelector('#tpl-body').value,
+    };
+    if (!payload.name) { ctx.toast('请填写模板名称', 'warn'); return; }
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      if (editing) await ctx.api('/templates/' + encodeURIComponent(tpl.id), { method: 'PUT', body: JSON.stringify(payload) });
+      else await ctx.api('/templates', { method: 'POST', body: JSON.stringify(payload) });
+      ctx.toast(editing ? '模板已更新' : '模板已创建', 'ok');
+      close();
+      renderTemplates(root, ctx);
+    } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; }
+  });
+}
+
+/* ---------------- Webhook 跨系统联动（第 7 期） ---------------- */
+export async function renderWebhooks(root, ctx) {
+  let data, accounts, shared;
+  try {
+    [data, accounts, shared] = await Promise.all([
+      ctx.api('/webhooks'), ctx.api('/accounts').catch(() => ({ items: [] })), ctx.api('/shared-mailboxes').catch(() => ({ items: [] })),
+    ]);
+  } catch (e) {
+    root.innerHTML = empty('无法读取 Webhook 列表', e.message);
+    return;
+  }
+  const hooks = data.webhooks || [];
+  const cards = hooks.map((h) => {
+    const deliveries = (h.deliveries || []).slice().reverse();
+    const dRows = deliveries.map((d) => `<tr>
+        <td>${esc(fmtTime(d.at))}</td><td><code>${esc(d.event)}</code></td>
+        <td>${esc(d.subject || d.message_id || '—')}</td>
+        <td><span class="badge ${d.status === 'ok' ? 'ok' : 'bad'}">${d.status === 'ok' ? '成功' : '失败'}${d.code ? ' · HTTP ' + d.code : ''}</span></td>
+        <td class="muted">${esc(d.error || '')}</td></tr>`).join('');
+    return `<section class="panel-card p7-card">
+      <div class="panel-head">
+        <div><h3>${esc(h.name)} <span class="badge ${h.enabled ? 'ok' : 'wait'}">${h.enabled ? '运行中' : '已停用'}</span>
+          <span class="badge ${h.mailbox_kind === 'shared' ? 'info' : ''}">${h.mailbox_kind === 'shared' ? '共享邮箱' : '普通账号'}</span></h3>
+          <p class="muted">监听 <b>${esc(h.address)}</b> 的新邮件 → <code>${esc(h.url)}</code></p></div>
+        <div class="head-ops">
+          <button class="btn tiny" data-wh-test="${esc(h.id)}">发送测试</button>
+          <button class="btn tiny" data-wh-edit="${esc(h.id)}">编辑</button>
+          <button class="btn tiny danger" data-wh-del="${esc(h.id)}" data-name="${esc(h.name)}">${ICONS.trash}</button>
+        </div>
+      </div>
+      <div class="p7-meta">
+        <span>最近轮询：<b>${esc(h.last_poll_at ? fmtTime(h.last_poll_at) : '尚未轮询')}</b></span>
+        <span>最近结果：<b>${esc(h.last_result || '—')}</b></span>
+        <span>游标：<b>${esc(h.last_seen_at ? fmtTime(h.last_seen_at) : '—')}</b></span>
+      </div>
+      <div class="p7-secret"><span class="muted">签名密钥</span><code>${esc(h.signing_secret || '')}</code>
+        <button class="btn tiny" data-wh-copy="${esc(h.id)}">复制</button>
+        <span class="muted">签名算法：<code>HMAC-SHA256(secret, timestamp + "." + body)</code>，请求头 <code>X-Immutera-Signature</code></span>
+      </div>
+      ${deliveries.length ? `<details class="p7-deliveries"><summary>最近投递记录（${deliveries.length}）</summary>
+        <div class="table-wrap"><table class="grid"><thead><tr><th>时间</th><th>事件</th><th>邮件/主题</th><th>状态</th><th>错误</th></tr></thead>
+        <tbody>${dRows}</tbody></table></div></details>` : '<div class="p7-empty">还没有投递记录；新邮件到达或点击「发送测试」后会在这里显示结果。</div>'}
+    </section>`;
+  }).join('');
+  root.innerHTML = `
+    <section class="page-head">
+      <div>
+        <h2>Webhook 联动</h2>
+        <p class="sub">指定邮箱收到新邮件时，网关按 HMAC-SHA256 签名实时推送到外部系统（客服工单 / 订单跟进 / 审批流）</p>
+      </div>
+      <div class="head-ops">
+        <button class="btn ghost" id="wh-reload">${ICONS.refresh}<span>刷新</span></button>
+        <button class="btn primary" id="wh-new">${ICONS.plus}<span>新建 Webhook</span></button>
+      </div>
+    </section>
+    ${hooks.length === 0 ? empty('还没有 Webhook 订阅', '例如把 service@ 的新邮件推送到工单系统，或把 sales@ 的来信推送到 CRM') : cards}
+    <section class="hint-block">
+      <h3>接入说明</h3>
+      <ol>
+        <li>网关每 5 秒轮询被监听邮箱的收件箱，只推送创建/启用之后收到的新邮件，不回溯历史邮件。</li>
+        <li>POST 请求为 JSON（<code>event: "message.received"</code>，含 from/to/subject/preview/text_body/attachments）；附带 <code>X-Immutera-Timestamp</code>、<code>X-Immutera-Delivery</code>、<code>X-Immutera-Signature</code>。</li>
+        <li>接收端校验：<code>X-Immutera-Signature === "sha256=" + HMAC_SHA256(secret, X-Immutera-Timestamp + "." + rawBody)</code>，建议同时拒绝超过 5 分钟的时间戳防重放。</li>
+        <li>普通账号需要填写邮箱密码用于轮询（AES-GCM 加密保存，不回显）；共享邮箱直接复用已有共享凭据。</li>
+      </ol>
+    </section>
+    <div id="wh-drawer"></div>`;
+
+  root.querySelector('#wh-reload').addEventListener('click', () => renderWebhooks(root, ctx));
+  root.querySelector('#wh-new').addEventListener('click', () => webhookDrawer(root, ctx, null, accounts.items || [], shared.items || []));
+  root.querySelectorAll('[data-wh-edit]').forEach((b) => {
+    const h = hooks.find((x) => x.id === b.dataset.whEdit);
+    b.addEventListener('click', () => webhookDrawer(root, ctx, h, accounts.items || [], shared.items || []));
+  });
+  root.querySelectorAll('[data-wh-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      if (!confirm(`删除 Webhook「${b.dataset.name}」？外部系统将不再收到推送。`)) return;
+      try {
+        await ctx.api('/webhooks/' + encodeURIComponent(b.dataset.whDel), { method: 'DELETE' });
+        ctx.toast('Webhook 已删除', 'ok');
+        renderWebhooks(root, ctx);
+      } catch (e) { ctx.toast(e.message, 'bad'); }
+    });
+  });
+  root.querySelectorAll('[data-wh-copy]').forEach((b) => {
+    const h = hooks.find((x) => x.id === b.dataset.whCopy);
+    b.addEventListener('click', async () => {
+      const ok = await copyText(h?.signing_secret || '');
+      ctx.toast(ok ? '签名密钥已复制' : '复制失败，请手动选择复制', ok ? 'ok' : 'warn');
+    });
+  });
+  root.querySelectorAll('[data-wh-test]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      b.disabled = true; b.textContent = '发送中…';
+      try {
+        const r = await ctx.api('/webhooks/' + encodeURIComponent(b.dataset.whTest) + '/test', { method: 'POST', body: '{}' });
+        ctx.toast(r.ok ? '测试推送成功，接收端返回 2xx' : `测试推送失败：${r.delivery?.error || '请检查接收地址'}`, r.ok ? 'ok' : 'bad');
+        renderWebhooks(root, ctx);
+      } catch (e) { ctx.toast(e.message, 'bad'); b.disabled = false; b.textContent = '发送测试'; }
+    });
+  });
+}
+
+function webhookDrawer(root, ctx, h, accounts, shared) {
+  const box = root.querySelector('#wh-drawer');
+  const editing = !!h;
+  const opts = [
+    ...accounts.map((a) => `<option value="${esc(a.address)}">${esc(a.address)}（普通账号）</option>`),
+    ...shared.map((m) => `<option value="${esc(m.address)}">${esc(m.address)}（共享邮箱）</option>`),
+  ].join('');
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer wide" id="wh-form">
+      <h3>${editing ? '编辑 Webhook' : '新建 Webhook'}</h3>
+      <label class="field"><span>名称</span>
+        <input id="wh-name" maxlength="80" placeholder="例如：客服工单 / 销售线索" value="${editing ? esc(h.name) : ''}">
+      </label>
+      <label class="field"><span>被监听的邮箱</span>
+        ${editing ? `<input value="${esc(h.address)}" disabled>` : `<select id="wh-address" required><option value="">请选择邮箱账号或共享邮箱</option>${opts}</select>`}
+        <em>${editing ? '监听邮箱创建后不可修改' : '该邮箱收件箱收到新邮件时触发推送'}</em>
+      </label>
+      <label class="field"><span>接收地址（URL）</span>
+        <input id="wh-url" type="url" required placeholder="https://your-system.example.com/hooks/immutera-mail" value="${editing ? esc(h.url) : ''}">
+      </label>
+      <label class="field"><span>邮箱密码（仅普通账号需要）</span>
+        <input id="wh-pwd" type="password" autocomplete="new-password" placeholder="${editing ? (h.mailbox_kind === 'shared' ? '共享邮箱无需填写密码' : (h.has_mailbox_password ? '已保存，留空保持不变' : '必填：该邮箱的登录密码')) : '共享邮箱无需填写；普通账号必填'}">
+        <em>AES-GCM 加密保存在网关，仅用于后台轮询收件箱，不回显、不落入日志</em>
+      </label>
+      <label class="field"><span>签名密钥（可选）</span>
+        <input id="wh-secret" maxlength="200" placeholder="${editing ? '留空保持不变' : '留空自动生成 whsec_ 开头的随机密钥'}" value="">
+        <em>接收端用同一密钥校验 HMAC-SHA256 签名</em>
+      </label>
+      <label class="relay-check"><input type="checkbox" id="wh-enabled"${(!editing || h.enabled) ? ' checked' : ''}><span>启用订阅</span></label>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="wh-cancel">取消</button>
+        <button type="submit" class="btn primary">${editing ? '保存' : '创建'}</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#wh-cancel').addEventListener('click', close);
+  box.querySelector('#wh-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const payload = {
+      name: box.querySelector('#wh-name').value.trim(),
+      url: box.querySelector('#wh-url').value.trim(),
+      mailbox_password: box.querySelector('#wh-pwd').value,
+      signing_secret: box.querySelector('#wh-secret').value.trim(),
+      enabled: box.querySelector('#wh-enabled').checked,
+    };
+    if (!editing) {
+      payload.address = box.querySelector('#wh-address')?.value || '';
+      if (!payload.address) { ctx.toast('请选择被监听的邮箱', 'warn'); return; }
+    }
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      if (editing) await ctx.api('/webhooks/' + encodeURIComponent(h.id), { method: 'PUT', body: JSON.stringify(payload) });
+      else await ctx.api('/webhooks', { method: 'POST', body: JSON.stringify(payload) });
+      ctx.toast(editing ? 'Webhook 已更新' : 'Webhook 已创建', 'ok');
+      close();
+      renderWebhooks(root, ctx);
+    } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; }
+  });
+}

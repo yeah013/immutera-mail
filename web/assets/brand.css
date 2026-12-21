@@ -1246,3 +1246,136 @@ a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6)
   .panel-card { padding: 16px 14px; }
   .panel-card .field select { max-width: none; }
 }
+
+/* ================= 第 7 期：云附件 / 定时撤回 / 模板签名 / Sieve 规则 / Webhook ================= */
+.mb-tools { display: flex; gap: 6px; margin: -2px 0 10px; }
+.mb-tools .btn { flex: 1; justify-content: center; height: 28px; font-size: 11.5px; }
+.ml-label {
+  display: inline-block; margin-right: 5px; padding: 1px 6px; border-radius: 999px;
+  background: var(--brand-soft); color: var(--brand); font-size: 10.5px; font-weight: 600;
+  vertical-align: 1px; line-height: 1.5; max-width: 110px; overflow: hidden; text-overflow: ellipsis;
+}
+.mr-labels { display: flex; flex-wrap: wrap; gap: 6px; margin: -8px 0 14px; }
+.mr-labels .ml-label { margin-right: 0; font-size: 11px; padding: 2px 9px; }
+
+/* 写信抽屉扩展 */
+.compose { height: min(740px, 92vh); }
+.cf select.c-select, .cf input.c-input, .p7-modal .c-select, .p7-modal .c-input {
+  height: 30px; border: 1px solid var(--line); border-radius: 7px; padding: 0 9px;
+  background: var(--surface); color: var(--ink); font-family: inherit; font-size: 13px; outline: none;
+}
+.cf select.c-select { flex: 1; min-width: 0; }
+.cf input.c-input { flex: 1; min-width: 0; }
+.cf select.c-select:focus, .cf input.c-input:focus { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.compose-sched { flex: 1; display: flex; gap: 8px; align-items: center; min-width: 0; }
+.compose-sched .c-select { flex: 1.15; min-width: 0; }
+.compose-sched .c-input { flex: 1; min-width: 0; }
+.compose-sched .c-select:disabled { opacity: .45; }
+.compose-sig-hint {
+  margin: 6px 0 2px; padding: 8px 10px; border-radius: 8px; background: var(--brand-soft);
+  color: var(--ink-2); font-size: 12px; line-height: 1.55;
+}
+.compose-sig-hint[hidden] { display: none; }
+.compose-sig-hint b { color: var(--brand); }
+.c-cloud-tip { display: block; flex: 1; font-style: normal; font-size: 11.5px; color: var(--ink-3); line-height: 1.5; }
+.cf > em.c-cloud-tip { margin: 0; }
+.compose-clouds { flex: 1; display: flex; flex-wrap: wrap; gap: 6px; }
+.compose-clouds[hidden] { display: none; }
+.c-att.c-cloud { border-color: color-mix(in srgb, var(--brand) 45%, var(--line)); background: var(--brand-soft); }
+.c-att.c-cloud b { color: var(--brand); letter-spacing: .06em; }
+.cf.grow textarea { min-height: 150px; }
+
+/* 发送后撤回倒计时浮条 */
+.undo-bar {
+  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 90;
+  display: flex; align-items: center; gap: 10px; padding: 11px 14px 11px 16px;
+  background: var(--nav-bg, #14201f); color: var(--nav-on, #fff); border-radius: 999px;
+  box-shadow: 0 16px 44px rgba(0,0,0,.35); font-size: 13px; animation: rise .22s var(--ease, ease);
+}
+.undo-bar b { color: #fbbf24; font-size: 15px; min-width: 18px; display: inline-block; text-align: center; }
+.undo-dot { width: 8px; height: 8px; border-radius: 50%; background: #fbbf24; animation: pulse 1s infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+.undo-bar .btn.primary { background: #fff; color: #14201f; border-color: #fff; font-weight: 700; }
+.undo-bar .btn.primary:hover { background: #e2e8f0; }
+
+/* 弹窗（过滤规则 / 休假回复） */
+.p7-modal-mask {
+  position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center;
+  padding: 20px; background: rgba(15, 23, 42, .45); backdrop-filter: blur(3px);
+}
+.p7-modal {
+  width: 900px; max-width: 96vw; max-height: 90vh; display: flex; flex-direction: column;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 16px;
+  box-shadow: 0 24px 70px rgba(0,0,0,.32); overflow: hidden;
+}
+.p7-modal.narrow { width: 640px; }
+.p7-modal .sm-audit-head { flex: 0 0 auto; padding: 16px 20px; border-bottom: 1px solid var(--line); }
+.p7-modal-body { flex: 1; overflow: auto; padding: 16px 20px; min-height: 160px; }
+.p7-modal-foot {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 12px; padding: 12px 20px;
+  border-top: 1px solid var(--line); background: var(--surface-2);
+}
+.p7-modal-foot .muted { flex: 1; font-size: 12px; line-height: 1.5; }
+.p7-modal-foot .btn { flex: 0 0 auto; }
+.flt-rule {
+  border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;
+  background: var(--surface); box-shadow: 0 2px 8px rgba(15,23,42,.04);
+}
+.flt-rule-top { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.flt-rule-top .f-name { flex: 1; }
+.flt-on { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.flt-on input, .flt-checks input { accent-color: var(--brand); }
+.flt-cond { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.flt-cond .c-select { flex: 0 0 230px; }
+.flt-cond .f-contains { flex: 1; }
+.flt-cond .muted { font-size: 12px; white-space: nowrap; }
+.flt-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 10px; align-items: end; }
+.flt-actions > label > span { display: block; font-size: 11px; color: var(--ink-3); margin-bottom: 4px; }
+.flt-actions .c-input { width: 100%; }
+.flt-checks { grid-column: 1 / -1; display: flex; gap: 18px; font-size: 12.5px; color: var(--ink-2); padding-top: 2px; }
+.flt-checks label { display: inline-flex; align-items: center; gap: 5px; }
+.vac-form .vac-switch {
+  display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; margin-bottom: 14px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); cursor: pointer;
+}
+.vac-form .vac-switch input { margin-top: 3px; width: 16px; height: 16px; accent-color: var(--brand); }
+.vac-form .vac-switch b { display: block; font-size: 13.5px; }
+.vac-form .vac-switch em { display: block; font-style: normal; font-size: 12px; color: var(--ink-3); margin-top: 3px; }
+.vac-form .field { display: block; margin-bottom: 12px; }
+.vac-form .field > span { display: block; font-size: 12px; color: var(--ink-2); margin-bottom: 5px; }
+.vac-form .field input, .vac-form .field textarea {
+  width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  font-family: inherit; font-size: 13px; color: var(--ink); background: var(--surface); outline: none;
+}
+.vac-form .field textarea { resize: vertical; line-height: 1.6; }
+.vac-form .field input:focus, .vac-form .field textarea:focus { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.vac-dates { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+/* 管理台：模板签名 / Webhook */
+.p7-grid { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 16px; align-items: start; }
+.p7-card { margin-bottom: 16px; }
+.p7-empty { padding: 26px 14px; text-align: center; font-size: 12.5px; color: var(--ink-3); line-height: 1.7; }
+.p7-meta { display: flex; flex-wrap: wrap; gap: 8px 22px; padding: 10px 12px; margin-bottom: 10px; border-radius: 10px; background: var(--surface-2); font-size: 12.5px; color: var(--ink-3); }
+.p7-meta b { color: var(--ink-2); font-weight: 600; }
+.p7-secret { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 12px; }
+.p7-secret code { padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); color: var(--ink); font-size: 11.5px; word-break: break-all; }
+.p7-secret .muted { margin-left: auto; }
+.p7-deliveries { margin-top: 4px; }
+.p7-deliveries summary { cursor: pointer; font-size: 12.5px; color: var(--brand); font-weight: 600; padding: 6px 0; }
+.p7-deliveries .table-wrap { margin-top: 8px; }
+.panel-card .relay-actions { display: flex; align-items: center; gap: 12px; margin-top: 6px; }
+
+@media (max-width: 980px) {
+  .p7-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  .compose { height: 94vh; width: 100vw; max-width: 100vw; }
+  .compose-sched { flex-direction: column; align-items: stretch; }
+  .flt-actions { grid-template-columns: 1fr; }
+  .flt-cond { flex-wrap: wrap; }
+  .flt-cond .c-select { flex: 1 1 100%; }
+  .vac-dates { grid-template-columns: 1fr; }
+  .p7-modal-mask { padding: 0; }
+  .p7-modal, .p7-modal.narrow { width: 100vw; max-width: 100vw; height: 100vh; max-height: 100vh; border-radius: 0; }
+  .undo-bar { width: calc(100vw - 24px); justify-content: center; }
+}

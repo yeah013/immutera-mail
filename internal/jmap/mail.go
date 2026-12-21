@@ -8,6 +8,7 @@ package jmap
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -71,6 +73,7 @@ type MessageSummary struct {
 	Size          int64     `json:"size"`
 	HasAttachment bool      `json:"has_attachment"`
 	Draft         bool      `json:"draft,omitempty"`
+	Labels        []string  `json:"labels,omitempty"` // Sieve addflag "label-<hex>" 解出的自定义标签
 }
 
 // MessageDetail 在摘要之上带正文与附件清单。
@@ -573,7 +576,26 @@ func toSummary(o map[string]any) MessageSummary {
 		Size:          int64(fnum(o["size"])),
 		HasAttachment: o["hasAttachment"] == true,
 		Draft:         kw["$draft"] == true,
+		Labels:        decodeLabels(kw),
 	}
+}
+
+// decodeLabels 把 Sieve 规则写入的 label-<hex> 关键字还原成可读标签文本。
+func decodeLabels(kw map[string]any) []string {
+	if len(kw) == 0 {
+		return nil
+	}
+	var out []string
+	for k, v := range kw {
+		if v != true || !strings.HasPrefix(k, "label-") {
+			continue
+		}
+		if b, err := hex.DecodeString(strings.TrimPrefix(k, "label-")); err == nil && len(b) > 0 {
+			out = append(out, string(b))
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func parseAddrs(v any) []Address {
@@ -913,21 +935,36 @@ func (m *MailService) UploadBlob(ctx context.Context, name, ctype string, data [
 	return &Attachment{BlobID: blobID, Name: name, Type: ctype, Size: rsize}, nil
 }
 
-// Send 通过 JMAP 提交一封信：
+// SendResult 是一次发信提交的结果：草稿 id、提交 id（可用于撤回/查询）与计划发出时间。
+type SendResult struct {
+	DraftID      string `json:"draft_id"`
+	SubmissionID string `json:"submission_id,omitempty"`
+	SendAt       string `json:"send_at,omitempty"`
+	UndoStatus   string `json:"undo_status,omitempty"`
+}
+
+// Send 通过 JMAP 立即提交一封信，保持旧调用方的 (draftID, error) 签名。
+func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
+	r, err := m.SendWithHold(ctx, out, 0)
+	return r.DraftID, err
+}
+
+// SendWithHold 通过 JMAP 提交一封信；hold>0 时使用 FUTURERELEASE 的 HOLDFOR 信封参数，
+// 由引擎在 hold 时长后释放，期间可通过 CancelSubmission 以 undoStatus=canceled 撤回。
 //  1. 若带了已有草稿标识则先覆盖其内容，否则在草稿箱新建邮件（$draft）；
 //  2. EmailSubmission/set 以发件身份提交；
 //  3. 成功后引擎按 onSuccessUpdateEmail 把它移入已发送并去掉草稿标记。
-func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
+func (m *MailService) SendWithHold(ctx context.Context, out Outgoing, hold time.Duration) (SendResult, error) {
 	if len(out.To)+len(out.Cc)+len(out.Bcc) == 0 {
-		return "", fmt.Errorf("%w: no recipients", ErrRejected)
+		return SendResult{}, fmt.Errorf("%w: no recipients", ErrRejected)
 	}
 	draftsID, sentID, err := m.mailboxPair(ctx)
 	if err != nil {
-		return "", err
+		return SendResult{}, err
 	}
 	identity, err := m.senderIdentity(ctx)
 	if err != nil {
-		return "", err
+		return SendResult{}, err
 	}
 
 	draftID := strings.TrimSpace(out.DraftID)
@@ -944,16 +981,16 @@ func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
 			"create": map[string]any{"draft": m.draftEmail(draftsID, out)},
 		})
 		if err != nil {
-			return "", err
+			return SendResult{}, err
 		}
 		if msg := setResult("Email/set", args); msg != "" {
-			return "", fmt.Errorf("%w: %s", ErrConflict, msg)
+			return SendResult{}, fmt.Errorf("%w: %s", ErrConflict, msg)
 		}
 		created, _ := args["created"].(map[string]any)
 		draft, _ := created["draft"].(map[string]any)
 		draftID = str(draft["id"])
 		if draftID == "" {
-			return "", fmt.Errorf("%w: engine did not return draft id", ErrBadPayload)
+			return SendResult{}, fmt.Errorf("%w: engine did not return draft id", ErrBadPayload)
 		}
 	}
 
@@ -962,11 +999,16 @@ func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
 	for _, a := range append(append(append([]string{}, out.To...), out.Cc...), out.Bcc...) {
 		rcpt = append(rcpt, map[string]any{"email": a})
 	}
+	mailFrom := map[string]any{"email": m.User.Address}
+	if hold > 0 {
+		// Stalwart 的 FUTURERELEASE 使用 envelope.mailFrom.parameters.HOLDFOR（秒，字符串）。
+		mailFrom["parameters"] = map[string]any{"HOLDFOR": strconv.Itoa(int(hold.Seconds()))}
+	}
 	sub := map[string]any{
 		"emailId":    draftID,
 		"identityId": identity.ID,
 		"envelope": map[string]any{
-			"mailFrom": map[string]any{"email": m.User.Address},
+			"mailFrom": mailFrom,
 			"rcptTo":   rcpt,
 		},
 	}
@@ -988,15 +1030,22 @@ func (m *MailService) Send(ctx context.Context, out Outgoing) (string, error) {
 	}
 	res, err := m.User.do(ctx, using, [][]any{{"EmailSubmission/set", callArgs, "s0"}})
 	if err != nil {
-		return "", err
+		return SendResult{}, err
 	}
 	if len(res) == 0 {
-		return "", fmt.Errorf("%w: empty response", ErrBadPayload)
+		return SendResult{}, fmt.Errorf("%w: empty response", ErrBadPayload)
 	}
 	if msg := setResult("EmailSubmission/set", res[0].Args); msg != "" {
-		return "", fmt.Errorf("%w: %s", ErrConflict, msg)
+		return SendResult{}, fmt.Errorf("%w: %s", ErrConflict, msg)
 	}
-	return draftID, nil
+	created, _ := res[0].Args["created"].(map[string]any)
+	subObj, _ := created["sub"].(map[string]any)
+	return SendResult{
+		DraftID:      draftID,
+		SubmissionID: str(subObj["id"]),
+		SendAt:       str(subObj["sendAt"]),
+		UndoStatus:   str(subObj["undoStatus"]),
+	}, nil
 }
 
 func addrList(list []string) []any {
