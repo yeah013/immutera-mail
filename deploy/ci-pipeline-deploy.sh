@@ -50,12 +50,24 @@ chmod 700 "$HOME_DIR/.ssh"
 KEY="$HOME_DIR/.ssh/im_deploy_key"
 umask 077
 
+clean_seg() {
+  v=$(printf '%s' "$1" | tr -d ' \t\r\n')
+  case "$v" in
+    IM_DEPLOY_KEY_*=*) v=${v#*=} ;;
+  esac
+  printf '%s' "$v" | sed 's/^=*//'
+}
+
 echo "[ci] preparing deploy key..."
-echo "[ci] key lens: 1=${#IM_DEPLOY_KEY_1} 2=${#IM_DEPLOY_KEY_2} 3=${#IM_DEPLOY_KEY_3} b64=${#IM_DEPLOY_KEY_B64}"
-if [ -n "${IM_DEPLOY_KEY_B64:-}" ]; then
-  printf '%s' "$IM_DEPLOY_KEY_B64" | tr -d '\r\n ' | base64 -d > "$KEY"
-elif [ -n "${IM_DEPLOY_KEY_1:-}" ]; then
-  printf '%s%s%s' "$IM_DEPLOY_KEY_1" "${IM_DEPLOY_KEY_2:-}" "${IM_DEPLOY_KEY_3:-}" | tr -d '\r\n ' | base64 -d > "$KEY"
+K1=$(clean_seg "${IM_DEPLOY_KEY_1:-}")
+K2=$(clean_seg "${IM_DEPLOY_KEY_2:-}")
+K3=$(clean_seg "${IM_DEPLOY_KEY_3:-}")
+KB=$(clean_seg "${IM_DEPLOY_KEY_B64:-}")
+echo "[ci] key lens: 1=${#K1} 2=${#K2} 3=${#K3} b64=${#KB}"
+if [ -n "$KB" ]; then
+  printf '%s' "$KB" | base64 -d > "$KEY"
+elif [ -n "$K1" ]; then
+  printf '%s%s%s' "$K1" "$K2" "$K3" | base64 -d > "$KEY"
 else
   echo "ERROR: missing IM_DEPLOY_KEY_B64 or IM_DEPLOY_KEY_1~3" >&2
   exit 1
