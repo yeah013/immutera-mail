@@ -313,6 +313,8 @@ type Registry struct {
 	pushAccounts    map[string]PushAccount
 	security        map[string]*AccountSecurity
 	loginEvents     []LoginEvent
+	dlpPolicies     map[string]*DLPPolicy
+	dlpApprovals    []*DLPApproval
 }
 
 type persistedState struct {
@@ -336,6 +338,8 @@ type persistedState struct {
 	PushAccounts      []PushAccount              `json:"push_accounts,omitempty"`
 	AccountSecurity   []AccountSecurity          `json:"account_security,omitempty"`
 	LoginEvents       []LoginEvent               `json:"login_events,omitempty"`
+	DLPPolicies       map[string]*DLPPolicy      `json:"dlp_policies,omitempty"`
+	DLPApprovals      []DLPApproval              `json:"dlp_approvals,omitempty"`
 }
 
 // New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
@@ -367,6 +371,7 @@ func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
 		pushSubs:        make(map[string]*PushSubscription),
 		pushAccounts:    make(map[string]PushAccount),
 		security:        make(map[string]*AccountSecurity),
+		dlpPolicies:     make(map[string]*DLPPolicy),
 		path:            strings.TrimSpace(statePath),
 	}
 	if strings.TrimSpace(dbURL) != "" {
@@ -567,6 +572,22 @@ func (r *Registry) decodeState(raw []byte) error {
 		st.LoginEvents[i].Address = strings.ToLower(strings.TrimSpace(st.LoginEvents[i].Address))
 	}
 	r.loginEvents = st.LoginEvents
+	for tid, pol := range st.DLPPolicies {
+		if pol == nil {
+			continue
+		}
+		cp := cloneDLPPolicy(*pol)
+		cp.TenantID = normalizeTenantID(tid)
+		r.dlpPolicies[cp.TenantID] = &cp
+	}
+	for i := range st.DLPApprovals {
+		a := cloneDLPApproval(st.DLPApprovals[i])
+		if a.ID == "" {
+			continue
+		}
+		a.TenantID = normalizeTenantID(a.TenantID)
+		r.dlpApprovals = append(r.dlpApprovals, &a)
+	}
 	return nil
 }
 
@@ -630,6 +651,8 @@ func (r *Registry) saveLocked() {
 		PushAccounts:      make([]PushAccount, 0, len(r.pushAccounts)),
 		AccountSecurity:   make([]AccountSecurity, 0, len(r.security)),
 		LoginEvents:       r.loginEvents,
+		DLPPolicies:       r.dlpPolicies,
+		DLPApprovals:      make([]DLPApproval, 0, len(r.dlpApprovals)),
 	}
 	for _, t := range r.tenants {
 		st.Tenants = append(st.Tenants, *t)
@@ -664,6 +687,10 @@ func (r *Registry) saveLocked() {
 	for _, sec := range r.security {
 		st.AccountSecurity = append(st.AccountSecurity, *sec)
 	}
+	for _, a := range r.dlpApprovals {
+		st.DLPApprovals = append(st.DLPApprovals, cloneDLPApproval(*a))
+	}
+	sort.Slice(st.DLPApprovals, func(i, j int) bool { return st.DLPApprovals[i].CreatedAt.Before(st.DLPApprovals[j].CreatedAt) })
 	sort.Slice(st.Tenants, func(i, j int) bool { return st.Tenants[i].ID < st.Tenants[j].ID })
 	sort.Slice(st.Domains, func(i, j int) bool { return st.Domains[i].Name < st.Domains[j].Name })
 	sort.Slice(st.Accounts, func(i, j int) bool { return st.Accounts[i].Address < st.Accounts[j].Address })

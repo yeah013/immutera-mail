@@ -172,6 +172,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/archive/messages/{id}", s.authed(s.handleArchiveDetail))
 	mux.Handle("GET /api/v1/archive/messages/{id}/raw", s.authed(s.handleArchiveRaw))
 	mux.Handle("POST /api/v1/archive/messages/{id}/hold", s.authed(s.handleArchiveHold))
+
+	// 第 3 阶段：DLP 外发防泄漏与审批
+	mux.Handle("GET /api/v1/dlp", s.authed(s.handleDLPOverview))
+	mux.Handle("PUT /api/v1/dlp/policy", s.authed(s.handleDLPPolicySave))
+	mux.Handle("POST /api/v1/dlp/approvals/{id}/decide", s.authed(s.handleDLPApprovalDecide))
+	mux.Handle("POST /api/v1/dlp/approvals/{id}/cancel", s.authed(s.handleDLPApprovalCancel))
+	mux.Handle("GET /api/v1/dlp/approvals/mine", s.authed(s.handleDLPMyApprovals))
 	// 第 7 期：超大附件公开提取下载页（凭提取码访问，无需登录）
 	mux.HandleFunc("GET /c/{id}", s.handleCloudPage)
 	mux.HandleFunc("POST /c/{id}", s.handleCloudPageDownload)

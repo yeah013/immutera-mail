@@ -1600,3 +1600,23 @@ a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6)
 .ar-table td.ops .btn { margin-left: 4px; }
 .ar-table td.ops .btn:first-child { margin-left: 0; }
 @media (max-width: 760px) { .ar-filter { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* DLP 与外发审批 */
+.ar-filter .field textarea {
+  width: 100%; max-width: 100%; box-sizing: border-box; padding: 9px 10px; resize: vertical;
+  font-family: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line-strong); border-radius: 9px; outline: none; line-height: 1.6;
+}
+.ar-filter .field textarea:focus { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.dlp-select {
+  height: 36px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: 9px;
+  background: var(--surface); color: var(--ink); font-family: inherit; font-size: 13px; outline: none;
+}
+.dlp-depts { border-top: 1px solid var(--line); padding-top: 12px; }
+.dlp-depts-title { display: block; font-size: 12px; color: var(--ink-2); font-weight: 500; margin-bottom: 8px; }
+.dlp-dept-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.dlp-dept {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--surface); font-size: 12.5px; cursor: pointer;
+}
+.dlp-dept:hover { border-color: var(--brand); }

@@ -1,0 +1,67 @@
+version: '1.0'
+name: deploy-mail-prod
+displayName: 立言邮构建与生产部署
+triggers:
+  push:
+    branches:
+      include:
+        - main
+variables:
+  DEPLOY_HOST: 118.193.33.166
+  DEPLOY_USER: ubuntu
+stages:
+  - stage:
+      name: build
+      displayName: 构建与测试
+      steps:
+        - step: build@golang
+          name: build_gateway
+          displayName: Go 测试与构建
+          golangVersion: '1.23'
+          commands:
+            - export GOPROXY=https://goproxy.cn
+            - go vet ./...
+            - go test ./...
+            - export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+            - go build -trimpath -ldflags '-s -w' -o dist/immutera-mail-gateway ./cmd/gateway
+            - VERSION=$(sed -n "s/^const VERSION = 'immutera-shell-v\([0-9.]*\)';.*/\1/p" web/sw.js | head -n1)
+            - test -n "$VERSION"
+            - mkdir -p dist/release
+            - cp dist/immutera-mail-gateway dist/release/
+            - tar -czf dist/release/web.tgz -C web .
+            - printf '%s' "$VERSION" > dist/release/VERSION
+            - tar -czf dist/release.tgz -C dist/release .
+            - ls -lh dist/release.tgz
+          artifacts:
+            - name: BUILD_ARTIFACT
+              path:
+                - dist/release.tgz
+          caches:
+            - /go/pkg/mod
+  - stage:
+      name: deploy
+      displayName: 部署到生产
+      steps:
+        - step: shell@agent
+          name: deploy_prod
+          displayName: 部署 mail.ysdv.cn
+          hostGroupID: gitee-go
+          script: |
+            set -eu
+            echo "Downloading build artifact..."
+            curl -fsSL --retry 3 -o /tmp/bundle.tgz "${BUILD_ARTIFACT}"
+            mkdir -p /tmp/bundle && rm -rf /tmp/bundle/*
+            tar -xzf /tmp/bundle.tgz -C /tmp/bundle
+            RELEASE=$(find /tmp/bundle -name release.tgz -type f | head -n1)
+            if [ -z "$RELEASE" ]; then echo "release.tgz not found"; exit 1; fi
+            echo "Deploying $(tar -tzf "$RELEASE" | head -5)..."
+            mkdir -p ~/.ssh && chmod 700 ~/.ssh
+            if [ -n "${IM_DEPLOY_KEY_B64:-}" ]; then
+              printf '%s' "${IM_DEPLOY_KEY_B64}" | base64 -d > ~/.ssh/im_deploy_key
+            elif [ -n "${IM_DEPLOY_KEY_1:-}" ]; then
+              printf '%s%s%s' "${IM_DEPLOY_KEY_1}" "${IM_DEPLOY_KEY_2:-}" "${IM_DEPLOY_KEY_3:-}" | base64 -d > ~/.ssh/im_deploy_key
+            else
+              echo "Missing IM_DEPLOY_KEY_B64 variable"; exit 1
+            fi
+            chmod 600 ~/.ssh/im_deploy_key
+            ssh -i ~/.ssh/im_deploy_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes "${DEPLOY_USER}@${DEPLOY_HOST}" < "$RELEASE"

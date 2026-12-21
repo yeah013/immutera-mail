@@ -3065,3 +3065,364 @@ export async function renderArchive(root, ctx) {
 
   await search(0);
 }
+
+/* ---------------- 第 3 阶段：DLP 与外发审批 ---------------- */
+
+function dlpTypeLabel(t) {
+  return t === 'keyword' ? '敏感词' : t === 'regex' ? '正则匹配' : t === 'attachment' ? '附件类型' : t;
+}
+function dlpActionLabel(a) {
+  return a === 'block' ? '拦截' : a === 'redact' ? '脱敏放行' : a === 'approve' ? '转交审批' : a;
+}
+function dlpActionBadge(a) {
+  const cls = a === 'block' ? 'bad' : a === 'redact' ? 'wait' : 'info';
+  return `<span class="badge ${cls}">${esc(dlpActionLabel(a))}</span>`;
+}
+function dlpSeverityLabel(s) {
+  return s === 'high' ? '高' : s === 'medium' ? '中' : '低';
+}
+function dlpStatusLabel(s) {
+  return ({ pending: '待审批', sending: '发送中', sent: '已通过并发送', rejected: '已驳回', failed: '发送失败', canceled: '已撤回' })[s] || s;
+}
+function dlpStatusBadge(s) {
+  const cls = s === 'sent' ? 'ok' : s === 'pending' || s === 'sending' ? 'wait' : s === 'failed' || s === 'rejected' ? 'bad' : 'info';
+  return `<span class="badge ${cls}">${esc(dlpStatusLabel(s))}</span>`;
+}
+function dlpRuleSummary(r) {
+  if (r.type === 'keyword') return `关键词：${(r.keywords || []).join('、')}`;
+  if (r.type === 'attachment') {
+    const parts = [];
+    if ((r.extensions || []).length) parts.push('扩展名：' + r.extensions.map((x) => '.' + x).join(' '));
+    if ((r.mime_types || []).length) parts.push('MIME：' + r.mime_types.join(' '));
+    return parts.join('；');
+  }
+  const pat = r.pattern || '';
+  return '正则：' + (pat.length > 68 ? pat.slice(0, 68) + '…' : pat);
+}
+
+export async function renderDLP(root, ctx) {
+  const toast = (msg, kind) => ctx.toast ? ctx.toast(msg, kind) : null;
+  let tenantId = '';
+  let data = null;
+  let editingId = '';
+
+  const q = (sel) => root.querySelector(sel);
+  const tenantQuery = () => tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  const load = async () => {
+    data = await ctx.api('/dlp' + tenantQuery());
+    tenantId = data.tenant_id || tenantId;
+  };
+  const policyPayload = () => ({
+    enabled: !!data.enabled,
+    rules: data.rules || [],
+    internal_only_departments: data.internal_only_departments || [],
+  });
+  const savePolicy = async (msg) => {
+    const r = await ctx.api('/dlp/policy' + tenantQuery(), { method: 'PUT', body: JSON.stringify(policyPayload()) });
+    data.enabled = !!r.enabled;
+    data.rules = r.rules || [];
+    data.internal_only_departments = r.internal_only_departments || [];
+    data.updated_at = r.updated_at;
+    toast(msg || 'DLP 策略已保存', 'ok');
+  };
+
+  try { await load(); }
+  catch (e) { root.innerHTML = empty('无法读取 DLP 策略', e.message); return; }
+
+  const syncRuleFields = () => {
+    const type = q('#dlp-r-type')?.value || 'keyword';
+    const isKw = type === 'keyword', isRe = type === 'regex', isAtt = type === 'attachment';
+    const show = (id, on) => { const el = q(id); if (el) el.style.display = on ? '' : 'none'; };
+    show('#dlp-kw-wrap', isKw); show('#dlp-re-wrap', isRe); show('#dlp-att-wrap', isAtt); show('#dlp-mime-wrap', isAtt); show('#dlp-mask-wrap', !isAtt);
+    const act = q('#dlp-r-action');
+    if (act) {
+      const redOpt = act.querySelector('option[value="redact"]');
+      if (redOpt) { redOpt.disabled = isAtt; if (isAtt && act.value === 'redact') act.value = 'approve'; }
+    }
+    if (isKw) { const mw = q('#dlp-mask-wrap'); if (mw) mw.style.display = ''; }
+  };
+
+  const fillRuleForm = (r) => {
+    editingId = r ? r.id : '';
+    q('#dlp-r-name').value = r?.name || '';
+    q('#dlp-r-type').value = r?.type || 'keyword';
+    q('#dlp-r-action').value = r?.action || 'block';
+    q('#dlp-r-sev').value = r?.severity || 'medium';
+    q('#dlp-r-kw').value = (r?.keywords || []).join('\n');
+    q('#dlp-r-re').value = r?.pattern || '';
+    q('#dlp-r-ext').value = (r?.extensions || []).join(',');
+    q('#dlp-r-mime').value = (r?.mime_types || []).join(',');
+    q('#dlp-r-mask').value = r?.mask || '';
+    q('#dlp-rule-save').textContent = r ? '保存修改' : '添加规则';
+    q('#dlp-rule-cancel').hidden = !r;
+    syncRuleFields();
+  };
+
+  const closeDrawer = () => { const d = q('#dlp-drawer'); if (d) d.innerHTML = ''; };
+  const renderDrawer = (a) => {
+    const hits = a.hits || [];
+    const drawer = q('#dlp-drawer');
+    drawer.innerHTML = `<div class="drawer-mask"></div>
+      <div class="drawer wide" role="dialog" aria-modal="true" aria-label="外发审批详情">
+        <h3>外发审批 · ${esc(a.subject || '（无主题）')}</h3>
+        <div class="meta-line">${dlpStatusBadge(a.status)} <span class="muted">· 申请人 ${esc(a.requester)} · ${fmtTime(a.created_at)}</span></div>
+        <div class="notice-box" style="margin:12px 0">
+          <div style="font-size:12px;line-height:1.9">
+            <b>发件邮箱：</b>${esc(a.mailbox)}${a.shared ? '（共享邮箱）' : ''}<br>
+            <b>收件人：</b>${esc((a.to || []).join('、') || '—')}${(a.cc || []).length ? `<br><b>抄送：</b>${esc(a.cc.join('、'))}` : ''}${(a.bcc || []).length ? `<br><b>密送：</b>${esc(a.bcc.join('、'))}` : ''}<br>
+            <b>附件：</b>${(a.attachments || []).length ? esc(a.attachments.map((x) => x.name).join('、')) : '无'}
+          </div>
+        </div>
+        <div class="muted" style="margin:10px 0 6px">命中规则</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">${hits.map((h) => `<span class="badge ${h.action === 'block' ? 'bad' : h.action === 'redact' ? 'wait' : 'info'}">${esc(h.rule_name)} · ${esc(dlpActionLabel(h.action))}${h.field ? ' · ' + esc(h.field) : ''}${h.count ? ' ×' + h.count : ''}</span>`).join('') || '<span class="muted">—</span>'}</div>
+        ${a.send_error ? `<div class="alert show" style="margin:0 0 10px"><span>${esc(a.send_error)}</span></div>` : ''}
+        <div class="muted" style="margin:10px 0 6px">邮件正文（${a.status === 'pending' ? '审批预览' : '提交时快照'}）</div>
+        <pre style="margin:0;padding:12px;background:var(--bg-soft,#f4f4f5);border-radius:8px;white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px">${esc(a.text || '')}</pre>
+        ${a.decision_note ? `<div class="muted" style="margin-top:10px;font-size:12px">审批意见：${esc(a.decision_note)}</div>` : ''}
+        <div class="drawer-ops">
+          <button type="button" class="btn ghost" id="dlp-drawer-close">关闭</button>
+          ${a.status === 'pending' ? `<button type="button" class="btn ghost" id="dlp-drawer-reject">驳回</button><button type="button" class="btn primary" id="dlp-drawer-approve">通过并发送</button>` : ''}
+        </div>
+        ${a.status === 'pending' ? `<label class="field" style="margin-top:12px"><span>审批意见（可选）</span><input id="dlp-note" placeholder="例如：已确认收件方与内容，可以发送"></label>` : ''}
+      </div>`;
+    drawer.querySelector('.drawer-mask').addEventListener('click', closeDrawer);
+    drawer.querySelector('#dlp-drawer-close').addEventListener('click', closeDrawer);
+    const decide = async (decision) => {
+      const note = (q('#dlp-note')?.value || '').trim();
+      const btn = q(decision === 'approve' ? '#dlp-drawer-approve' : '#dlp-drawer-reject');
+      if (btn) { btn.disabled = true; btn.textContent = decision === 'approve' ? '发送中…' : '处理中…'; }
+      try {
+        await ctx.api(`/dlp/approvals/${encodeURIComponent(a.id)}/decide`, { method: 'POST', body: JSON.stringify({ decision, note }) });
+        toast(decision === 'approve' ? '已通过审批并发送邮件' : '已驳回外发申请', 'ok');
+        closeDrawer();
+        await reload();
+      } catch (e) {
+        toast(e.message, 'bad');
+        closeDrawer();
+        await reload().catch(() => {});
+      }
+    };
+    drawer.querySelector('#dlp-drawer-approve')?.addEventListener('click', () => decide('approve'));
+    drawer.querySelector('#dlp-drawer-reject')?.addEventListener('click', () => decide('reject'));
+  };
+
+  async function reload() {
+    await load();
+    renderAll();
+  }
+
+  function renderAll() {
+    const rules = data.rules || [];
+    const approvals = data.approvals || [];
+    const depts = data.departments || [];
+    const internal = data.internal_only_departments || [];
+    const stats = data.stats || {};
+    const tenants = data.tenants || [];
+    const presets = data.presets || [];
+    root.innerHTML = `
+      <section class="page-head">
+        <div>
+          <h2>DLP 与外发审批</h2>
+          <p class="sub">敏感内容扫描 · 自动脱敏/拦截 · 外发审批与部门收发范围控制${ctx.session?.isSuper ? '（平台管理员）' : '（租户级）'}</p>
+        </div>
+        <div class="head-ops">
+          ${ctx.session?.isSuper && tenants.length ? `<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink-2)">租户
+            <select id="dlp-tenant" class="dlp-select">${tenants.map((t) => `<option value="${esc(t.id)}" ${t.id === (data.tenant_id || '') ? 'selected' : ''}>${esc(t.name)}（${esc(t.id)}）</option>`).join('')}</select></label>` : ''}
+          <button class="btn ghost" id="dlp-refresh">${ICONS.refresh}<span>刷新</span></button>
+        </div>
+      </section>
+      <div class="cards">
+        <div class="card"><div class="k">外发防护</div><div class="v small">${data.enabled ? '已启用' : '未启用'}</div><div class="t">${data.enabled ? '发信时实时扫描主题、正文与附件' : '当前不拦截、不脱敏、不转审批'}</div></div>
+        <div class="card"><div class="k">生效规则</div><div class="v">${Number(stats.rules) || rules.filter((r) => r.enabled).length}</div><div class="t">共 ${rules.length} 条规则 · 支持拦截 / 脱敏 / 审批</div></div>
+        <div class="card"><div class="k">待审批外发</div><div class="v">${Number(stats.pending_approvals) || 0}</div><div class="t">通过后由网关以原发件人身份发出</div></div>
+        <div class="card"><div class="k">仅限内部收发部门</div><div class="v">${internal.length}</div><div class="t">${internal.length ? esc(internal.join('、')) : '未限制部门外发范围'}</div></div>
+      </div>
+
+      <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;flex-wrap:wrap">
+          <h3 style="margin:0">外发防护策略</h3>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+              <input type="checkbox" id="dlp-enabled" ${data.enabled ? 'checked' : ''}> <span>启用 DLP 外发防护</span>
+            </label>
+            <button class="btn primary" id="dlp-save" type="button">保存策略</button>
+          </div>
+        </div>
+        <p class="sub" style="margin:0 0 12px">规则命中优先级：拦截 &gt; 转交审批 &gt; 脱敏放行。拦截不消耗当日外发配额；审批单通过后才会真正投递，并继续沿用账号的收件人上限与日限额。</p>
+        <div class="dlp-depts">
+          <span class="dlp-depts-title">仅限内部收发的部门（不能向外域地址发信）</span>
+          ${depts.length ? `<div class="dlp-dept-list">${depts.map((d) => `<label class="dlp-dept"><input type="checkbox" data-dlp-dept="${esc(d)}" ${internal.some((x) => x.toLowerCase() === d.toLowerCase()) ? 'checked' : ''}><span>${esc(d)}</span></label>`).join('')}</div>` : '<div class="muted" style="font-size:12px;margin-top:6px">尚未配置部门；可先在账号管理中为账号设置「所属部门」，或直接保存策略后在此选择。</div>'}
+        </div>
+      </section>
+
+      <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+          <h3 style="margin:0">DLP 规则</h3>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select id="dlp-preset" class="dlp-select"><option value="">套用内置模板…</option>${presets.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}（${esc(dlpActionLabel(p.action))}）</option>`).join('')}</select>
+            <button class="btn ghost" id="dlp-rule-reset" type="button">清空表单</button>
+          </div>
+        </div>
+        <form id="dlp-rule-form" class="ar-filter" style="margin-bottom:14px">
+          <label class="field" style="grid-column:span 2"><span>规则名称</span><input id="dlp-r-name" maxlength="80" placeholder="例如：身份证号外发审批" autocomplete="off"></label>
+          <label class="field"><span>规则类型</span><select id="dlp-r-type"><option value="keyword">敏感词</option><option value="regex">正则匹配</option><option value="attachment">附件类型</option></select></label>
+          <label class="field"><span>处置动作</span><select id="dlp-r-action"><option value="block">拦截</option><option value="redact">脱敏放行</option><option value="approve">转交审批</option></select></label>
+          <label class="field" id="dlp-kw-wrap" style="grid-column:span 2"><span>敏感词（每行或逗号分隔，不区分大小写）</span><textarea id="dlp-r-kw" rows="2" placeholder="报价单&#10;内部机密"></textarea></label>
+          <label class="field" id="dlp-re-wrap" style="grid-column:span 2;display:none"><span>正则表达式（RE2 语法）</span><input id="dlp-r-re" placeholder="例如：[1-9]\\d{5}..." autocomplete="off" spellcheck="false"></label>
+          <label class="field" id="dlp-att-wrap" style="grid-column:span 1;display:none"><span>附件扩展名（逗号分隔）</span><input id="dlp-r-ext" placeholder="zip,rar,7z" autocomplete="off"></label>
+          <label class="field" id="dlp-mime-wrap" style="grid-column:span 1;display:none"><span>MIME 类型（可选）</span><input id="dlp-r-mime" placeholder="application/zip,image/*" autocomplete="off"></label>
+          <label class="field"><span>严重级别</span><select id="dlp-r-sev"><option value="high">高</option><option value="medium" selected>中</option><option value="low">低</option></select></label>
+          <label class="field" id="dlp-mask-wrap"><span>脱敏替换文本（可选）</span><input id="dlp-r-mask" placeholder="默认 ***" autocomplete="off"></label>
+          <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px">
+            <button class="btn ghost" id="dlp-rule-cancel" type="button" hidden>取消编辑</button>
+            <button class="btn primary" id="dlp-rule-save" type="submit">添加规则</button>
+          </div>
+        </form>
+        <div class="table-wrap">
+          <table class="grid ar-table">
+            <thead><tr><th>规则名称</th><th>类型</th><th>匹配条件</th><th>处置</th><th>级别</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+            <tbody>${rules.length ? rules.map((r) => `
+              <tr>
+                <td><b>${esc(r.name)}</b></td>
+                <td class="nowrap">${esc(dlpTypeLabel(r.type))}</td>
+                <td class="wrap" style="font-size:12px"><span class="muted">${esc(dlpRuleSummary(r))}</span></td>
+                <td class="nowrap">${dlpActionBadge(r.action)}</td>
+                <td class="nowrap">${esc(dlpSeverityLabel(r.severity))}</td>
+                <td class="nowrap">${r.enabled ? '<span class="badge ok">启用</span>' : '<span class="badge wait">停用</span>'}</td>
+                <td class="ops"><button type="button" class="btn tiny" data-dlp-edit="${esc(r.id)}">编辑</button><button type="button" class="btn tiny" data-dlp-toggle="${esc(r.id)}">${r.enabled ? '停用' : '启用'}</button><button type="button" class="btn tiny" data-dlp-del="${esc(r.id)}">删除</button></td>
+              </tr>`).join('') : '<tr><td colspan="7"><div class="empty" style="padding:28px 12px"><div class="empty-title">尚未配置 DLP 规则</div><div class="empty-hint">从右上角「套用内置模板」开始，或手动添加敏感词 / 正则 / 附件类型规则</div></div></td></tr>'}</tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px">
+          <h3 style="margin:0">外发审批队列</h3>
+          <span class="muted" style="font-size:12px">待审批 ${Number(stats.pending_approvals) || 0} 条 · 最近 ${approvals.length} 条</span>
+        </div>
+        <div class="table-wrap">
+          <table class="grid ar-table">
+            <thead><tr><th>提交时间</th><th>申请人</th><th>主题</th><th>收件人</th><th>命中规则</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+            <tbody>${approvals.length ? approvals.map((a) => `
+              <tr>
+                <td class="muted nowrap">${fmtTime(a.created_at)}</td>
+                <td class="nowrap"><b class="mono">${esc(a.requester)}</b>${a.shared ? '<div class="muted" style="font-size:11px">共享邮箱 ' + esc(a.mailbox) + '</div>' : ''}</td>
+                <td class="wrap"><b>${esc(a.subject || '（无主题）')}</b></td>
+                <td class="wrap" style="font-size:12px">${esc((a.to || []).join('、') || '—')}</td>
+                <td class="wrap" style="font-size:12px">${(a.hits || []).map((h) => `<span class="badge ${h.action === 'block' ? 'bad' : h.action === 'redact' ? 'wait' : 'info'}">${esc(h.rule_name)}</span>`).join(' ') || '—'}</td>
+                <td class="nowrap">${dlpStatusBadge(a.status)}</td>
+                <td class="ops"><button type="button" class="btn tiny ${a.status === 'pending' ? 'primary' : ''}" data-dlp-view="${esc(a.id)}">${a.status === 'pending' ? '审批' : '详情'}</button></td>
+              </tr>`).join('') : '<tr><td colspan="7"><div class="empty" style="padding:28px 12px"><div class="empty-title">暂无外发审批记录</div><div class="empty-hint">当邮件命中「转交审批」规则时，会出现在这里等待管理员处理</div></div></td></tr>'}</tbody>
+          </table>
+        </div>
+      </section>
+      <div id="dlp-drawer"></div>`;
+
+    // 事件绑定
+    q('#dlp-tenant')?.addEventListener('change', async (ev) => {
+      tenantId = ev.target.value;
+      try { await reload(); } catch (e) { toast(e.message, 'bad'); }
+    });
+    q('#dlp-refresh')?.addEventListener('click', () => reload().catch((e) => toast(e.message, 'bad')));
+    q('#dlp-save')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      data.enabled = !!q('#dlp-enabled')?.checked;
+      data.internal_only_departments = Array.from(root.querySelectorAll('[data-dlp-dept]:checked')).map((x) => x.getAttribute('data-dlp-dept'));
+      try { await savePolicy('DLP 策略已保存'); await reload(); }
+      catch (e) { toast(e.message, 'bad'); btn.disabled = false; }
+    });
+    q('#dlp-r-type')?.addEventListener('change', syncRuleFields);
+    q('#dlp-preset')?.addEventListener('change', (ev) => {
+      const p = (data.presets || []).find((x) => x.id === ev.target.value);
+      if (!p) return;
+      fillRuleForm(null);
+      q('#dlp-r-name').value = p.name;
+      q('#dlp-r-type').value = p.type;
+      q('#dlp-r-action').value = p.action;
+      q('#dlp-r-sev').value = p.severity || 'medium';
+      if (p.type === 'regex') q('#dlp-r-re').value = p.pattern || '';
+      if (p.type === 'attachment') q('#dlp-r-ext').value = (p.extensions || []).join(',');
+      syncRuleFields();
+      ev.target.value = '';
+    });
+    q('#dlp-rule-reset')?.addEventListener('click', () => fillRuleForm(null));
+    q('#dlp-rule-cancel')?.addEventListener('click', () => fillRuleForm(null));
+    const form = q('#dlp-rule-form');
+    form?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const name = q('#dlp-r-name').value.trim();
+      const type = q('#dlp-r-type').value;
+      const action = q('#dlp-r-action').value;
+      if (!name) { toast('请填写规则名称', 'warn'); q('#dlp-r-name').focus(); return; }
+      const rule = { id: editingId || '', name, type, enabled: true, action, severity: q('#dlp-r-sev').value };
+      const mask = q('#dlp-r-mask').value.trim();
+      if (mask) rule.mask = mask;
+      if (type === 'keyword') {
+        const kws = q('#dlp-r-kw').value.split(/[\n,，;；]+/).map((x) => x.trim()).filter(Boolean);
+        if (!kws.length) { toast('请至少填写一个敏感词', 'warn'); q('#dlp-r-kw').focus(); return; }
+        rule.keywords = kws;
+      } else if (type === 'regex') {
+        const pat = q('#dlp-r-re').value.trim();
+        if (!pat) { toast('请填写正则表达式', 'warn'); q('#dlp-r-re').focus(); return; }
+        rule.pattern = pat;
+      } else {
+        const exts = q('#dlp-r-ext').value.split(/[\s,，]+/).map((x) => x.trim().replace(/^\./, '')).filter(Boolean);
+        const mimes = q('#dlp-r-mime').value.split(/[\s,，]+/).map((x) => x.trim()).filter(Boolean);
+        if (!exts.length && !mimes.length) { toast('请填写附件扩展名或 MIME 类型', 'warn'); q('#dlp-r-ext').focus(); return; }
+        rule.extensions = exts; rule.mime_types = mimes;
+      }
+      const btn = q('#dlp-rule-save');
+      btn.disabled = true;
+      try {
+        if (editingId) {
+          const old = (data.rules || []).find((x) => x.id === editingId);
+          if (old) rule.enabled = old.enabled;
+          data.rules = (data.rules || []).map((x) => x.id === editingId ? rule : x);
+        } else {
+          data.rules = [...(data.rules || []), rule];
+        }
+        await savePolicy(editingId ? '规则已更新' : '规则已添加');
+        editingId = '';
+        await reload();
+      } catch (e) { toast(e.message, 'bad'); btn.disabled = false; }
+    });
+    root.querySelectorAll('[data-dlp-edit]').forEach((btn) => btn.addEventListener('click', () => {
+      const r = (data.rules || []).find((x) => x.id === btn.getAttribute('data-dlp-edit'));
+      if (!r) return;
+      fillRuleForm(r);
+      q('#dlp-rule-form')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }));
+    root.querySelectorAll('[data-dlp-toggle]').forEach((btn) => btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-dlp-toggle');
+      const r = (data.rules || []).find((x) => x.id === id);
+      if (!r) return;
+      btn.disabled = true;
+      try {
+        data.rules = data.rules.map((x) => x.id === id ? { ...x, enabled: !x.enabled } : x);
+        await savePolicy(r.enabled ? '规则已停用' : '规则已启用');
+        await reload();
+      } catch (e) { toast(e.message, 'bad'); btn.disabled = false; }
+    }));
+    root.querySelectorAll('[data-dlp-del]').forEach((btn) => btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-dlp-del');
+      const r = (data.rules || []).find((x) => x.id === id);
+      if (!r) return;
+      if (!window.confirm(`确定删除规则「${r.name}」吗？`)) return;
+      btn.disabled = true;
+      try {
+        data.rules = data.rules.filter((x) => x.id !== id);
+        await savePolicy('规则已删除');
+        if (editingId === id) editingId = '';
+        await reload();
+      } catch (e) { toast(e.message, 'bad'); btn.disabled = false; }
+    }));
+    root.querySelectorAll('[data-dlp-view]').forEach((btn) => btn.addEventListener('click', () => {
+      const a = (data.approvals || []).find((x) => x.id === btn.getAttribute('data-dlp-view'));
+      if (a) renderDrawer(a);
+    }));
+    syncRuleFields();
+  }
+
+  renderAll();
+}

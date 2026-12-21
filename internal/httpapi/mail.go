@@ -876,6 +876,59 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		return
 	}
 
+	// 第 3 阶段：DLP 外发扫描与审批。扫描最终主题/正文/附件名；拦截不消耗配额，审批通过后重放发送。
+	policyTenant := s.registry.TenantOfAddress(acc.mailbox)
+	policy := s.registry.GetDLPPolicy(policyTenant)
+	if policy.Enabled {
+		var dlpHits []store.DLPApprovalHit
+		if hit := s.departmentRestrictionHit(policy, policyTenant, actor, &out); hit != nil {
+			dlpHits = append(dlpHits, *hit)
+		}
+		redSubject, redText, ruleHits := evaluateDLPRules(policy, out.Subject, out.Text, in.Attachments)
+		out.Subject, out.Text = redSubject, redText
+		dlpHits = append(dlpHits, ruleHits...)
+		if hasDLPAction(dlpHits, dlpActionBlock) {
+			s.registry.AppendAudit(store.Audit{
+				Actor: actor, Action: "dlp.block", Target: strings.Join(out.To, ","), Result: "blocked",
+				Detail: "主题=" + out.Subject + "；命中=" + dlpHitDetail(dlpHits),
+			})
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"error": "邮件被 DLP 策略拦截：命中「" + dlpHitNames(dlpHits) + "」，请修改后重试",
+				"code":  "DLP_BLOCKED", "hits": dlpHits,
+			})
+			return
+		}
+		if hasDLPAction(dlpHits, dlpActionApprove) {
+			apprAtts := make([]store.DLPApprovalAttachment, 0, len(in.Attachments))
+			for _, att := range in.Attachments {
+				apprAtts = append(apprAtts, store.DLPApprovalAttachment{BlobID: att.BlobID, Name: att.Name, Type: att.Type, Size: att.Size})
+			}
+			saved := s.registry.AddDLPApproval(store.DLPApproval{
+				TenantID: policyTenant, Requester: actor, Mailbox: acc.mailbox,
+				Shared: acc.shared, SharedRole: acc.role, ReplyTo: replyTo, DraftID: out.DraftID,
+				Subject: out.Subject, Text: out.Text,
+				To: append([]string(nil), out.To...), Cc: append([]string(nil), out.Cc...), Bcc: append([]string(nil), out.Bcc...),
+				Attachments: apprAtts, UndoSeconds: in.UndoSeconds, ScheduledAt: strings.TrimSpace(in.ScheduledAt),
+				Hits: dlpHits, Status: "pending",
+			})
+			s.registry.AppendAudit(store.Audit{
+				Actor: actor, Action: "dlp.approve_request", Target: saved.ID, Result: "pending",
+				Detail: "主题=" + out.Subject + "；收件人=" + strings.Join(out.To, ",") + "；命中=" + dlpHitDetail(dlpHits),
+			})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "pending_approval": true, "approval_id": saved.ID,
+				"message": "邮件命中 DLP 规则，已转交管理员审批，通过后才会发出", "hits": dlpHits,
+			})
+			return
+		}
+		if hasDLPAction(dlpHits, dlpActionRedact) {
+			s.registry.AppendAudit(store.Audit{
+				Actor: actor, Action: "dlp.redact", Target: strings.Join(out.To, ","), Result: "redacted",
+				Detail: "主题=" + out.Subject + "；命中=" + dlpHitDetail(dlpHits),
+			})
+		}
+	}
+
 	// 第 7 期：定时发送 / 延迟发送撤回窗口。优先用引擎 FUTURERELEASE（HOLDFOR 秒数）实现，
 	// 网关无需维护定时队列：到点由引擎自动释放，窗口内可撤回（undoStatus=canceled）。
 	var hold time.Duration

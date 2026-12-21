@@ -1259,6 +1259,11 @@ function openCompose(root, ctx, preset = {}) {
       mask.remove();
       document.body.classList.remove('compose-open');
       composeCtl = null;
+      if (r.pending_approval) {
+        ctx.toast(r.message || '邮件已转交管理员审批，通过后才会发出', 'ok');
+        await Promise.all([loadFolders(root, ctx), loadList(root, ctx)]);
+        return;
+      }
       if (r.undo_seconds > 0 && r.submission_id) {
         ctx.toast(`已进入 ${r.undo_seconds} 秒撤回窗口，可在倒计时内撤回`, 'ok');
         showUndoBar(root, ctx, r);
