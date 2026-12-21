@@ -289,7 +289,29 @@ async function dnsDrawer(root, ctx, name) {
     return;
   }
   const records = Array.isArray(data.records) ? data.records : [];
-  const cards = records.map((r, idx) => `
+  const cards = records.map((r) => {
+    const isMX = r.type === 'MX' && r.target;
+    const valueBlock = isMX ? `
+      <div class="dns-value-block">
+        <div class="dns-value-head">
+          <span class="dns-label">优先级</span>
+          <button type="button" class="btn tiny dns-copy" data-copy="${esc(r.priority)}">复制</button>
+        </div>
+        <pre class="dns-value"><code>${esc(r.priority)}</code></pre>
+        <div class="dns-value-head" style="margin-top:10px">
+          <span class="dns-label">邮件服务器（记录值）</span>
+          <button type="button" class="btn tiny dns-copy" data-copy="${esc(r.target)}">复制</button>
+        </div>
+        <pre class="dns-value"><code>${esc(r.target)}</code></pre>
+      </div>` : `
+      <div class="dns-value-block">
+        <div class="dns-value-head">
+          <span class="dns-label">记录值</span>
+          <button type="button" class="btn tiny dns-copy" data-copy="${esc(r.value)}">复制</button>
+        </div>
+        <pre class="dns-value"><code>${esc(r.value)}</code></pre>
+      </div>`;
+    return `
     <article class="dns-card">
       <div class="dns-card-head">
         <div class="dns-card-title">
@@ -297,27 +319,22 @@ async function dnsDrawer(root, ctx, name) {
           <span class="dns-kind">${esc(dnsRecordLabel(r.type))}</span>
         </div>
         <div class="dns-host-row">
-          <span class="dns-label">主机记录</span>
+          <span class="dns-label">主机记录${r.host === '@' ? '（Cloudflare 填 @）' : ''}</span>
           <code class="dns-host">${esc(r.host)}</code>
           <button type="button" class="btn tiny dns-copy" data-copy="${esc(r.host)}">复制</button>
         </div>
       </div>
-      <div class="dns-value-block">
-        <div class="dns-value-head">
-          <span class="dns-label">记录值</span>
-          <button type="button" class="btn tiny dns-copy" data-copy="${esc(r.value)}">复制</button>
-        </div>
-        <pre class="dns-value"><code>${esc(r.value)}</code></pre>
-      </div>
+      ${valueBlock}
       ${r.note ? `<p class="dns-note">${esc(r.note)}</p>` : ''}
-    </article>`).join('');
+    </article>`;
+  }).join('');
 
   box.innerHTML = `<div class="drawer-mask"></div>
     <div class="drawer wide dns-drawer" role="dialog" aria-modal="true" aria-label="${esc(name)} 的 DNS 记录">
       <div class="dns-head">
         <div>
           <h3>${esc(name)} 的 DNS 记录</h3>
-          <p class="sub">共 ${records.length} 条记录。DKIM 公钥已从邮件引擎自动读取，直接复制主机记录和记录值到域名服务商即可。</p>
+          <p class="sub">共 ${records.length} 条记录。MX 的优先级与邮件服务器已拆开显示；DKIM 公钥已从邮件引擎自动读取，按字段复制到域名服务商即可。</p>
           ${data.dkim_error ? `<p class="sub" style="color:var(--danger);margin-top:6px">DKIM 读取提示：${esc(data.dkim_error)}</p>` : ''}
         </div>
         <button class="btn ghost tiny dns-copy-all" id="dk-copy-all">复制全部记录</button>
@@ -343,7 +360,7 @@ async function dnsDrawer(root, ctx, name) {
     });
   });
   box.querySelector('#dk-copy-all')?.addEventListener('click', async () => {
-    const text = records.map((r) => `${r.type}\t${r.host}\t${r.value}`).join('\n');
+    const text = records.map((r) => (r.type === 'MX' && r.target ? `${r.type}\t${r.host}\t${r.target}\t优先级=${r.priority}` : `${r.type}\t${r.host}\t${r.value}`)).join('\n');
     const btn = box.querySelector('#dk-copy-all');
     const ok = await copyPlainText(text);
     if (ok) {

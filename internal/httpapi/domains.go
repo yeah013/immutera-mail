@@ -359,7 +359,11 @@ func (s *Server) handleDomainVerify(w http.ResponseWriter, r *http.Request, acto
 		return
 	}
 	records := []map[string]string{
-		{"type": "MX", "host": "@", "value": "10 mail." + name, "note": "指向邮件引擎的收信主机"},
+		{
+			"type": "MX", "host": "@",
+			"priority": "10", "target": "mail." + name, "value": "10 mail." + name,
+			"note": "Cloudflare 等域名服务商需分开填写：优先级填 10，邮件服务器只填 mail." + name + "（不要带 10 和空格）",
+		},
 		{"type": "TXT", "host": "@", "value": "v=spf1 mx ~all", "note": "声明允许代发的主机"},
 	}
 	dkimErrMsg := ""
