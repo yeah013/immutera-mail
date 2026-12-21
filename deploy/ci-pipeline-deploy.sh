@@ -65,6 +65,10 @@ if [ ! -s "$KEY" ]; then
   echo "ERROR: decoded deploy key is empty" >&2
   exit 1
 fi
+if ! grep -q 'PRIVATE KEY' "$KEY"; then
+  echo "ERROR: decoded deploy key looks invalid (check IM_DEPLOY_KEY_* variables)" >&2
+  exit 1
+fi
 
 echo "[ci] deploying $(du -h "$RELEASE" | cut -f1) bundle to ${USER_NAME}@${HOST}..."
 ssh -i "$KEY" \
