@@ -5,6 +5,7 @@ package httpapi
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 
@@ -164,6 +165,7 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 		Address: addr, DisplayName: name, QuotaBytes: quota, Role: role, Department: department,
 		State: store.StateSynced, LastError: "",
 	})
+	_ = s.storeGatewayCredentials(addr, in.Password)
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "account.create", Target: addr, Result: "synced",
 	})
@@ -508,8 +510,7 @@ func (s *Server) handleAccountOffboard(w http.ResponseWriter, r *http.Request, a
 		apiError(w, err)
 		return
 	}
-	s.registry.RevokeSessions(addr)
-	s.creds.Delete(addr)
+	s.wipeAccountDevices(r.Context(), addr, actor, "离职交接")
 	detail := "接手人=" + successor
 	if keepCopy {
 		detail += "，原邮箱保留副本"
@@ -596,6 +597,12 @@ func (s *Server) handleAccountPasswordReset(w http.ResponseWriter, r *http.Reque
 		apiError(w, err)
 		return
 	}
+	if err := s.storeGatewayCredentials(addr, in.Password); err != nil {
+		log.Printf("[security] 登记网关凭据失败 %s: %v", addr, err)
+	}
+	if sec, ok := s.registry.GetAccountSecurity(addr); ok && sec.EngineSecret != "" {
+		s.syncEngineSecretConsumers(addr, sec.EngineSecret)
+	}
 	s.registry.RevokeSessions(addr)
 	s.creds.Delete(addr)
 	s.registry.AppendAudit(store.Audit{
@@ -627,10 +634,12 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, act
 			return
 		}
 	}
+	s.wipeAccountDevices(r.Context(), addr, actor, "删除账号前回收设备")
 	if err := s.registry.DeleteAccount(addr); err != nil {
 		apiError(w, err)
 		return
 	}
+	s.registry.DeleteAccountSecurity(addr)
 	s.registry.RemoveSharedMember(addr)
 	s.registry.DeletePushForAddress(addr)
 	s.registry.AppendAudit(store.Audit{

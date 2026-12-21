@@ -86,6 +86,34 @@ type Account struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+// AccountSecurity 保存账号在网关侧的安全设置：密码摘要、引擎侧访问密钥密文、
+// 客户端专用密码状态、TOTP 二次验证与恢复码。字段里的密钥均为 AES-GCM 密文或摘要。
+type AccountSecurity struct {
+	Address               string    `json:"address"`
+	PasswordHash          string    `json:"password_hash,omitempty"`
+	EngineSecret          string    `json:"engine_secret,omitempty"`
+	ClientPasswordEnabled bool      `json:"client_password_enabled,omitempty"`
+	ClientPasswordHint    string    `json:"client_password_hint,omitempty"`
+	ClientPasswordSetAt   time.Time `json:"client_password_set_at,omitempty"`
+	MFAEnabled            bool      `json:"mfa_enabled,omitempty"`
+	MFASecret             string    `json:"mfa_secret,omitempty"`
+	MFAPendingSecret      string    `json:"mfa_pending_secret,omitempty"`
+	MFARecoveryHashes     []string  `json:"mfa_recovery_hashes,omitempty"`
+	UpdatedAt             time.Time `json:"updated_at,omitempty"`
+}
+
+// LoginEvent 是一次成功登录的安全记录，用于异地/新设备告警与审计追溯。
+type LoginEvent struct {
+	At        time.Time `json:"at"`
+	Address   string    `json:"address"`
+	TenantID  string    `json:"tenant_id,omitempty"`
+	IP        string    `json:"ip,omitempty"`
+	UserAgent string    `json:"user_agent,omitempty"`
+	Method    string    `json:"method"` // password / mfa / recovery / oidc
+	Anomaly   bool      `json:"anomaly,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+}
+
 // SharedMember 是共享邮箱的一名委派成员，Role 为 readonly / reply / send。
 type SharedMember struct {
 	Address string `json:"address"`
@@ -283,6 +311,8 @@ type Registry struct {
 	webhooks        map[string]*Webhook
 	pushSubs        map[string]*PushSubscription
 	pushAccounts    map[string]PushAccount
+	security        map[string]*AccountSecurity
+	loginEvents     []LoginEvent
 }
 
 type persistedState struct {
@@ -304,6 +334,8 @@ type persistedState struct {
 	Webhooks          []Webhook                  `json:"webhooks,omitempty"`
 	PushSubscriptions []PushSubscription         `json:"push_subscriptions,omitempty"`
 	PushAccounts      []PushAccount              `json:"push_accounts,omitempty"`
+	AccountSecurity   []AccountSecurity          `json:"account_security,omitempty"`
+	LoginEvents       []LoginEvent               `json:"login_events,omitempty"`
 }
 
 // New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
@@ -334,6 +366,7 @@ func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
 		webhooks:        make(map[string]*Webhook),
 		pushSubs:        make(map[string]*PushSubscription),
 		pushAccounts:    make(map[string]PushAccount),
+		security:        make(map[string]*AccountSecurity),
 		path:            strings.TrimSpace(statePath),
 	}
 	if strings.TrimSpace(dbURL) != "" {
@@ -519,6 +552,21 @@ func (r *Registry) decodeState(raw []byte) error {
 		}
 		r.pushAccounts[pa.Address] = pa
 	}
+	for i := range st.AccountSecurity {
+		sec := st.AccountSecurity[i]
+		sec.Address = strings.ToLower(strings.TrimSpace(sec.Address))
+		if sec.Address == "" {
+			continue
+		}
+		r.security[sec.Address] = &sec
+	}
+	if len(st.LoginEvents) > 1000 {
+		st.LoginEvents = st.LoginEvents[len(st.LoginEvents)-1000:]
+	}
+	for i := range st.LoginEvents {
+		st.LoginEvents[i].Address = strings.ToLower(strings.TrimSpace(st.LoginEvents[i].Address))
+	}
+	r.loginEvents = st.LoginEvents
 	return nil
 }
 
@@ -580,6 +628,8 @@ func (r *Registry) saveLocked() {
 		Webhooks:          make([]Webhook, 0, len(r.webhooks)),
 		PushSubscriptions: make([]PushSubscription, 0, len(r.pushSubs)),
 		PushAccounts:      make([]PushAccount, 0, len(r.pushAccounts)),
+		AccountSecurity:   make([]AccountSecurity, 0, len(r.security)),
+		LoginEvents:       r.loginEvents,
 	}
 	for _, t := range r.tenants {
 		st.Tenants = append(st.Tenants, *t)
@@ -611,6 +661,9 @@ func (r *Registry) saveLocked() {
 	for _, pa := range r.pushAccounts {
 		st.PushAccounts = append(st.PushAccounts, pa)
 	}
+	for _, sec := range r.security {
+		st.AccountSecurity = append(st.AccountSecurity, *sec)
+	}
 	sort.Slice(st.Tenants, func(i, j int) bool { return st.Tenants[i].ID < st.Tenants[j].ID })
 	sort.Slice(st.Domains, func(i, j int) bool { return st.Domains[i].Name < st.Domains[j].Name })
 	sort.Slice(st.Accounts, func(i, j int) bool { return st.Accounts[i].Address < st.Accounts[j].Address })
@@ -621,6 +674,7 @@ func (r *Registry) saveLocked() {
 	sort.Slice(st.Webhooks, func(i, j int) bool { return st.Webhooks[i].ID < st.Webhooks[j].ID })
 	sort.Slice(st.PushSubscriptions, func(i, j int) bool { return st.PushSubscriptions[i].ID < st.PushSubscriptions[j].ID })
 	sort.Slice(st.PushAccounts, func(i, j int) bool { return st.PushAccounts[i].Address < st.PushAccounts[j].Address })
+	sort.Slice(st.AccountSecurity, func(i, j int) bool { return st.AccountSecurity[i].Address < st.AccountSecurity[j].Address })
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		log.Printf("[store] 序列化状态失败: %v", err)
@@ -1742,4 +1796,105 @@ func orDefaultState(v, def SyncState) SyncState {
 		return def
 	}
 	return v
+}
+
+// ---------- 账号安全 / 登录事件（第 10 期） ----------
+
+// GetAccountSecurity 读取账号安全设置；不存在时返回空结构（不落盘）。
+func (r *Registry) GetAccountSecurity(addr string) (AccountSecurity, bool) {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	sec, ok := r.security[key]
+	if !ok {
+		return AccountSecurity{}, false
+	}
+	cp := *sec
+	cp.MFARecoveryHashes = append([]string(nil), sec.MFARecoveryHashes...)
+	return cp, true
+}
+
+// MutateAccountSecurity 在写锁内原子更新账号安全设置。
+func (r *Registry) MutateAccountSecurity(addr string, fn func(*AccountSecurity)) AccountSecurity {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sec, ok := r.security[key]
+	if !ok {
+		sec = &AccountSecurity{Address: key}
+		r.security[key] = sec
+	}
+	fn(sec)
+	sec.Address = key
+	sec.UpdatedAt = time.Now().UTC()
+	cp := *sec
+	cp.MFARecoveryHashes = append([]string(nil), sec.MFARecoveryHashes...)
+	r.saveLocked()
+	return cp
+}
+
+// DeleteAccountSecurity 删除账号安全设置与登录历史（删除账号时调用）。
+func (r *Registry) DeleteAccountSecurity(addr string) {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.security, key)
+	out := r.loginEvents[:0]
+	for _, ev := range r.loginEvents {
+		if ev.Address != key {
+			out = append(out, ev)
+		}
+	}
+	r.loginEvents = out
+	r.saveLocked()
+}
+
+// AppendLoginEvent 记录一次成功登录，保留最近 1000 条。
+func (r *Registry) AppendLoginEvent(ev LoginEvent) {
+	ev.Address = strings.ToLower(strings.TrimSpace(ev.Address))
+	if ev.At.IsZero() {
+		ev.At = time.Now().UTC()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ev.TenantID == "" {
+		ev.TenantID = r.tenantOfAddressLocked(ev.Address)
+	}
+	r.loginEvents = append(r.loginEvents, ev)
+	if len(r.loginEvents) > 1000 {
+		r.loginEvents = r.loginEvents[len(r.loginEvents)-1000:]
+	}
+	r.saveLocked()
+}
+
+// ListLoginEvents 返回某账号（address 为空则全部）最近的登录事件，按时间倒序。
+func (r *Registry) ListLoginEvents(address string, limit int) []LoginEvent {
+	key := strings.ToLower(strings.TrimSpace(address))
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	out := make([]LoginEvent, 0, limit)
+	for i := len(r.loginEvents) - 1; i >= 0 && len(out) < limit; i-- {
+		ev := r.loginEvents[i]
+		if key != "" && ev.Address != key {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+// AddressHasLoginHistory 判断该账号在本次登录之前是否有过成功登录记录。
+func (r *Registry) AddressHasLoginHistory(address string) bool {
+	key := strings.ToLower(strings.TrimSpace(address))
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for i := len(r.loginEvents) - 1; i >= 0; i-- {
+		if r.loginEvents[i].Address == key {
+			return true
+		}
+	}
+	return false
 }

@@ -443,6 +443,8 @@ table.grid code {
   font-size: 12px; background: var(--paper-2); padding: 1px 5px; border-radius: 4px;
 }
 table.grid td.wrap { white-space: normal; word-break: break-all; }
+table.grid.sec-table th:last-child { width: auto; white-space: normal; }
+table.grid.sec-table td:last-child { width: auto; white-space: normal; word-break: break-word; }
 table.grid td.ops { white-space: nowrap; text-align: right; }
 table.grid td.ops .btn + .btn { margin-left: 4px; }
 table.grid td.ops, table.grid th:last-child { width: 1%; white-space: nowrap; }
@@ -1574,3 +1576,10 @@ a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6)
 @media (display-mode: standalone) {
   body { overscroll-behavior-y: none; }
 }
+
+/* 第 10 期：安全中心与 SSO 入口 */
+.input { padding: 8px 10px; border: 1px solid var(--border, #d9dde3); border-radius: 8px; background: var(--surface, #fff); color: var(--text, #1c2430); font: inherit; font-size: 13px; outline: none; }
+.input:focus { border-color: var(--brand, #2563eb); box-shadow: 0 0 0 2px rgba(37, 99, 235, .12); }
+.sso-box { margin-top: 14px; }
+.sso-divider { display: flex; align-items: center; gap: 10px; color: var(--muted, #7a8494); font-size: 12px; margin-bottom: 10px; }
+.sso-divider::before, .sso-divider::after { content: ''; flex: 1; height: 1px; background: var(--border, #e3e6ec); }

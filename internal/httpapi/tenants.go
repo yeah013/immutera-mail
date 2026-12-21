@@ -369,6 +369,7 @@ func (s *Server) registerTenantAccount(r *http.Request, actor, tid string, in ac
 		Address: addr, DisplayName: name, QuotaBytes: quota, Role: role,
 		State: store.StateSynced, LastError: "",
 	})
+	_ = s.storeGatewayCredentials(addr, in.Password)
 	s.registry.AppendAudit(store.Audit{
 		TenantID: tid, Actor: actor, Action: "account.create", Target: addr, Result: "synced",
 	})

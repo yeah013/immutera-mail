@@ -4,12 +4,12 @@
 import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
-  renderTemplates, renderWebhooks, renderTenants,
-} from './admin.js?v=1.4.0';
-import { renderMail, teardownMail } from './mail.js?v=1.4.0';
-import { renderContacts } from './contacts.js?v=1.4.0';
-import { renderCalendar } from './calendar.js?v=1.4.0';
-import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.4.0';
+  renderTemplates, renderWebhooks, renderTenants, renderSecurity,
+} from './admin.js?v=1.5.0';
+import { renderMail, teardownMail } from './mail.js?v=1.5.0';
+import { renderContacts } from './contacts.js?v=1.5.0';
+import { renderCalendar } from './calendar.js?v=1.5.0';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.5.0';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -37,6 +37,7 @@ const ICON = {
   template: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2.5"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
   webhook: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.8 15.8 7.2M8.2 13.2l7.6 3.6"/></svg>',
   org: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="4" rx="1"/><rect x="3" y="17" width="6" height="4" rx="1"/><rect x="15" y="17" width="6" height="4" rx="1"/><path d="M12 7v4M6 17v-3h12v3"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v6c0 4.4 3.1 7.6 7.5 9 4.4-1.4 7.5-4.6 7.5-9V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>',
   bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
 };
 
@@ -95,6 +96,12 @@ async function api(path, opts = {}) {
 /* ---------------- 启动 ---------------- */
 initPWA();
 (async function boot() {
+  const bootParams = new URLSearchParams(location.search);
+  const mfaChallenge = bootParams.get('mfa');
+  if (mfaChallenge) {
+    renderMFA(mfaChallenge, '');
+    return;
+  }
   try {
     const s = await api('/session');
     renderShell(s.address, s.is_admin, s);
@@ -173,7 +180,8 @@ function renderLogin() {
             </div>
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.3.0</span></div>
+          <div id="sso-box" class="sso-box" hidden></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.5.0</span></div>
         </div>
       </main>
     </div>`;
@@ -215,6 +223,10 @@ function renderLogin() {
       });
       if (app.querySelector('#remember').checked) localStorage.setItem(LAST_ADDR, addr.value.trim());
       else localStorage.removeItem(LAST_ADDR);
+      if (s.mfa_required && s.challenge_id) {
+        renderMFA(s.challenge_id, addr.value.trim());
+        return;
+      }
       renderShell(s.address, s.is_admin, s);
     } catch (err) {
       submit.disabled = false;
@@ -223,6 +235,27 @@ function renderLogin() {
       pwd.select();
     }
   });
+
+  // 企业 SSO 入口：仅在服务端配置 OIDC 后显示
+  api('/auth/oidc/config').then((c) => {
+    if (!c.enabled) return;
+    const box = app.querySelector('#sso-box');
+    if (!box) return;
+    box.hidden = false;
+    box.innerHTML = `<div class="sso-divider"><span>或</span></div>
+      <button class="btn ghost block" type="button" id="sso-login">${esc(c.label || '企业 SSO 登录')}</button>`;
+    box.querySelector('#sso-login').addEventListener('click', () => {
+      location.href = `/api/v1/auth/oidc/start?redirect=${encodeURIComponent('/#/mail')}`;
+    });
+  }).catch(() => {});
+  // 回调失败信息：URL 携带 sso_error 时展示并清理
+  const sp = new URLSearchParams(location.search);
+  if (sp.get('sso_error')) {
+    showError(sp.get('sso_error'));
+    sp.delete('sso_error');
+    const qs = sp.toString();
+    history.replaceState({}, '', location.pathname + (qs ? `?${qs}` : '') + (location.hash || '#/login'));
+  }
 
   // 引擎可达性：只做提示，不阻断登录
   api('/meta')
@@ -236,6 +269,68 @@ function renderLogin() {
         : '邮件引擎未连接 · 请联系管理员';
     })
     .catch(() => {});
+}
+
+/* ---------------- 二次验证（MFA） ---------------- */
+function renderMFA(challengeId, address = '') {
+  app.innerHTML = `
+    <div class="auth">
+      <aside class="auth-brand">
+        <div class="brand-lockup">${LOGO}<div class="brand-name">立言邮<small>IMMUTERA MAIL</small></div></div>
+        <div class="brand-hero">
+          <div class="kicker">企业身份与接入安全</div>
+          <h1>多一步验证，<br>多一层保障。</h1>
+          <div class="rule"></div>
+          <p>请输入身份验证器 App 中的 6 位动态验证码；如手机更换，可使用一次恢复码登录。</p>
+        </div>
+        <div class="brand-foot"><span class="dot"></span><span>TOTP 二次验证</span></div>
+      </aside>
+      <main class="auth-pane">
+        <div class="card">
+          <h2>二次验证</h2>
+          <div class="sub">${address ? `账号 ${esc(address)} 已通过密码校验` : '请输入动态验证码完成登录'}</div>
+          <div class="alert" id="alert" role="alert">${ICON.alert}<span id="alert-text"></span></div>
+          <form id="mfa-form" novalidate>
+            <div class="field">
+              <label for="mfa-code">验证码 / 恢复码</label>
+              <div class="box">${ICON.lock}
+                <input id="mfa-code" type="text" inputmode="text" autocomplete="one-time-code" placeholder="6 位动态码或 XXXX-XXXX 恢复码" required autofocus>
+              </div>
+            </div>
+            <button class="btn block" type="submit" id="mfa-submit">验 证</button>
+          </form>
+          <div class="meta-row" style="margin-top:12px"><a href="/#/login" id="mfa-back" style="color:var(--brand);text-decoration:none">使用其他账号重新登录</a></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.5.0</span></div>
+        </div>
+      </main>
+    </div>`;
+  const form = app.querySelector('#mfa-form');
+  const code = app.querySelector('#mfa-code');
+  const submit = app.querySelector('#mfa-submit');
+  app.querySelector('#mfa-back').addEventListener('click', (e) => {
+    e.preventDefault();
+    history.replaceState({}, '', '/');
+    renderLogin();
+  });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const box = app.querySelector('#alert');
+    box.classList.remove('show');
+    if (!code.value.trim()) { code.focus(); return; }
+    submit.disabled = true; submit.classList.add('loading');
+    try {
+      const s = await api('/session/mfa', {
+        method: 'POST',
+        body: JSON.stringify({ challenge_id: challengeId, code: code.value.trim() }),
+      });
+      history.replaceState({}, '', '/#/mail');
+      renderShell(s.address, s.is_admin, s);
+    } catch (err) {
+      submit.disabled = false; submit.classList.remove('loading');
+      app.querySelector('#alert-text').textContent = err.message;
+      box.classList.add('show'); code.select();
+    }
+  });
 }
 
 /* ---------------- 应用壳与路由 ---------------- */
@@ -257,6 +352,7 @@ const VIEWS = {
   webhooks: { label: 'Webhook', icon: ICON.webhook, title: 'Webhook 联动', admin: true, render: renderWebhooks },
   tenants: { label: '租户', icon: ICON.org, title: '租户管理', admin: true, superOnly: true, render: renderTenants },
   audit: { label: '留痕', icon: ICON.list, title: '操作留痕', admin: true, render: renderAudit },
+  security: { label: '安全中心', icon: ICON.shield, title: '安全中心', render: renderSecurity },
   settings: { label: '设置', icon: ICON.gear, title: '设置', admin: true, render: renderSettings },
 };
 
@@ -413,7 +509,7 @@ function route() {
   root.innerHTML = '';
   root.classList.toggle('fill', view === 'mail');
 
-  const ctx = { api, toast };
+  const ctx = { api, toast, session: { address: shellState.address, isAdmin: shellState.isAdmin, isSuper: shellState.isSuper, tenantId: shellState.tenantId, tenantName: shellState.tenantName } };
   VIEWS[view].render(root, ctx).catch((e) => {
     root.innerHTML = `<div class="empty"><div class="empty-title">页面加载失败</div>
       <div class="empty-hint">${esc(e.message)}</div></div>`;

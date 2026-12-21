@@ -55,6 +55,22 @@ func validateWebhookURL(raw string) (string, error) {
 	return raw, nil
 }
 
+// resolveEnginePasswordForWebhook 允许普通账号用户填写网页主密码创建/更新 Webhook：
+// 若账号由网关托管密码且匹配，则转换为引擎当前凭据（含客户端专用密码）后再做连接校验。
+func (s *Server) resolveEnginePasswordForWebhook(addr, input string) string {
+	sec, ok := s.registry.GetAccountSecurity(addr)
+	if !ok || sec.PasswordHash == "" || sec.EngineSecret == "" {
+		return input
+	}
+	if !verifyPasswordHash(sec.PasswordHash, input) {
+		return input
+	}
+	if dec, err := s.decryptSecret(sec.EngineSecret); err == nil && dec != "" {
+		return dec
+	}
+	return input
+}
+
 // resolveWebhookMailbox 返回用于轮询的邮箱地址与密码；共享邮箱复用共享凭据，普通账号用 Webhook.MailboxSecret。
 func (s *Server) webhookMailboxPassword(w store.Webhook) (string, string, error) {
 	addr := strings.ToLower(strings.TrimSpace(w.Address))
@@ -160,6 +176,7 @@ func (s *Server) handleWebhookCreate(w http.ResponseWriter, r *http.Request, act
 			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "普通账号 Webhook 需要填写邮箱密码（用于轮询收件箱，加密保存，不会回显）")
 			return
 		}
+		pwd = s.resolveEnginePasswordForWebhook(addr, pwd)
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		_, terr := jmap.NewMailService(ctx, s.cfg.EngineURL, addr, pwd)
 		cancel()
@@ -223,14 +240,15 @@ func (s *Server) handleWebhookUpdate(w http.ResponseWriter, r *http.Request, act
 	}
 	_, isShared := s.registry.GetSharedMailbox(old.Address)
 	if !isShared && strings.TrimSpace(in.MailboxPassword) != "" {
+		pwd := s.resolveEnginePasswordForWebhook(old.Address, in.MailboxPassword)
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
-		_, terr := jmap.NewMailService(ctx, s.cfg.EngineURL, old.Address, in.MailboxPassword)
+		_, terr := jmap.NewMailService(ctx, s.cfg.EngineURL, old.Address, pwd)
 		cancel()
 		if terr != nil {
 			writeErr(w, http.StatusBadRequest, "INVALID_CREDENTIALS", "邮箱密码校验失败，无法建立轮询连接")
 			return
 		}
-		enc, err := s.encryptSecret(in.MailboxPassword)
+		enc, err := s.encryptSecret(pwd)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "ENCRYPT_FAILED", "保存邮箱密码失败")
 			return

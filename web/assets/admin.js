@@ -401,6 +401,8 @@ export async function renderAccounts(root, ctx) {
       <td class="ops">
         <button class="btn tiny" data-edit="${esc(a.address)}">编辑</button>
         <button class="btn tiny" data-reset-pwd="${esc(a.address)}" title="重置登录密码">${ICONS.key}</button>
+        <button class="btn tiny" data-wipe="${esc(a.address)}" title="远程擦除该账号已绑定设备的邮件缓存并吊销全部会话">远程擦除</button>
+        <button class="btn tiny" data-mfa-reset="${esc(a.address)}" title="重置该账号的二次验证">重置MFA</button>
         ${restoreBtn}
         ${toggleBtn}
         <button class="btn tiny danger" data-del="${esc(a.address)}">${ICONS.trash}</button>
@@ -458,6 +460,30 @@ export async function renderAccounts(root, ctx) {
   root.querySelectorAll('[data-reset-pwd]').forEach((b) => {
     const a = data.items.find((x) => x.address === b.dataset.resetPwd);
     b.addEventListener('click', () => accountPasswordForm(root, ctx, a));
+  });
+  root.querySelectorAll('[data-wipe]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const addr = b.dataset.wipe;
+      if (!confirm(`远程擦除 ${addr} 已绑定设备上的邮件缓存并吊销全部会话？\n该操作不可撤销，设备需重新登录。`)) return;
+      try {
+        const r = await ctx.api(`/accounts/${encodeURIComponent(addr)}/wipe`, { method: 'POST', body: '{}' });
+        ctx.toast(`已吊销会话并清理 ${r.devices_notified || 0} 台设备`, 'ok');
+      } catch (e) {
+        ctx.toast(e.message, 'bad');
+      }
+    });
+  });
+  root.querySelectorAll('[data-mfa-reset]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const addr = b.dataset.mfaReset;
+      if (!confirm(`重置 ${addr} 的二次验证？重置后该账号将暂时不再要求动态验证码，旧会话会失效。`)) return;
+      try {
+        await ctx.api(`/accounts/${encodeURIComponent(addr)}/mfa-reset`, { method: 'POST', body: '{}' });
+        ctx.toast('二次验证已重置', 'ok');
+      } catch (e) {
+        ctx.toast(e.message, 'bad');
+      }
+    });
   });
   root.querySelectorAll('[data-offboard]').forEach((b) => {
     const a = data.items.find((x) => x.address === b.dataset.offboard);
@@ -2401,5 +2427,243 @@ function tenantEditForm(root, ctx, t) {
       ctx.toast('租户设置已保存', 'ok');
       renderTenants(root, ctx);
     } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; }
+  });
+}
+
+/* ---------------- 安全中心（第 10 期） ---------------- */
+
+function securityMethodLabel(m) {
+  const map = { password: '密码', mfa: '密码 + TOTP', recovery: '恢复码', oidc: '企业 SSO', oidc_mfa: 'SSO + TOTP', oidc_recovery: 'SSO + 恢复码' };
+  return map[m] || m || '—';
+}
+
+export async function renderSecurity(root, ctx) {
+  let data;
+  try {
+    data = await ctx.api('/security/overview');
+  } catch (e) {
+    root.innerHTML = empty('无法读取安全中心', e.message);
+    return;
+  }
+  const isAdmin = !!(ctx.session && ctx.session.isAdmin);
+  let posture = null;
+  if (isAdmin) {
+    try { posture = await ctx.api('/security/posture'); } catch { /* 降级隐藏合规状态 */ }
+  }
+  const events = data.login_events || [];
+  const devices = data.devices || [];
+  const alerts = data.org_alerts || [];
+
+  const eventRows = events.map((ev) => `
+    <tr>
+      <td class="muted nowrap">${fmtTime(ev.at)}</td>
+      <td><b class="mono">${esc(ev.ip || '—')}</b></td>
+      <td>${esc(securityMethodLabel(ev.method))}</td>
+      <td class="wrap">${ev.anomaly ? `<span class="badge bad">异常</span> ${esc(ev.reason || '')}` : '<span class="badge ok">正常</span>'}
+        ${ev.user_agent ? `<div class="muted" style="font-size:12px">${esc(ev.user_agent)}</div>` : ''}</td>
+    </tr>`).join('');
+
+  const deviceRows = devices.map((d) => `
+    <tr>
+      <td><b>${esc(d.device_name || '未命名设备')}</b></td>
+      <td class="wrap muted" style="font-size:12px">${esc(d.user_agent || '—')}</td>
+      <td class="muted nowrap">${fmtTime(d.updated_at)}</td>
+    </tr>`).join('');
+
+  const domainRows = posture ? (posture.domains || []).map((d) => `
+    <tr>
+      <td><b class="mono">${esc(d.domain)}</b></td>
+      <td>${d.mta_sts_dns ? '<span class="badge ok">已配置</span>' : '<span class="badge bad">缺失</span>'}</td>
+      <td>${d.mta_sts_host ? '<span class="badge ok">已解析</span>' : '<span class="badge bad">缺失</span>'}</td>
+      <td>${d.tls_rpt_dns ? '<span class="badge ok">已配置</span>' : '<span class="badge wait">未配置</span>'}</td>
+      <td class="wrap">${d.ok ? '<span class="badge ok">核查通过</span>' : `<span class="badge bad">待完善</span> <span class="muted">${esc(d.detail || '')}</span>`}
+        ${d.mx && d.mx.length ? `<div class="muted" style="font-size:12px">MX：${esc(d.mx.join('、'))}</div>` : ''}</td>
+    </tr>`).join('') : '';
+
+  const alertRows = alerts.map((a) => `
+    <tr>
+      <td class="muted nowrap">${fmtTime(a.at)}</td>
+      <td><b class="mono">${esc(a.address)}</b></td>
+      <td class="mono">${esc(a.ip || '—')}</td>
+      <td class="wrap">${esc(a.reason || '新设备 / 新地点登录')}</td>
+    </tr>`).join('');
+
+  root.innerHTML = `
+    <section class="page-head">
+      <div><h2>安全中心</h2><p class="sub">二次验证、客户端专用密码、设备与登录告警${isAdmin ? '，以及企业 TLS / MTA-STS / SSO 合规状态' : ''}</p></div>
+    </section>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-bottom:16px">
+      <section class="table-wrap" style="padding:16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+          <h3 style="margin:0">二次验证（TOTP）</h3>
+          ${data.mfa_enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge wait">未启用</span>'}
+        </div>
+        <p class="sub" style="margin:0 0 10px">登录时在密码之后要求动态验证码；建议所有管理员和财务账号开启。</p>
+        ${data.mfa_enabled
+          ? `<div class="muted" style="margin-bottom:10px">剩余恢复码：<b>${Number(data.recovery_codes_remaining) || 0}</b> 个</div>
+             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+               <input id="mfa-disable-code" class="input" placeholder="动态码或恢复码" autocomplete="off" style="max-width:180px">
+               <button class="btn danger" id="mfa-disable-btn" type="button">关闭二次验证</button>
+             </div>`
+          : '<button class="btn primary" id="mfa-setup-btn" type="button">开启二次验证</button>'}
+        <div id="mfa-setup-box" hidden style="margin-top:12px"></div>
+      </section>
+      <section class="table-wrap" style="padding:16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+          <h3 style="margin:0">客户端专用密码</h3>
+          ${data.client_password_enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge wait">未启用</span>'}
+        </div>
+        <p class="sub" style="margin:0 0 10px">为 IMAP / SMTP / POP3 客户端生成独立密码，避免把网页主密码写进第三方客户端。${data.client_password_enabled ? `当前：<b>${esc(data.client_password_hint || 'Imc-••••')}</b>` : ''}</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input id="cp-pwd" class="input" type="password" placeholder="当前网页登录主密码" autocomplete="current-password" style="max-width:200px">
+          ${data.client_password_enabled
+            ? '<button class="btn" id="cp-rotate-btn" type="button">重置专用密码</button><button class="btn ghost" id="cp-disable-btn" type="button">停用</button>'
+            : '<button class="btn primary" id="cp-enable-btn" type="button">生成专用密码</button>'}
+        </div>
+        <div id="cp-result" hidden style="margin-top:12px"></div>
+      </section>
+    </div>
+
+    <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+      <h3 style="margin:0 0 8px">已绑定通知设备（${devices.length}）</h3>
+      ${devices.length === 0 ? '<p class="muted" style="margin:0">当前账号尚未在手机或桌面浏览器开启新邮件通知。管理员可在「账号」页对离职账号执行「远程擦除」，清理已绑定设备缓存并吊销会话。</p>'
+        : `<table class="grid sec-table"><thead><tr><th>设备</th><th>浏览器 / 系统</th><th>最近更新</th></tr></thead><tbody>${deviceRows}</tbody></table>`}
+    </section>
+
+    <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+      <h3 style="margin:0 0 8px">最近登录记录（含异常告警）</h3>
+      ${events.length === 0 ? '<p class="muted" style="margin:0">暂无登录记录。</p>'
+        : `<table class="grid sec-table"><thead><tr><th>时间</th><th>来源 IP</th><th>方式</th><th>设备 / 判定</th></tr></thead><tbody>${eventRows}</tbody></table>`}
+    </section>
+
+    ${isAdmin ? `
+    <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+        <h3 style="margin:0">企业接入安全核查</h3>
+        ${posture ? '<a class="btn tiny ghost" href="/.well-known/mta-sts.txt" target="_blank" rel="noopener">查看 MTA-STS 策略</a>' : ''}
+      </div>
+      ${posture ? `
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:12px">
+        <div><div class="muted">HTTPS 强制跳转</div><b>${posture.force_https ? '<span class="badge ok">已开启</span>' : '<span class="badge wait">未开启（仅 HTTP 访问）</span>'}</b></div>
+        <div><div class="muted">HSTS</div><b>${posture.hsts_enabled ? '<span class="badge ok">当前连接已启用</span>' : '<span class="badge wait">需 HTTPS 访问</span>'}</b></div>
+        <div><div class="muted">MTA-STS</div><b>${esc((posture.mta_sts || {}).mode || '—')} · mx ${esc((posture.mta_sts || {}).mx || '未配置')}</b></div>
+        <div><div class="muted">OIDC 企业登录</div><b>${(posture.oidc || {}).enabled ? '<span class="badge ok">已配置</span>' : '<span class="badge wait">未配置</span>'} ${esc((posture.oidc || {}).label || '')}</b></div>
+      </div>
+      <table class="grid sec-table"><thead><tr><th>邮件域名</th><th>_mta-sts TXT</th><th>mta-sts 主机</th><th>TLS-RPT</th><th>核查结论</th></tr></thead>
+        <tbody>${domainRows || '<tr><td colspan="5" class="muted">尚未登记域名</td></tr>'}</tbody></table>
+      <p class="muted" style="margin:10px 0 0;font-size:12px">MTA-STS 需要外部 DNS 配置：_mta-sts.域名 TXT 指向 v=STSv1; id=...，mta-sts.域名 CNAME 到本站；同时 MTA 需配置 TLS 证书与 TLS-RPT。</p>
+      ` : '<p class="muted" style="margin:0">无法读取企业安全核查数据。</p>'}
+    </section>
+    <section class="table-wrap" style="padding:16px">
+      <h3 style="margin:0 0 8px">组织异常登录告警（最近 ${alerts.length} 条）</h3>
+      ${alerts.length === 0 ? '<p class="muted" style="margin:0">近期没有异常登录记录。</p>'
+        : `<table class="grid sec-table"><thead><tr><th>时间</th><th>账号</th><th>来源 IP</th><th>原因</th></tr></thead><tbody>${alertRows}</tbody></table>`}
+    </section>` : ''}`;
+
+  const toast = (msg, kind) => ctx.toast ? ctx.toast(msg, kind) : null;
+  const copyText = async (text, label) => {
+    try { await navigator.clipboard.writeText(text); toast(`${label || '内容'}已复制`, 'ok'); }
+    catch { toast('复制失败，请手动选择文本复制', 'bad'); }
+  };
+
+  const setupBtn = root.querySelector('#mfa-setup-btn');
+  if (setupBtn) {
+    setupBtn.addEventListener('click', async () => {
+      setupBtn.disabled = true;
+      try {
+        const r = await ctx.api('/security/mfa/setup', { method: 'POST', body: '{}' });
+        const box = root.querySelector('#mfa-setup-box');
+        box.hidden = false;
+        box.innerHTML = `
+          <div class="hint-block" style="margin:0">
+            <p style="margin:0 0 6px"><b>1. 把密钥添加到身份验证器</b>（Google Authenticator / 微软 Authenticator / 1Password 等）</p>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+              <code style="font-size:14px;padding:4px 8px;background:var(--bg-soft,#f4f4f5);border-radius:6px">${esc(r.secret)}</code>
+              <button class="btn tiny" id="mfa-copy-secret" type="button">复制密钥</button>
+            </div>
+            <div class="muted" style="font-size:12px;word-break:break-all;margin-bottom:10px">或手动输入 URI：${esc(r.otpauth_uri)}</div>
+            <p style="margin:0 0 6px"><b>2. 输入验证器显示的 6 位验证码</b></p>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input id="mfa-confirm-code" class="input" placeholder="6 位动态码" autocomplete="one-time-code" style="max-width:160px">
+              <button class="btn primary" id="mfa-confirm-btn" type="button">确认开启</button>
+            </div>
+          </div>`;
+        box.querySelector('#mfa-copy-secret').addEventListener('click', () => copyText(r.secret, '密钥'));
+        box.querySelector('#mfa-confirm-btn').addEventListener('click', async () => {
+          const code = box.querySelector('#mfa-confirm-code').value.trim();
+          if (!code) { toast('请输入 6 位验证码', 'bad'); return; }
+          try {
+            const er = await ctx.api('/security/mfa/enable', { method: 'POST', body: JSON.stringify({ code }) });
+            const codes = er.recovery_codes || [];
+            box.innerHTML = `<div class="hint-block" style="margin:0">
+              <p style="margin:0 0 6px"><b>二次验证已开启</b>。请立即保存以下恢复码（只显示这一次）：</p>
+              <pre style="margin:0 0 8px;padding:10px;background:var(--bg-soft,#f4f4f5);border-radius:8px;white-space:pre-wrap">${esc(codes.join('\n'))}</pre>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn tiny" id="mfa-copy-codes" type="button">复制恢复码</button>
+                <button class="btn tiny primary" id="mfa-done" type="button">我已保存，刷新安全中心</button>
+              </div></div>`;
+            box.querySelector('#mfa-copy-codes').addEventListener('click', () => copyText(codes.join('\n'), '恢复码'));
+            box.querySelector('#mfa-done').addEventListener('click', () => renderSecurity(root, ctx));
+            toast('二次验证已开启', 'ok');
+          } catch (err) { toast(err.message, 'bad'); }
+        });
+      } catch (err) { toast(err.message, 'bad'); setupBtn.disabled = false; }
+    });
+  }
+
+  const disableMfaBtn = root.querySelector('#mfa-disable-btn');
+  if (disableMfaBtn) {
+    disableMfaBtn.addEventListener('click', async () => {
+      const code = root.querySelector('#mfa-disable-code').value.trim();
+      if (!code) { toast('请输入动态码或恢复码', 'bad'); return; }
+      if (!confirm('确定关闭二次验证？关闭后登录只需密码。')) return;
+      try {
+        await ctx.api('/security/mfa/disable', { method: 'POST', body: JSON.stringify({ code }) });
+        toast('二次验证已关闭', 'ok');
+        renderSecurity(root, ctx);
+      } catch (err) { toast(err.message, 'bad'); }
+    });
+  }
+
+  const showClientPassword = (r) => {
+    const box = root.querySelector('#cp-result');
+    if (!box) return;
+    box.hidden = false;
+    box.innerHTML = `<div class="hint-block" style="margin:0">
+      <p style="margin:0 0 6px"><b>客户端专用密码（只显示这一次）</b></p>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+        <code id="cp-secret" style="font-size:14px;padding:4px 8px;background:var(--bg-soft,#f4f4f5);border-radius:6px;word-break:break-all">${esc(r.client_password)}</code>
+        <button class="btn tiny" id="cp-copy" type="button">复制密码</button>
+      </div>
+      <div class="muted" style="font-size:13px;line-height:1.7">
+        服务器：<b>${esc(r.host)}</b> · 用户名：<b>${esc(r.username)}</b><br>
+        IMAP <b>${Number(r.imap_port)}</b>（SSL/TLS） · SMTP <b>${Number(r.smtp_port)}</b>（STARTTLS） · POP3 <b>${Number(r.pop3_port)}</b>（SSL/TLS）<br>
+        ${esc(r.note || '')}
+      </div>
+      <div style="margin-top:8px"><button class="btn tiny primary" id="cp-done" type="button">我已保存，刷新安全中心</button></div>
+    </div>`;
+    box.querySelector('#cp-copy').addEventListener('click', () => copyText(r.client_password, '客户端专用密码'));
+    box.querySelector('#cp-done').addEventListener('click', () => renderSecurity(root, ctx));
+  };
+
+  const cpPwd = root.querySelector('#cp-pwd');
+  const callClientPwd = async (path) => {
+    const pwd = cpPwd ? cpPwd.value : '';
+    if (!pwd) { toast('请输入当前网页登录主密码', 'bad'); if (cpPwd) cpPwd.focus(); return; }
+    try {
+      const r = await ctx.api(path, { method: 'POST', body: JSON.stringify({ password: pwd }) });
+      showClientPassword(r);
+      toast(path.includes('enable') ? '客户端专用密码已生成' : path.includes('rotate') ? '客户端专用密码已重置' : '客户端专用密码已停用', 'ok');
+      if (path.includes('disable')) renderSecurity(root, ctx);
+    } catch (err) { toast(err.message, 'bad'); }
+  };
+  root.querySelector('#cp-enable-btn')?.addEventListener('click', () => callClientPwd('/security/client-password/enable'));
+  root.querySelector('#cp-rotate-btn')?.addEventListener('click', () => {
+    if (!confirm('重置后旧客户端专用密码立即失效，需要更新所有第三方客户端。继续？')) return;
+    callClientPwd('/security/client-password/rotate');
+  });
+  root.querySelector('#cp-disable-btn')?.addEventListener('click', () => {
+    if (!confirm('停用后旧客户端专用密码立即失效，IMAP/SMTP 客户端将恢复使用网页主密码登录。继续？')) return;
+    callClientPwd('/security/client-password/disable');
   });
 }

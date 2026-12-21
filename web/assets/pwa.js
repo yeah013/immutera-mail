@@ -19,7 +19,24 @@ export function initPWA() {
   if ('serviceWorker' in navigator) {
     swRegPromise = navigator.serviceWorker.register('/sw.js', { scope: '/' })
       .catch((err) => { console.warn('[pwa] Service Worker 注册失败', err); return null; });
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event.data && event.data.type === 'im-wipe') handleRemoteWipe();
+    });
   }
+}
+
+// handleRemoteWipe：收到远程擦除指令后清理浏览器本地保存的账号/主题外全部站点数据并回到登录页。
+function handleRemoteWipe() {
+  try {
+    Object.keys(localStorage).forEach((k) => { if (k.startsWith('im_') && k !== 'im_theme') localStorage.removeItem(k); });
+    sessionStorage.clear();
+  } catch (e) { /* ignore */ }
+  try {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistration().then((reg) => { if (reg && reg.pushManager) reg.pushManager.getSubscription().then((sub) => sub && sub.unsubscribe()).catch(() => {}); });
+    }
+  } catch (e) { /* ignore */ }
+  window.location.replace('/?wiped=1');
 }
 
 export function isStandalone() {

@@ -48,6 +48,17 @@ type Config struct {
 	PushPollSeconds int
 	// PushAllowInsecure 仅用于本机冒烟测试：允许 http://127.0.0.1 测试推送端点。生产默认关闭。
 	PushAllowInsecure bool
+	// 第 10 期：企业身份与接入安全（OIDC SSO / 强制 HTTPS / MTA-STS）
+	OIDCIssuer       string
+	OIDCClientID     string
+	OIDCClientSecret string
+	OIDCRedirectURL  string
+	OIDCScopes       string
+	OIDCLabel        string
+	ForceHTTPS       bool
+	MTASTSMode       string
+	MTASTSMX         string
+	MTASTSMaxAge     int
 }
 
 func Load() Config {
@@ -80,6 +91,16 @@ func Load() Config {
 		VAPIDKeyFile:      strings.TrimSpace(env("IM_VAPID_KEY_FILE", "")),
 		PushPollSeconds:   envInt("IM_PUSH_POLL_SECONDS", 8),
 		PushAllowInsecure: env("IM_PUSH_ALLOW_INSECURE", "") == "1",
+		OIDCIssuer:        strings.TrimRight(strings.TrimSpace(env("IM_OIDC_ISSUER", "")), "/"),
+		OIDCClientID:      strings.TrimSpace(env("IM_OIDC_CLIENT_ID", "")),
+		OIDCClientSecret:  env("IM_OIDC_CLIENT_SECRET", ""),
+		OIDCRedirectURL:   strings.TrimRight(strings.TrimSpace(env("IM_OIDC_REDIRECT_URL", "")), "/"),
+		OIDCScopes:        strings.TrimSpace(env("IM_OIDC_SCOPES", "openid email profile")),
+		OIDCLabel:         env("IM_OIDC_LABEL", "企业 SSO 登录"),
+		ForceHTTPS:        env("IM_FORCE_HTTPS", "") == "1",
+		MTASTSMode:        strings.TrimSpace(env("IM_MTA_STS_MODE", "testing")),
+		MTASTSMX:          strings.TrimSpace(env("IM_MTA_STS_MX", "")),
+		MTASTSMaxAge:      envInt("IM_MTA_STS_MAX_AGE", 86400),
 	}
 }
 

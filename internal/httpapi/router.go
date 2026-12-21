@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gitee.com/l-zhiyuan/immutera-mail/internal/cloudstore"
@@ -42,6 +43,10 @@ type Server struct {
 	cloudMax int64
 	cloudTTL time.Duration
 	push     *pushService
+	// 第 10 期：MFA 登录挑战（短期内存态）与企业 OIDC 提供商
+	mfaMu         sync.Mutex
+	mfaChallenges map[string]*mfaChallenge
+	oidc          *oidcProvider
 }
 
 // New 构造 Server；webDir 为白标前端目录。
@@ -93,19 +98,21 @@ func New(cfg config.Config, webDir string) *Server {
 		cloud = st
 	}
 	srv := &Server{
-		cfg:      cfg,
-		engine:   jmap.New(cfg.EngineURL),
-		admin:    jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount, cfg.EngineUser, cfg.EnginePass),
-		registry: store.NewWithDB(500, cfg.StateFile, cfg.DBURL),
-		creds:    creds,
-		limiter:  limiter,
-		revoked:  revoked,
-		secret:   secret,
-		webDir:   webDir,
-		cloud:    cloud,
-		cloudMax: cloudMax,
-		cloudTTL: cloudTTL,
-		push:     newPushService(cfg),
+		cfg:           cfg,
+		engine:        jmap.New(cfg.EngineURL),
+		admin:         jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount, cfg.EngineUser, cfg.EnginePass),
+		registry:      store.NewWithDB(500, cfg.StateFile, cfg.DBURL),
+		creds:         creds,
+		limiter:       limiter,
+		revoked:       revoked,
+		secret:        secret,
+		webDir:        webDir,
+		cloud:         cloud,
+		cloudMax:      cloudMax,
+		cloudTTL:      cloudTTL,
+		push:          newPushService(cfg),
+		mfaChallenges: make(map[string]*mfaChallenge),
+		oidc:          newOIDCProvider(cfg),
 	}
 	srv.startWebhookPoller()
 	srv.startPushPoller()
@@ -119,8 +126,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/meta", s.handleMeta)
 	mux.HandleFunc("POST /api/v1/session", s.handleLogin)
+	mux.HandleFunc("POST /api/v1/session/mfa", s.handleMFAVerify)
 	mux.HandleFunc("DELETE /api/v1/session", s.handleLogout)
 	mux.HandleFunc("GET /api/v1/session", s.handleSession)
+	// 第 10 期：企业 OIDC SSO、个人安全设置与 TLS/MTA-STS 核查
+	mux.HandleFunc("GET /api/v1/auth/oidc/config", s.handleOIDCConfig)
+	mux.HandleFunc("GET /api/v1/auth/oidc/start", s.handleOIDCStart)
+	mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
+	mux.HandleFunc("GET /.well-known/mta-sts.txt", s.handleMTASTSPolicy)
+	mux.Handle("GET /api/v1/security/overview", s.authed(s.handleSecurityOverview))
+	mux.Handle("POST /api/v1/security/mfa/setup", s.authed(s.handleMFASetup))
+	mux.Handle("POST /api/v1/security/mfa/enable", s.authed(s.handleMFAEnable))
+	mux.Handle("POST /api/v1/security/mfa/disable", s.authed(s.handleMFADisable))
+	mux.Handle("POST /api/v1/security/client-password/enable", s.authed(s.handleClientPasswordEnable))
+	mux.Handle("POST /api/v1/security/client-password/rotate", s.authed(s.handleClientPasswordRotate))
+	mux.Handle("POST /api/v1/security/client-password/disable", s.authed(s.handleClientPasswordDisable))
+	mux.Handle("GET /api/v1/security/posture", s.authedAdmin(s.handleSecurityPosture))
 	// 第 7 期：超大附件公开提取下载页（凭提取码访问，无需登录）
 	mux.HandleFunc("GET /c/{id}", s.handleCloudPage)
 	mux.HandleFunc("POST /c/{id}", s.handleCloudPageDownload)
@@ -138,6 +159,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/accounts/{address}/offboard", s.authedAdmin(s.handleAccountOffboard))
 	mux.Handle("POST /api/v1/accounts/{address}/restore", s.authedAdmin(s.handleAccountRestore))
 	mux.Handle("POST /api/v1/accounts/{address}/password", s.authedAdmin(s.handleAccountPasswordReset))
+	mux.Handle("POST /api/v1/accounts/{address}/wipe", s.authedAdmin(s.handleAccountWipe))
+	mux.Handle("POST /api/v1/accounts/{address}/mfa-reset", s.authedAdmin(s.handleAccountMFAReset))
+	mux.Handle("GET /api/v1/accounts/{address}/security", s.authedAdmin(s.handleAccountSecurityDetail))
 
 	// 邮件列表：对接引擎 x:MailingList 对象，分发类地址（all@、dev@ 等）
 	mux.Handle("GET /api/v1/mailing-lists", s.authedSuperAdmin(s.handleMailingListList))
@@ -265,7 +289,7 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	mux.Handle("/", s.static())
-	return logRequests(securityHeaders(sameOriginWrites(mux)))
+	return logRequests(securityHeaders(s.enforceHTTPS(sameOriginWrites(mux))))
 }
 
 // ---------- 健康与元信息 ----------
@@ -328,36 +352,50 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, err := s.engine.Authenticate(r.Context(), in.Address, in.Password)
+	engineSecret, _, ok, err := s.verifyMainPassword(r.Context(), in.Address, in.Password)
 	if err != nil {
 		if errors.Is(err, jmap.ErrUnreachable) {
 			log.Printf("[login] 引擎不可达: %v", err)
 			writeErr(w, http.StatusServiceUnavailable, "ENGINE_UNAVAILABLE", "邮件引擎暂不可用，请稍后重试")
 			return
 		}
+		log.Printf("[login] 凭据校验失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "INTERNAL", "登录校验失败")
+		return
+	}
+	if !ok {
 		// 不区分"账号不存在"与"密码错误"，避免枚举账号
 		s.limiter.Fail(keys...)
 		writeErr(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "邮箱或密码不正确")
 		return
 	}
-	s.limiter.Reset(keys...)
 	if !s.tenantActive(in.Address) {
 		writeErr(w, http.StatusForbidden, "TENANT_SUSPENDED", "所属组织已停用，请联系平台管理员")
 		return
 	}
+	if acct, exists := s.registry.GetAccount(in.Address); exists && acct.Disabled {
+		writeErr(w, http.StatusForbidden, "ACCOUNT_DISABLED", "邮箱账号已停用，请联系管理员")
+		return
+	}
 
-	// 登录成功：凭据暂存内存，供本次会话以用户身份调用引擎
-	s.creds.Put(in.Address, in.Password, 12*time.Hour)
-	token := s.sign(in.Address, 12*time.Hour)
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookie,
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
-		MaxAge:   int((12 * time.Hour).Seconds()),
-	})
+	// 第二步验证：启用了 TOTP 的账号先签发短期挑战，不发放网页会话
+	if sec, has := s.registry.GetAccountSecurity(in.Address); has && sec.MFAEnabled {
+		id, err := s.newMFAChallenge(in.Address, engineSecret, "password", keys)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "INTERNAL", "创建二次验证挑战失败")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mfa_required": true, "challenge_id": id,
+			"expires_in": int(mfaChallengeTTL.Seconds()), "address": in.Address,
+		})
+		return
+	}
+	sess, status, codeName, msg := s.issueSession(w, r, in.Address, engineSecret, "password", keys)
+	if status != 0 {
+		writeErr(w, status, codeName, msg)
+		return
+	}
 	out := s.sessionInfo(in.Address)
 	out["address"] = in.Address
 	out["state"] = sess.State
@@ -530,6 +568,27 @@ func (s *Server) static() http.Handler {
 
 // ---------- 中间件 ----------
 
+// enforceHTTPS 在配置 IM_FORCE_HTTPS=1 时强制跳转 HTTPS；反向代理通过 X-Forwarded-Proto 识别原始协议。
+func (s *Server) enforceHTTPS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.ForceHTTPS && !requestSecure(r) {
+			// 本机回环的 /healthz 供 systemd/监控探活走明文，不强制跳转；外部访问仍由反代与网关共同强制 HTTPS。
+			if r.URL.Path == "/healthz" && isLoopbackRequest(r) && r.Header.Get("X-Forwarded-For") == "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				target := "https://" + r.Host + r.URL.RequestURI()
+				http.Redirect(w, r, target, http.StatusPermanentRedirect)
+				return
+			}
+			writeErr(w, http.StatusForbidden, "HTTPS_REQUIRED", "请通过 HTTPS 加密连接访问")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -539,7 +598,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy",
 			"default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
 				"connect-src 'self'; font-src 'self'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'self'")
-		if r.TLS != nil {
+		if requestSecure(r) {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 		next.ServeHTTP(w, r)

@@ -1,5 +1,5 @@
 // 立言邮 PWA Service Worker：仅缓存应用外壳与静态资源，绝不缓存 /api 邮件内容。
-const VERSION = 'immutera-shell-v1.3.0';
+const VERSION = 'immutera-shell-v1.5.0';
 const CORE = [
   '/',
   '/index.html',
@@ -10,14 +10,14 @@ const CORE = [
   '/icons/icon-maskable-512.png',
   '/icons/apple-touch-icon.png',
   '/icons/badge-72.png',
-  '/assets/brand.css?v=1.4.0',
-  '/assets/theme.js?v=1.4.0',
-  '/assets/pwa.js?v=1.4.0',
-  '/assets/login.js?v=1.4.0',
-  '/assets/admin.js?v=1.4.0',
-  '/assets/mail.js?v=1.4.0',
-  '/assets/contacts.js?v=1.4.0',
-  '/assets/calendar.js?v=1.4.0',
+  '/assets/brand.css?v=1.5.0',
+  '/assets/theme.js?v=1.5.0',
+  '/assets/pwa.js?v=1.5.0',
+  '/assets/login.js?v=1.5.0',
+  '/assets/admin.js?v=1.5.0',
+  '/assets/mail.js?v=1.5.0',
+  '/assets/contacts.js?v=1.5.0',
+  '/assets/calendar.js?v=1.5.0',
 ];
 
 self.addEventListener('install', (event) => {
@@ -98,6 +98,36 @@ self.addEventListener('push', (event) => {
     data = event.data ? event.data.json() : {};
   } catch (e) {
     if (event.data) data = { body: event.data.text() };
+  }
+  // 管理员远程擦除：清除全部站点缓存与离线外壳，并通知已打开页面清理本地会话存储
+  if (data.type === 'wipe' || data.action === 'wipe') {
+    event.waitUntil((async () => {
+      try {
+        const keys = await caches.keys();
+        await Promise.all(keys.filter((k) => k.startsWith('immutera-')).map((k) => caches.delete(k)));
+      } catch (e) { /* ignore */ }
+      try {
+        if (self.indexedDB && indexedDB.databases) {
+          const dbs = await indexedDB.databases();
+          await Promise.all(dbs.map((db) => db.name ? new Promise((res) => {
+            const req = indexedDB.deleteDatabase(db.name);
+            req.onsuccess = req.onerror = req.onblocked = () => res();
+          }) : Promise.resolve()));
+        }
+      } catch (e) { /* ignore */ }
+      try {
+        const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of list) client.postMessage({ type: 'im-wipe', reason: data.body || '' });
+      } catch (e) { /* ignore */ }
+      try {
+        await self.registration.showNotification('立言邮 · 设备已擦除', {
+          body: data.body || '管理员已远程注销本设备上的邮箱缓存，请重新登录。',
+          icon: '/icons/icon-192.png', badge: '/icons/badge-72.png', tag: 'immutera-wipe',
+          requireInteraction: true, data: { url: '/' },
+        });
+      } catch (e) { /* ignore */ }
+    })());
+    return;
   }
   const title = data.title || '新邮件 · 立言邮';
   const options = {
