@@ -317,6 +317,24 @@ button { font-family: inherit; cursor: pointer; }
 .nav-item svg { width: 16px; height: 16px; opacity: .85; }
 .nav-item:hover { background: var(--nav-hover); color: var(--nav-on); }
 .nav-item.active { background: var(--nav-active-bg); color: var(--nav-on); }
+.nav-group { display: flex; flex-direction: column; }
+.nav-group-toggle { cursor: pointer; }
+.nav-group-toggle .nav-caret {
+  margin-left: auto; width: 7px; height: 7px; flex: 0 0 7px;
+  border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor;
+  transform: rotate(-45deg) translateY(-2px); transition: transform .16s var(--ease);
+  opacity: .65;
+}
+.nav-group-toggle[aria-expanded="true"] .nav-caret { transform: rotate(45deg) translateX(-2px); }
+.nav-group.has-active > .nav-group-toggle { color: var(--nav-on); }
+.nav-group-menu {
+  display: flex; flex-direction: column; gap: 2px;
+  margin: 2px 0 5px 14px; padding-left: 8px;
+  border-left: 1px solid var(--nav-border);
+}
+.nav-group-menu[hidden] { display: none; }
+.nav-group-menu .nav-item { padding: 7px 10px; font-size: 13px; }
+.nav-group-menu .nav-item svg { width: 15px; height: 15px; }
 .nav-foot { border-top: 1px solid var(--nav-border); padding-top: 10px; }
 .who { display: flex; align-items: center; gap: 9px; padding: 8px 10px; }
 .who .av {
@@ -368,6 +386,7 @@ button { font-family: inherit; cursor: pointer; }
   .nav { width: 64px; flex: 0 0 64px; padding: 14px 6px; }
   .nav .brand-name, .who .meta, .nav-item span { display: none; }
   .nav-item { justify-content: center; padding: 10px; }
+  .nav-group { display: none; }
 }
 
 /* ================= 管理台组件 ================= */

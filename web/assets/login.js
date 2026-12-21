@@ -5,11 +5,11 @@ import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
   renderTemplates, renderWebhooks, renderTenants, renderSecurity, renderArchive, renderDLP, renderCrypto,
-} from './admin.js?v=1.9.3';
-import { renderMail, teardownMail } from './mail.js?v=1.9.3';
-import { renderContacts } from './contacts.js?v=1.9.3';
-import { renderCalendar } from './calendar.js?v=1.9.3';
-import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.9.3';
+} from './admin.js?v=1.9.4';
+import { renderMail, teardownMail } from './mail.js?v=1.9.4';
+import { renderContacts } from './contacts.js?v=1.9.4';
+import { renderCalendar } from './calendar.js?v=1.9.4';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.9.4';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -127,7 +127,7 @@ function renderOffline(err) {
         <div class="sub">已从本机缓存打开应用外壳。邮件内容不会离线缓存在设备上，恢复网络后即可重新连接。</div>
         <div class="offline-err">${esc(err && err.status ? err.message : '无法连接服务器，请检查网络后重试')}</div>
         <button class="btn primary block" id="offline-retry" type="button">重新连接</button>
-        <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.3</span></div>
+        <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.4</span></div>
       </div>
     </div>`;
   app.querySelector('#offline-retry').addEventListener('click', () => location.reload());
@@ -184,7 +184,7 @@ function renderLogin() {
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
           <div id="sso-box" class="sso-box" hidden></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.3</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.4</span></div>
         </div>
       </main>
     </div>`;
@@ -303,7 +303,7 @@ function renderMFA(challengeId, address = '') {
             <button class="btn block" type="submit" id="mfa-submit">验 证</button>
           </form>
           <div class="meta-row" style="margin-top:12px"><a href="/#/login" id="mfa-back" style="color:var(--brand);text-decoration:none">使用其他账号重新登录</a></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.3</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.4</span></div>
         </div>
       </main>
     </div>`;
@@ -371,6 +371,13 @@ function currentView() {
 }
 
 const MOBILE_PRIMARY = ['mail', 'contacts', 'calendar'];
+const NAV_PRIMARY = ['mail', 'contacts', 'calendar'];
+// 桌面侧栏按功能分组折叠，避免菜单过长；移动端仍使用底部「更多」面板。
+const NAV_GROUPS = [
+  { id: 'mail-admin', label: '邮箱管理', icon: ICON.mail, views: ['overview', 'domains', 'accounts', 'shared', 'templates', 'webhooks'] },
+  { id: 'org-delivery', label: '组织与投递', icon: ICON.org, views: ['departments', 'directory', 'lists', 'queue', 'relay', 'tenants'] },
+  { id: 'security', label: '安全与合规', icon: ICON.shield, views: ['audit', 'archive', 'dlp', 'crypto', 'security'] },
+];
 
 async function doLogout() {
   const ctx = { api, toast, session: { address: shellState.address, isAdmin: shellState.isAdmin, isSuper: shellState.isSuper, isAuditor: shellState.isAuditor, isTenantAdmin: shellState.isTenantAdmin, tenantId: shellState.tenantId, tenantName: shellState.tenantName } };
@@ -391,8 +398,25 @@ function renderShell(address, isAdmin = false, session = {}) {
   shellState.tenantName = session.tenant_name || '';
   const name = address.split('@')[0];
   const allowed = Object.entries(VIEWS).filter(([, v]) => (!v.admin || shellState.isAdmin) && (!v.superOnly || shellState.isSuper) && (!v.archive || shellState.isAdmin || shellState.isAuditor));
-  const items = allowed.map(([key, v]) => `
-    <button class="nav-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`).join('');
+  const allowedMap = new Map(allowed);
+  const navItem = ([key, v]) => `
+    <button class="nav-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`;
+  const primaryItems = NAV_PRIMARY.filter((key) => allowedMap.has(key)).map((key) => navItem([key, VIEWS[key]])).join('');
+  const groupedKeys = new Set();
+  const navGroups = NAV_GROUPS.map((g) => {
+    const entries = g.views.filter((key) => allowedMap.has(key)).map((key) => [key, VIEWS[key]]);
+    entries.forEach(([key]) => groupedKeys.add(key));
+    return entries.length ? { ...g, entries } : null;
+  }).filter(Boolean);
+  const leftoverItems = allowed.filter(([key]) => !NAV_PRIMARY.includes(key) && key !== 'settings' && !groupedKeys.has(key));
+  if (leftoverItems.length) navGroups.push({ id: 'more', label: '更多功能', icon: ICON.grid, entries: leftoverItems });
+  const groupsHtml = navGroups.map((g) => `
+    <div class="nav-group" data-group="${g.id}">
+      <button class="nav-item nav-group-toggle" type="button" aria-expanded="false" aria-controls="nav-group-${g.id}">${g.icon}<span>${g.label}</span><span class="nav-caret" aria-hidden="true"></span></button>
+      <div class="nav-group-menu" id="nav-group-${g.id}" hidden>${g.entries.map(navItem).join('')}</div>
+    </div>`).join('');
+  const settingsItem = allowedMap.has('settings') ? navItem(['settings', VIEWS.settings]) : '';
+  const items = primaryItems + groupsHtml + settingsItem;
   const extraItems = allowed.filter(([key]) => !MOBILE_PRIMARY.includes(key)).map(([key, v]) => `
     <button class="mob-more-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`).join('');
 
@@ -441,7 +465,7 @@ function renderShell(address, isAdmin = false, session = {}) {
           <div class="mob-more-row"><span>配色主题</span>${themeDots()}</div>
           <button class="btn block" id="mob-pwa-btn">${ICON.bell}<span>安装 App 与通知</span></button>
           <button class="btn ghost block mob-logout" id="mob-logout">${ICON.logout}<span>退出登录</span></button>
-          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.9.3</span></div>
+          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.9.4</span></div>
         </div>
       </section>
       <div class="toasts" id="toasts"></div>
@@ -459,8 +483,28 @@ function renderShell(address, isAdmin = false, session = {}) {
     if (sheet) sheet.hidden = false;
     if (mask) mask.hidden = false;
   };
+  const setGroupOpen = (group, open) => {
+    const toggle = group.querySelector('.nav-group-toggle');
+    const menu = group.querySelector('.nav-group-menu');
+    if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (menu) menu.hidden = !open;
+  };
+  const closeAllGroups = (except) => {
+    app.querySelectorAll('.nav-group').forEach((g) => setGroupOpen(g, g === except));
+  };
+  app.querySelectorAll('.nav-group-toggle').forEach((toggle) => {
+    toggle.addEventListener('click', () => {
+      const group = toggle.closest('.nav-group');
+      const willOpen = toggle.getAttribute('aria-expanded') !== 'true';
+      closeAllGroups(willOpen ? group : null);
+    });
+  });
   app.querySelectorAll('.nav-item[data-view], .mob-more-item[data-view]').forEach((b) => {
-    b.addEventListener('click', () => { closeMore(); location.hash = '#/' + b.dataset.view; });
+    b.addEventListener('click', () => {
+      closeMore();
+      if (!b.closest('.nav-group-menu')) closeAllGroups(null);
+      location.hash = '#/' + b.dataset.view;
+    });
   });
   app.querySelectorAll('.mob-nav-item[data-view]').forEach((b) => {
     b.addEventListener('click', () => { closeMore(); location.hash = '#/' + b.dataset.view; });
@@ -501,6 +545,14 @@ function route() {
   shellState.view = view;
   app.querySelectorAll('.nav-item[data-view]').forEach((b) => {
     b.classList.toggle('active', b.dataset.view === view);
+  });
+  app.querySelectorAll('.nav-group').forEach((g) => {
+    const hasActive = !!g.querySelector(`.nav-item[data-view="${view}"]`);
+    g.classList.toggle('has-active', hasActive);
+    const toggle = g.querySelector('.nav-group-toggle');
+    const menu = g.querySelector('.nav-group-menu');
+    if (toggle) toggle.setAttribute('aria-expanded', hasActive ? 'true' : 'false');
+    if (menu) menu.hidden = !hasActive;
   });
   app.querySelectorAll('.mob-nav-item[data-view]').forEach((b) => {
     b.classList.toggle('active', b.dataset.view === view);
