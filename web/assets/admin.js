@@ -317,7 +317,8 @@ async function dnsDrawer(root, ctx, name) {
       <div class="dns-head">
         <div>
           <h3>${esc(name)} 的 DNS 记录</h3>
-          <p class="sub">共 ${records.length} 条记录。在域名服务商处逐条添加，生效时间取决于 TTL 设置。</p>
+          <p class="sub">共 ${records.length} 条记录。DKIM 公钥已从邮件引擎自动读取，直接复制主机记录和记录值到域名服务商即可。</p>
+          ${data.dkim_error ? `<p class="sub" style="color:var(--danger);margin-top:6px">DKIM 读取提示：${esc(data.dkim_error)}</p>` : ''}
         </div>
         <button class="btn ghost tiny dns-copy-all" id="dk-copy-all">复制全部记录</button>
       </div>

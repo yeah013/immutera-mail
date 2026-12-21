@@ -346,7 +346,7 @@ func (s *Server) handleDomainDelete(w http.ResponseWriter, r *http.Request, acto
 }
 
 // handleDomainVerify 返回该域名应配置的 DNS 记录，供管理员核对。
-// 记录内容由选择器与域名推导，不猜测引擎未公开的密钥值。
+// DKIM 公钥实时从邮件引擎读取，避免让管理员手工“导出后填入”。
 func (s *Server) handleDomainVerify(w http.ResponseWriter, r *http.Request, actor string) {
 	name := strings.ToLower(strings.TrimSpace(r.PathValue("name")))
 	item, ok := s.registry.GetDomain(name)
@@ -361,14 +361,53 @@ func (s *Server) handleDomainVerify(w http.ResponseWriter, r *http.Request, acto
 	records := []map[string]string{
 		{"type": "MX", "host": "@", "value": "10 mail." + name, "note": "指向邮件引擎的收信主机"},
 		{"type": "TXT", "host": "@", "value": "v=spf1 mx ~all", "note": "声明允许代发的主机"},
-		{"type": "TXT", "host": item.DKIMSelector + "._domainkey", "value": "<由引擎导出的公钥>", "note": "DKIM 公钥，导出后填入"},
-		{"type": "TXT", "host": "_dmarc", "value": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + name, "note": "聚合报告投递地址"},
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	dkimErrMsg := ""
+	dkimSelectors := []string{}
+	dkims, err := s.admin.DKIMRecords(r.Context(), name)
+	if err != nil {
+		dkimErrMsg = describe(err)
+	} else {
+		for _, dk := range dkims {
+			dkimSelectors = append(dkimSelectors, dk.Selector)
+			records = append(records, map[string]string{
+				"type":  "TXT",
+				"host":  dk.Selector + "._domainkey",
+				"value": dk.TXTValue(),
+				"note":  "DKIM 公钥（已从邮件引擎自动读取，" + strings.ToUpper(dk.KeyType) + "），整条复制到 DNS 即可",
+			})
+		}
+		if len(dkims) == 0 {
+			dkimErrMsg = "引擎中尚未生成 DKIM 密钥，请先同步域名后重试"
+		}
+	}
+	if dkimErrMsg != "" {
+		selector := item.DKIMSelector
+		if selector == "" {
+			selector = "im"
+		}
+		records = append(records, map[string]string{
+			"type":  "TXT",
+			"host":  selector + "._domainkey",
+			"value": "<暂未读取到 DKIM 公钥，请稍后重试>",
+			"note":  "无法从邮件引擎读取 DKIM 公钥：" + dkimErrMsg,
+		})
+	}
+	records = append(records, map[string]string{
+		"type": "TXT", "host": "_dmarc", "value": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + name, "note": "聚合报告投递地址",
+	})
+	resp := map[string]any{
 		"name":          name,
 		"dkim_selector": item.DKIMSelector,
 		"records":       records,
-	})
+	}
+	if len(dkimSelectors) > 0 {
+		resp["dkim_selectors"] = dkimSelectors
+	}
+	if dkimErrMsg != "" {
+		resp["dkim_error"] = dkimErrMsg
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // describe 把错误压成一句可展示的说明，避免把栈信息透给前端。

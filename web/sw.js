@@ -1,5 +1,5 @@
 // 立言邮 PWA Service Worker：仅缓存应用外壳与静态资源，绝不缓存 /api 邮件内容。
-const VERSION = 'immutera-shell-v1.9.5';
+const VERSION = 'immutera-shell-v1.9.6';
 const CORE = [
   '/',
   '/index.html',
@@ -10,14 +10,14 @@ const CORE = [
   '/icons/icon-maskable-512.png',
   '/icons/apple-touch-icon.png',
   '/icons/badge-72.png',
-  '/assets/brand.css?v=1.9.5',
-  '/assets/theme.js?v=1.9.5',
-  '/assets/pwa.js?v=1.9.5',
-  '/assets/login.js?v=1.9.5',
-  '/assets/admin.js?v=1.9.5',
-  '/assets/mail.js?v=1.9.5',
-  '/assets/contacts.js?v=1.9.5',
-  '/assets/calendar.js?v=1.9.5',
+  '/assets/brand.css?v=1.9.6',
+  '/assets/theme.js?v=1.9.6',
+  '/assets/pwa.js?v=1.9.6',
+  '/assets/login.js?v=1.9.6',
+  '/assets/admin.js?v=1.9.6',
+  '/assets/mail.js?v=1.9.6',
+  '/assets/contacts.js?v=1.9.6',
+  '/assets/calendar.js?v=1.9.6',
 ];
 
 self.addEventListener('install', (event) => {

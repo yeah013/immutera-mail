@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -273,6 +274,57 @@ func (a *Admin) domainID(ctx context.Context, name string) (string, error) {
 		return "", fmt.Errorf("%w: domain id is empty", ErrBadPayload)
 	}
 	return id, nil
+}
+
+// DKIMRecord 是引擎为域名生成的一条 DKIM DNS 记录。
+type DKIMRecord struct {
+	Selector  string
+	PublicKey string
+	KeyType   string // rsa | ed25519
+}
+
+// TXTValue 返回可直接填入 DNS 服务商的 TXT 记录值。
+func (r DKIMRecord) TXTValue() string {
+	return fmt.Sprintf("v=DKIM1; k=%s; h=sha256; p=%s", r.KeyType, r.PublicKey)
+}
+
+// DKIMRecords 从引擎读取指定域名当前生效的 DKIM 公钥（可能是 RSA、Ed25519 或多条轮换记录）。
+func (a *Admin) DKIMRecords(ctx context.Context, domainName string) ([]DKIMRecord, error) {
+	id, err := a.domainID(ctx, domainName)
+	if err != nil {
+		return nil, err
+	}
+	_, res, err := a.call(ctx, methodCall{
+		name: "x:DkimSignature/get",
+		args: map[string]any{"accountId": a.AccountID, "ids": nil},
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, _ := res["list"].([]any)
+	out := make([]DKIMRecord, 0, 2)
+	for _, raw := range list {
+		item, _ := raw.(map[string]any)
+		if item == nil {
+			continue
+		}
+		did, _ := item["domainId"].(string)
+		if did != id {
+			continue
+		}
+		selector := strings.TrimSpace(fmt.Sprint(item["selector"]))
+		pub := strings.TrimSpace(fmt.Sprint(item["publicKey"]))
+		if selector == "" || pub == "" || pub == "<nil>" {
+			continue
+		}
+		keyType := "ed25519"
+		if strings.HasPrefix(pub, "MII") {
+			keyType = "rsa"
+		}
+		out = append(out, DKIMRecord{Selector: selector, PublicKey: pub, KeyType: keyType})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Selector < out[j].Selector })
+	return out, nil
 }
 
 // ---------- 账号 ----------
