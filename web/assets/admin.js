@@ -2053,8 +2053,9 @@ export async function renderWebhooks(root, ctx) {
         <span>最近结果：<b>${esc(h.last_result || '—')}</b></span>
         <span>游标：<b>${esc(h.last_seen_at ? fmtTime(h.last_seen_at) : '—')}</b></span>
       </div>
-      <div class="p7-secret"><span class="muted">签名密钥</span><code>${esc(h.signing_secret || '')}</code>
-        <button class="btn tiny" data-wh-copy="${esc(h.id)}">复制</button>
+      <div class="p7-secret"><span class="muted">签名密钥</span>${h.signing_secret
+        ? `<code>${esc(h.signing_secret)}</code><button class="btn tiny" data-wh-copy="${esc(h.id)}">复制</button>`
+        : '<code>已隐藏（创建/编辑时仅展示一次，如需更换请编辑重设）</code>'}
         <span class="muted">签名算法：<code>HMAC-SHA256(secret, timestamp + "." + body)</code>，请求头 <code>X-Immutera-Signature</code></span>
       </div>
       ${deliveries.length ? `<details class="p7-deliveries"><summary>最近投递记录（${deliveries.length}）</summary>
@@ -2104,7 +2105,8 @@ export async function renderWebhooks(root, ctx) {
   root.querySelectorAll('[data-wh-copy]').forEach((b) => {
     const h = hooks.find((x) => x.id === b.dataset.whCopy);
     b.addEventListener('click', async () => {
-      const ok = await copyText(h?.signing_secret || '');
+      if (!h?.signing_secret) { ctx.toast('签名密钥已隐藏，请编辑重设后查看', 'warn'); return; }
+      const ok = await copyText(h.signing_secret);
       ctx.toast(ok ? '签名密钥已复制' : '复制失败，请手动选择复制', ok ? 'ok' : 'warn');
     });
   });

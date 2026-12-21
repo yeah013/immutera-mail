@@ -23,7 +23,6 @@ import (
 	"io"
 	"log"
 	"math/big"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -58,9 +57,10 @@ type vapidKeyFileJSON struct {
 }
 
 type pushService struct {
-	cfg    configPush
-	keys   *vapidKeys
-	client *http.Client
+	cfg     configPush
+	keys    *vapidKeys
+	client  *http.Client
+	devMode bool
 }
 
 // configPush 只保留推送所需配置，避免 pushService 直接依赖整个 config.Config。
@@ -74,7 +74,11 @@ func newPushService(cfg config.Config) *pushService {
 		log.Printf("[push] VAPID 密钥初始化失败，PWA 推送将不可用: %v", err)
 		keys = nil
 	}
-	return &pushService{cfg: configPush{EngineURL: cfg.EngineURL}, keys: keys, client: &http.Client{Timeout: 12 * time.Second}}
+	client := newSafeHTTPClient(12 * time.Second)
+	if cfg.DevMode {
+		client = &http.Client{Timeout: 12 * time.Second}
+	}
+	return &pushService{cfg: configPush{EngineURL: cfg.EngineURL}, keys: keys, client: client, devMode: cfg.DevMode}
 }
 
 func defaultVAPIDKeyFile(cfg config.Config) string {
@@ -402,26 +406,14 @@ type pushSubscribeReq struct {
 }
 
 func validatePushEndpoint(endpoint string, allowInsecure bool) (string, error) {
-	endpoint = strings.TrimSpace(endpoint)
-	if endpoint == "" {
+	if strings.TrimSpace(endpoint) == "" {
 		return "", errors.New("推送端点不能为空")
 	}
-	if len(endpoint) > 1000 {
-		return "", errors.New("推送端点过长")
-	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+	v, err := validateOutboundURL(endpoint, allowInsecure)
+	if err != nil {
 		return "", errors.New("推送端点必须是 https:// 开头的完整 URL")
 	}
-	if u.Scheme == "http" {
-		host := u.Hostname()
-		ip := net.ParseIP(host)
-		loopback := strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())
-		if !allowInsecure || !loopback {
-			return "", errors.New("推送端点必须是 https:// 开头的完整 URL")
-		}
-	}
-	return endpoint, nil
+	return v, nil
 }
 
 func validatePushKeys(p256dh, auth string) error {

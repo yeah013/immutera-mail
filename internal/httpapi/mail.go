@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"strconv"
@@ -384,7 +385,9 @@ func (s *Server) handleMailAttachment(w http.ResponseWriter, r *http.Request, ac
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, 25<<20))
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		log.Printf("[mail] 附件流式下载中断: %v", err)
+	}
 }
 
 // attachmentName 把引擎给出的附件名收敛成安全的下载文件名：只取最后一段，去掉控制字符。

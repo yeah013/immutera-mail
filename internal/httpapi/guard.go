@@ -119,7 +119,8 @@ func RetryAfterSeconds(d time.Duration) int {
 	return s
 }
 
-// clientIP 取来源地址：直连时用 RemoteAddr；经本机反代时取 X-Forwarded-For 的首项。
+// clientIP 取来源地址：直连时用 RemoteAddr；经本机反代时取 X-Forwarded-For 的最末项。
+// 本机 Nginx 使用 $proxy_add_x_forwarded_for 追加真实来源，客户端伪造的前置项不可信。
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -127,8 +128,9 @@ func clientIP(r *http.Request) string {
 	}
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
-				return first
+			parts := strings.Split(xff, ",")
+			if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+				return last
 			}
 		}
 	}

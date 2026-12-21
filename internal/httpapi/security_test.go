@@ -395,7 +395,7 @@ func TestSecurityOIDCSSO(t *testing.T) {
 				"e": base64.RawURLEncoding.EncodeToString(eBytes),
 			}}})
 		case "/token":
-			if err := r.ParseForm(); err != nil || (r.Form.Get("code") != "good-code" && r.Form.Get("code") != "other-code") || r.Form.Get("client_secret") != "client-secret" {
+			if err := r.ParseForm(); err != nil || (r.Form.Get("code") != "good-code" && r.Form.Get("code") != "other-code") || r.Form.Get("client_secret") != "client-secret" || r.Form.Get("code_verifier") == "" {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -539,7 +539,7 @@ func TestSecurityRemoteWipeRevokesSessionsAndDevices(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer pushSrv.Close()
-	s := newSecurityServer(t, eng, func(c *config.Config) { c.PushAllowInsecure = true })
+	s := newSecurityServer(t, eng, func(c *config.Config) { c.PushAllowInsecure = true; c.DevMode = true })
 	seedAccount(t, s, eng, addr, "MainPass-123!")
 
 	// 生成合法的 Web Push 订阅密钥材料

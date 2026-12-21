@@ -13,7 +13,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -41,18 +40,14 @@ type webhookUpdateReq struct {
 }
 
 func validateWebhookURL(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", errors.New("Webhook 地址不能为空")
-	}
-	if len(raw) > 500 {
+	if len(strings.TrimSpace(raw)) > 500 {
 		return "", errors.New("Webhook 地址过长")
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", errors.New("Webhook 地址必须是 http:// 或 https:// 开头的完整 URL")
+	v, err := validateOutboundURL(raw, false)
+	if err != nil {
+		return "", errors.New("Webhook 地址不合法：" + err.Error())
 	}
-	return raw, nil
+	return v, nil
 }
 
 // resolveEnginePasswordForWebhook 允许普通账号用户填写网页主密码创建/更新 Webhook：
@@ -97,16 +92,20 @@ func (s *Server) webhookMailboxPassword(w store.Webhook) (string, string, error)
 	return addr, pwd, nil
 }
 
-func webhookView(w store.Webhook, s *Server) map[string]any {
+func webhookView(w store.Webhook, s *Server, includeSecret bool) map[string]any {
 	_, isShared := s.registry.GetSharedMailbox(w.Address)
-	return map[string]any{
+	out := map[string]any{
 		"id": w.ID, "name": w.Name, "address": w.Address, "url": w.URL,
-		"signing_secret": w.SigningSecret, "has_mailbox_password": w.MailboxSecret != "",
+		"has_signing_secret": w.SigningSecret != "", "has_mailbox_password": w.MailboxSecret != "",
 		"mailbox_kind": map[bool]string{true: "shared", false: "account"}[isShared],
 		"enabled":      w.Enabled, "last_seen_at": w.LastSeenAt, "last_poll_at": w.LastPollAt,
 		"last_result": w.LastResult, "deliveries": w.Deliveries,
 		"created_at": w.CreatedAt, "updated_at": w.UpdatedAt,
 	}
+	if includeSecret {
+		out["signing_secret"] = w.SigningSecret
+	}
+	return out
 }
 
 func (s *Server) handleWebhookList(w http.ResponseWriter, r *http.Request, actor string) {
@@ -116,7 +115,7 @@ func (s *Server) handleWebhookList(w http.ResponseWriter, r *http.Request, actor
 		if !s.webhookInScope(actor, wh) {
 			continue
 		}
-		out = append(out, webhookView(wh, s))
+		out = append(out, webhookView(wh, s, false))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"webhooks": out})
 }
@@ -199,7 +198,7 @@ func (s *Server) handleWebhookCreate(w http.ResponseWriter, r *http.Request, act
 	}
 	wh = s.registry.PutWebhook(wh)
 	s.registry.AppendAudit(store.Audit{Actor: actor, Action: "webhook.create", Target: wh.Address, Result: "ok", Detail: wh.Name + " → " + wh.URL})
-	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "webhook": webhookView(wh, s)})
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "webhook": webhookView(wh, s, true)})
 }
 
 func (s *Server) handleWebhookUpdate(w http.ResponseWriter, r *http.Request, actor string) {
@@ -262,7 +261,7 @@ func (s *Server) handleWebhookUpdate(w http.ResponseWriter, r *http.Request, act
 	}
 	old = s.registry.PutWebhook(old)
 	s.registry.AppendAudit(store.Audit{Actor: actor, Action: "webhook.update", Target: old.Address, Result: "ok", Detail: old.Name + " → " + old.URL})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhook": webhookView(old, s)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhook": webhookView(old, s, true)})
 }
 
 func (s *Server) handleWebhookDelete(w http.ResponseWriter, r *http.Request, actor string) {
@@ -303,7 +302,10 @@ func (s *Server) deliverWebhook(ctx context.Context, wh store.Webhook, event, me
 	out := store.WebhookDelivery{
 		ID: deliveryID, Event: event, MessageID: messageID, Subject: subject, At: time.Now().UTC(),
 	}
-	client := &http.Client{Timeout: 12 * time.Second}
+	client := newSafeHTTPClient(12 * time.Second)
+	if s.cfg.DevMode {
+		client = &http.Client{Timeout: 12 * time.Second}
+	}
 	var lastErr error
 	var lastCode int
 	for attempt := 1; attempt <= 2; attempt++ {

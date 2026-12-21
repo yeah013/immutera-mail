@@ -152,6 +152,7 @@ func TestWebPushEncryptAndSend(t *testing.T) {
 		VAPIDSubject: "mailto:test@ysdv.cn",
 		VAPIDKeyFile: filepath.Join(tmp, "vapid.json"),
 		EngineURL:    "http://127.0.0.1:8080",
+		DevMode:      true,
 	}
 	ps := newPushService(cfg)
 	if ps.keys == nil {

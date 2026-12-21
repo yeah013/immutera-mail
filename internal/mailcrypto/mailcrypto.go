@@ -29,6 +29,11 @@ import (
 	"github.com/smallstep/pkcs7"
 )
 
+func init() {
+	// smallstep/pkcs7 v0.1.1 默认使用 DESCBC（56 位）；在进程启动时固定升级为 AES-256-CBC。
+	pkcs7.ContentEncryptionAlgorithm = pkcs7.EncryptionAlgorithmAES256CBC
+}
+
 // SMIMEInfo 是证书可展示的元数据（不含私钥）。
 type SMIMEInfo struct {
 	Email          string    `json:"email"`
@@ -165,14 +170,15 @@ func parsePrivateKeyPEM(keyPEM, password string) (crypto.PrivateKey, string, err
 			}
 			der = dec
 		}
+		plainDER := string(pem.EncodeToMemory(&pem.Block{Type: block.Type, Bytes: der}))
 		if k, err := x509.ParsePKCS8PrivateKey(der); err == nil {
-			return k, string(pem.EncodeToMemory(block)), nil
+			return k, plainDER, nil
 		}
 		if k, err := x509.ParsePKCS1PrivateKey(der); err == nil {
-			return k, string(pem.EncodeToMemory(block)), nil
+			return k, plainDER, nil
 		}
 		if k, err := x509.ParseECPrivateKey(der); err == nil {
-			return k, string(pem.EncodeToMemory(block)), nil
+			return k, plainDER, nil
 		}
 	}
 	return nil, "", errors.New("未找到可用的 PEM 私钥")
@@ -284,7 +290,7 @@ func GenerateSMIME(commonName, email string, validDays int) (*SMIMEParseResult, 
 func randomBytes(n int) []byte {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
-		return []byte("immutera-fallback")
+		panic("mailcrypto: crypto/rand unavailable: " + err.Error())
 	}
 	return b
 }
@@ -886,12 +892,19 @@ func decodeBodyPart(p entityParts) []byte {
 }
 
 func extractText(raw []byte) (text, html string) {
+	return extractTextDepth(raw, 0)
+}
+
+func extractTextDepth(raw []byte, depth int) (text, html string) {
+	if depth > 8 || len(raw) > 8<<20 {
+		return "", ""
+	}
 	p := splitEntity(raw)
 	ct, params := contentTypeOf(p)
 	if strings.HasPrefix(ct, "multipart/") {
 		parts := splitMultipartBody(p.Body, params["boundary"])
 		for i := 0; i < len(parts); i++ {
-			t, h := extractText(parts[i])
+			t, h := extractTextDepth(parts[i], depth+1)
 			if text == "" && t != "" {
 				text = t
 			}

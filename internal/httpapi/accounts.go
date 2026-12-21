@@ -624,6 +624,10 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, act
 		apiError(w, store.ErrNotFound)
 		return
 	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
+		return
+	}
 	// 清掉可能残留的账号级限速规则，避免引擎里留下无主配置。
 	if cur.DailySendLimit > 0 {
 		_ = s.admin.SyncAccountThrottle(r.Context(), addr, 0)

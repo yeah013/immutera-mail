@@ -178,14 +178,18 @@ func (p *PG) buildFilter(f Filter) (string, []any) {
 	if f.Until != nil {
 		add("received_at < %s", *f.Until)
 	}
+	// ILIKE 通配符转义：用户输入中的 %、_、\ 按字面匹配，避免检索条件被绕过或放大扫描。
+	escapeLike := func(v string) string {
+		return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(v)
+	}
 	if v := strings.TrimSpace(f.From); v != "" {
-		add("from_addrs::text ILIKE '%%' || %s || '%%'", v)
+		add("from_addrs::text ILIKE '%%' || %s || '%%'", escapeLike(v))
 	}
 	if v := strings.TrimSpace(f.To); v != "" {
-		add("(to_addrs::text ILIKE '%%' || %s || '%%' OR cc_addrs::text ILIKE '%%' || %s || '%%')", v, v)
+		add("(to_addrs::text ILIKE '%%' || %s || '%%' OR cc_addrs::text ILIKE '%%' || %s || '%%')", escapeLike(v), escapeLike(v))
 	}
 	for _, term := range strings.Fields(strings.ToLower(strings.TrimSpace(f.Query))) {
-		add("search_text ILIKE '%%' || %s || '%%'", term)
+		add("search_text ILIKE '%%' || %s || '%%'", escapeLike(term))
 	}
 	if len(conds) == 0 {
 		return "", args

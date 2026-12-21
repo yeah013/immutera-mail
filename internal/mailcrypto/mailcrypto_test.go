@@ -1,7 +1,10 @@
 package mailcrypto
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"encoding/pem"
 	"strings"
 	"testing"
 	"time"
@@ -82,5 +85,25 @@ func TestPGPSignEncryptDecrypt(t *testing.T) {
 	}
 	if res.SignerEmail != "alice@example.test" {
 		t.Fatalf("signer wrong: %q", res.SignerEmail)
+	}
+}
+
+func TestParseEncryptedPrivateKeyReturnsPlainPEM(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der := x509.MarshalPKCS1PrivateKey(key)
+	block, err := x509.EncryptPEMBlock(rand.Reader, "RSA PRIVATE KEY", der, []byte("pass-123"), x509.PEMCipherAES256) //nolint:staticcheck
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPEM := string(pem.EncodeToMemory(block))
+	if _, plainPEM, err := parsePrivateKeyPEM(encPEM, "pass-123"); err != nil {
+		t.Fatalf("parse encrypted key: %v", err)
+	} else if strings.Contains(plainPEM, "DEK-Info") || strings.Contains(plainPEM, "ENCRYPTED") {
+		t.Fatalf("returned PEM is still encrypted: %s", plainPEM)
+	} else if _, _, err := parsePrivateKeyPEM(plainPEM, ""); err != nil {
+		t.Fatalf("returned PEM cannot be parsed without password: %v", err)
 	}
 }

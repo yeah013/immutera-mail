@@ -332,10 +332,12 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /api/v1/calendar/events/{id}", s.authed(s.handleCalendarUpdate))
 	mux.Handle("DELETE /api/v1/calendar/events/{id}", s.authed(s.handleCalendarDelete))
 
-	// 引擎 JMAP 端点反代：前端只认网关一个源，避免 CORS 与混合内容
+	// 引擎 JMAP 端点反代：前端只认网关一个源，避免 CORS 与混合内容；
+	// 反代前校验网关会话或 Basic 认证账号状态，避免被停用账号绕过网关封锁。
 	if s.cfg.EngineURL != "" {
-		mux.Handle("/jmap/", s.proxy())
-		mux.Handle("/.well-known/jmap", s.proxy())
+		proxy := s.jmapProxy()
+		mux.Handle("/jmap/", proxy)
+		mux.Handle("/.well-known/jmap", proxy)
 	}
 
 	mux.Handle("/", s.static())
@@ -356,7 +358,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"status":  status,
 		"version": s.cfg.Version,
 		"engine": map[string]any{
-			"url":        s.cfg.EngineURL,
 			"reachable":  ok,
 			"latency_ms": latency.Milliseconds(),
 		},
@@ -563,6 +564,47 @@ func (s *Server) verifyRawIat(v string) (string, time.Time, int64, bool) {
 }
 
 // ---------- 反代 ----------
+
+func (s *Server) jmapProxy() http.Handler {
+	rp := s.proxy()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if actor, ok := s.actor(r); ok {
+			if acct, exists := s.registry.GetAccount(actor); exists && acct.Disabled {
+				writeErr(w, http.StatusForbidden, "ACCOUNT_DISABLED", "邮箱账号已停用，请联系管理员")
+				return
+			}
+			if !s.tenantActive(actor) {
+				writeErr(w, http.StatusForbidden, "TENANT_SUSPENDED", "所属组织已停用，请联系平台管理员")
+				return
+			}
+			rp.ServeHTTP(w, r)
+			return
+		}
+		user, _, ok := r.BasicAuth()
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "NO_SESSION", "未登录或会话已过期")
+			return
+		}
+		addr := strings.ToLower(strings.TrimSpace(user))
+		if acct, exists := s.registry.GetAccount(addr); exists {
+			if acct.Disabled {
+				writeErr(w, http.StatusForbidden, "ACCOUNT_DISABLED", "邮箱账号已停用，请联系管理员")
+				return
+			}
+			if !s.tenantActive(addr) {
+				writeErr(w, http.StatusForbidden, "TENANT_SUSPENDED", "所属组织已停用，请联系平台管理员")
+				return
+			}
+			rp.ServeHTTP(w, r)
+			return
+		}
+		if _, shared := s.registry.GetSharedMailbox(addr); shared || s.isAdmin(addr) {
+			rp.ServeHTTP(w, r)
+			return
+		}
+		writeErr(w, http.StatusUnauthorized, "NO_SESSION", "未登录或会话已过期")
+	})
+}
 
 func (s *Server) proxy() http.Handler {
 	target, err := url.Parse(s.cfg.EngineURL)

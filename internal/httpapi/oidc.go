@@ -503,6 +503,9 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	form.Set("code", code)
 	form.Set("redirect_uri", st.RedirectURI)
 	form.Set("client_id", s.cfg.OIDCClientID)
+	if st.Verifier != "" {
+		form.Set("code_verifier", st.Verifier)
+	}
 	if s.cfg.OIDCClientSecret != "" {
 		form.Set("client_secret", s.cfg.OIDCClientSecret)
 	}

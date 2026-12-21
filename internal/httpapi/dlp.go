@@ -675,8 +675,10 @@ func (s *Server) handleDLPApprovalCancel(w http.ResponseWriter, r *http.Request,
 		writeErr(w, http.StatusNotFound, "APPROVAL_NOT_FOUND", "审批单不存在")
 		return
 	}
-	if !strings.EqualFold(cur.Requester, actor) && !s.canAdmin(actor) {
-		writeErr(w, http.StatusForbidden, "FORBIDDEN", "只能撤回自己提交的审批")
+	if !strings.EqualFold(cur.Requester, actor) &&
+		!s.canManageAddress(actor, cur.Requester) &&
+		!s.canManageAddress(actor, cur.Mailbox) {
+		s.denyTenant(w)
 		return
 	}
 	if cur.Status != "pending" {

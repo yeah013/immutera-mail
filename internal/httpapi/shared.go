@@ -22,7 +22,7 @@ import (
 func (s *Server) isAdmin(actor string) bool {
 	admin := strings.ToLower(strings.TrimSpace(s.admin.User))
 	if admin == "" {
-		return true
+		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(actor), admin)
 }

@@ -89,7 +89,7 @@ func TestValidateWebhookURL(t *testing.T) {
 	if _, err := validateWebhookURL("https://hooks.example.com/a?x=1"); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{"", "ftp://x", "javascript:alert(1)", "https://"} {
+	for _, bad := range []string{"", "ftp://x", "javascript:alert(1)", "https://", "https://127.0.0.1/hook", "https://169.254.169.254/latest", "https://10.0.0.8/hook", "http://hooks.example.com/a"} {
 		if _, err := validateWebhookURL(bad); err == nil {
 			t.Errorf("expected invalid url: %q", bad)
 		}

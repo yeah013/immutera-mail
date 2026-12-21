@@ -7,6 +7,7 @@ package archive
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
 )
@@ -95,14 +96,53 @@ type Repository interface {
 	PurgeExpired(ctx context.Context, tenantID string, cutoff time.Time) (deleted int, orphanKeys []string, err error)
 }
 
-// Open 打开归档存储：优先 PostgreSQL，连接失败或无连接串时回退内存存储并记录警告。
+// Open 打开归档存储：配置了 PostgreSQL 但初始化失败时返回 fail-closed 实现，
+// 让归档写入/检索显式失败，避免静默写入易失内存造成合规数据丢失。仅未配置数据库时使用内存实现。
 func Open(dbURL string) Repository {
 	if dbURL != "" {
 		pg, err := NewPG(dbURL)
 		if err == nil {
 			return pg
 		}
-		log.Printf("[archive] PostgreSQL 初始化失败，回退内存归档（重启后不保留）: %v", err)
+		log.Printf("[archive] PostgreSQL 初始化失败，归档功能进入 fail-closed 状态: %v", err)
+		return failingRepository{err: err}
 	}
 	return NewMemory()
+}
+
+type failingRepository struct{ err error }
+
+func (f failingRepository) Backend() string { return "unavailable" }
+func (f failingRepository) fail() error {
+	if f.err == nil {
+		return errors.New("archive backend unavailable")
+	}
+	return f.err
+}
+func (f failingRepository) Ingest(context.Context, Record) (bool, error) {
+	return false, f.fail()
+}
+func (f failingRepository) Exists(context.Context, string, string) (bool, error) {
+	return false, f.fail()
+}
+func (f failingRepository) Search(context.Context, Filter) (SearchResult, error) {
+	return SearchResult{}, f.fail()
+}
+func (f failingRepository) Get(context.Context, string) (Record, bool, error) {
+	return Record{}, false, f.fail()
+}
+func (f failingRepository) SetLegalHold(context.Context, string, bool) (Record, bool, error) {
+	return Record{}, false, f.fail()
+}
+func (f failingRepository) Stats(context.Context, string) (Stats, error) {
+	return Stats{}, f.fail()
+}
+func (f failingRepository) GetSettings(context.Context, string, int) (Settings, error) {
+	return Settings{}, f.fail()
+}
+func (f failingRepository) SetSettings(context.Context, Settings) (Settings, error) {
+	return Settings{}, f.fail()
+}
+func (f failingRepository) PurgeExpired(context.Context, string, time.Time) (int, []string, error) {
+	return 0, nil, f.fail()
 }
