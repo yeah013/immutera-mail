@@ -4,12 +4,12 @@
 import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
-  renderTemplates, renderWebhooks, renderTenants, renderSecurity,
-} from './admin.js?v=1.5.0';
-import { renderMail, teardownMail } from './mail.js?v=1.5.0';
-import { renderContacts } from './contacts.js?v=1.5.0';
-import { renderCalendar } from './calendar.js?v=1.5.0';
-import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.5.0';
+  renderTemplates, renderWebhooks, renderTenants, renderSecurity, renderArchive,
+} from './admin.js?v=1.6.0';
+import { renderMail, teardownMail } from './mail.js?v=1.6.0';
+import { renderContacts } from './contacts.js?v=1.6.0';
+import { renderCalendar } from './calendar.js?v=1.6.0';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.6.0';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -37,6 +37,7 @@ const ICON = {
   template: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2.5"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
   webhook: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.8 15.8 7.2M8.2 13.2l7.6 3.6"/></svg>',
   org: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="4" rx="1"/><rect x="3" y="17" width="6" height="4" rx="1"/><rect x="15" y="17" width="6" height="4" rx="1"/><path d="M12 7v4M6 17v-3h12v3"/></svg>',
+  archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="5" rx="2"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M9 13h6"/></svg>',
   shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v6c0 4.4 3.1 7.6 7.5 9 4.4-1.4 7.5-4.6 7.5-9V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>',
   bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
 };
@@ -181,7 +182,7 @@ function renderLogin() {
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
           <div id="sso-box" class="sso-box" hidden></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.5.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.6.0</span></div>
         </div>
       </main>
     </div>`;
@@ -300,7 +301,7 @@ function renderMFA(challengeId, address = '') {
             <button class="btn block" type="submit" id="mfa-submit">验 证</button>
           </form>
           <div class="meta-row" style="margin-top:12px"><a href="/#/login" id="mfa-back" style="color:var(--brand);text-decoration:none">使用其他账号重新登录</a></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.5.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.6.0</span></div>
         </div>
       </main>
     </div>`;
@@ -352,22 +353,23 @@ const VIEWS = {
   webhooks: { label: 'Webhook', icon: ICON.webhook, title: 'Webhook 联动', admin: true, render: renderWebhooks },
   tenants: { label: '租户', icon: ICON.org, title: '租户管理', admin: true, superOnly: true, render: renderTenants },
   audit: { label: '留痕', icon: ICON.list, title: '操作留痕', admin: true, render: renderAudit },
+  archive: { label: '归档审计', icon: ICON.archive, title: '归档与 eDiscovery', archive: true, render: renderArchive },
   security: { label: '安全中心', icon: ICON.shield, title: '安全中心', render: renderSecurity },
   settings: { label: '设置', icon: ICON.gear, title: '设置', admin: true, render: renderSettings },
 };
 
-let shellState = { address: '', view: 'mail', isAdmin: false, isSuper: false, tenantId: '', tenantName: '', isTenantAdmin: false };
+let shellState = { address: '', view: 'mail', isAdmin: false, isSuper: false, isAuditor: false, tenantId: '', tenantName: '', isTenantAdmin: false };
 
 function currentView() {
   const raw = (location.hash || '').replace(/^#\/?/, '').trim();
   const v = VIEWS[raw];
-  return v && (!v.admin || shellState.isAdmin) && (!v.superOnly || shellState.isSuper) ? raw : 'mail';
+  return v && (!v.admin || shellState.isAdmin) && (!v.superOnly || shellState.isSuper) && (!v.archive || shellState.isAdmin || shellState.isAuditor) ? raw : 'mail';
 }
 
 const MOBILE_PRIMARY = ['mail', 'contacts', 'calendar'];
 
 async function doLogout() {
-  const ctx = { api, toast, session: { address: shellState.address, isAdmin: shellState.isAdmin, isSuper: shellState.isSuper, isTenantAdmin: shellState.isTenantAdmin, tenantId: shellState.tenantId, tenantName: shellState.tenantName } };
+  const ctx = { api, toast, session: { address: shellState.address, isAdmin: shellState.isAdmin, isSuper: shellState.isSuper, isAuditor: shellState.isAuditor, isTenantAdmin: shellState.isTenantAdmin, tenantId: shellState.tenantId, tenantName: shellState.tenantName } };
   // 共享设备退出前关闭本设备推送订阅，避免下一位使用者收到上一位的新邮件提醒
   await logoutCleanup(ctx);
   try { await fetch('/api/v1/session', { method: 'DELETE' }); } catch {}
@@ -380,10 +382,11 @@ function renderShell(address, isAdmin = false, session = {}) {
   shellState.isAdmin = !!isAdmin;
   shellState.isSuper = !!session.is_super_admin;
   shellState.isTenantAdmin = !!session.is_tenant_admin;
+  shellState.isAuditor = !!session.is_auditor;
   shellState.tenantId = session.tenant_id || '';
   shellState.tenantName = session.tenant_name || '';
   const name = address.split('@')[0];
-  const allowed = Object.entries(VIEWS).filter(([, v]) => (!v.admin || shellState.isAdmin) && (!v.superOnly || shellState.isSuper));
+  const allowed = Object.entries(VIEWS).filter(([, v]) => (!v.admin || shellState.isAdmin) && (!v.superOnly || shellState.isSuper) && (!v.archive || shellState.isAdmin || shellState.isAuditor));
   const items = allowed.map(([key, v]) => `
     <button class="nav-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`).join('');
   const extraItems = allowed.filter(([key]) => !MOBILE_PRIMARY.includes(key)).map(([key, v]) => `
@@ -434,7 +437,7 @@ function renderShell(address, isAdmin = false, session = {}) {
           <div class="mob-more-row"><span>配色主题</span>${themeDots()}</div>
           <button class="btn block" id="mob-pwa-btn">${ICON.bell}<span>安装 App 与通知</span></button>
           <button class="btn ghost block mob-logout" id="mob-logout">${ICON.logout}<span>退出登录</span></button>
-          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.4.0</span></div>
+          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.6.0</span></div>
         </div>
       </section>
       <div class="toasts" id="toasts"></div>
@@ -509,7 +512,7 @@ function route() {
   root.innerHTML = '';
   root.classList.toggle('fill', view === 'mail');
 
-  const ctx = { api, toast, session: { address: shellState.address, isAdmin: shellState.isAdmin, isSuper: shellState.isSuper, tenantId: shellState.tenantId, tenantName: shellState.tenantName } };
+  const ctx = { api, toast, session: { address: shellState.address, isAdmin: shellState.isAdmin, isSuper: shellState.isSuper, isAuditor: shellState.isAuditor, tenantId: shellState.tenantId, tenantName: shellState.tenantName } };
   VIEWS[view].render(root, ctx).catch((e) => {
     root.innerHTML = `<div class="empty"><div class="empty-title">页面加载失败</div>
       <div class="empty-hint">${esc(e.message)}</div></div>`;

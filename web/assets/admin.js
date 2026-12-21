@@ -388,7 +388,7 @@ export async function renderAccounts(root, ctx) {
     const toggleBtn = a.forward_to ? ''
       : `<button class="btn tiny" data-toggle="${esc(a.address)}" data-disabled="${a.disabled}">${a.disabled ? '启用' : '停用'}</button>`;
     const dirLine = a.external_id ? `<div class="meta-line">目录 ID：${esc(a.external_id)}</div>` : '';
-    const roleTag = a.role === 'admin' ? '<span class="badge info">租户管理员</span>' : '';
+    const roleTag = a.role === 'admin' ? '<span class="badge info">租户管理员</span>' : a.role === 'auditor' ? '<span class="badge info">合规审计员</span>' : '';
     return `
     <tr>
       <td><b>${esc(a.address)}</b> ${roleTag}${a.display_name ? `<div class="err">${esc(a.display_name)}</div>` : ''}${aliasChips}${dirLine}</td>
@@ -573,8 +573,9 @@ function accountEditForm(root, ctx, a, departments = []) {
       </label>
       <label class="field"><span>租户角色</span>
         <select id="ae-role">
-          <option value="user" ${a.role !== 'admin' ? 'selected' : ''}>普通成员</option>
+          <option value="user" ${a.role !== 'admin' && a.role !== 'auditor' ? 'selected' : ''}>普通成员</option>
           <option value="admin" ${a.role === 'admin' ? 'selected' : ''}>租户管理员（可管理本租户域名、账号、共享邮箱、模板与 Webhook）</option>
+          <option value="auditor" ${a.role === 'auditor' ? 'selected' : ''}>合规审计员（只读检索与导出归档邮件，不能管理账号）</option>
         </select>
       </label>
       <div class="form-grid">
@@ -700,6 +701,13 @@ function accountForm(root, ctx, departments = []) {
       <label class="field"><span>容量（GB）</span>
         <input id="af-quota" type="number" min="1" max="1024" value="5">
       </label>
+      <label class="field"><span>账号角色</span>
+        <select id="af-role">
+          <option value="user">普通成员</option>
+          <option value="admin">租户管理员</option>
+          <option value="auditor">合规审计员（只读归档检索与导出）</option>
+        </select>
+      </label>
       <div class="drawer-ops">
         <button type="button" class="btn ghost" id="af-cancel">取消</button>
         <button type="submit" class="btn primary">创建</button>
@@ -715,13 +723,14 @@ function accountForm(root, ctx, departments = []) {
     const department = box.querySelector('#af-dept').value;
     const password = box.querySelector('#af-pwd').value;
     const gb = Number(box.querySelector('#af-quota').value || 5);
+    const role = box.querySelector('#af-role').value;
     const btn = ev.target.querySelector('button[type=submit]');
     btn.disabled = true;
     try {
       const r = await ctx.api('/accounts', {
         method: 'POST',
         body: JSON.stringify({
-          address, display_name, password, quota_bytes: Math.round(gb * 1024 ** 3), department,
+          address, display_name, password, quota_bytes: Math.round(gb * 1024 ** 3), department, role,
         }),
       });
       close();
@@ -2666,4 +2675,393 @@ export async function renderSecurity(root, ctx) {
     if (!confirm('停用后旧客户端专用密码立即失效，IMAP/SMTP 客户端将恢复使用网页主密码登录。继续？')) return;
     callClientPwd('/security/client-password/disable');
   });
+}
+
+/* ---------------- 归档与 eDiscovery（企业能力第 2 阶段） ---------------- */
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 ** 2) return `${(v / 1024).toFixed(1)} KB`;
+  if (v < 1024 ** 3) return `${(v / 1024 ** 2).toFixed(1)} MB`;
+  return `${(v / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function archiveDirection(d) {
+  if (d === 'outbound') return '<span class="badge wait">外发</span>';
+  if (d === 'internal') return '<span class="badge ok">内部</span>';
+  return '<span class="badge info">收信</span>';
+}
+
+function archiveAccountChip(a) {
+  const cls = a.state === 'ok' ? 'ok' : a.state === 'error' ? 'bad' : 'wait';
+  const label = a.state === 'ok' ? '已归档' : a.state === 'error' ? '同步异常' : a.state === 'pending_credentials' ? '待激活' : '等待同步';
+  return `<span class="mini-chip" title="${esc(a.message || '')}">${esc(a.address)} <span class="badge ${cls}" style="font-size:10.5px;padding:0 6px">${label}</span></span>`;
+}
+
+export async function renderArchive(root, ctx) {
+  let status;
+  try {
+    status = await ctx.api('/archive/status');
+  } catch (e) {
+    root.innerHTML = empty('无法读取邮件归档', e.message);
+    return;
+  }
+  const canManage = !!status.can_manage;
+  const stats = status.stats || {};
+  const accounts = status.accounts || [];
+  const years = Number(status.retention_years) || 5;
+  const yearOpts = Array.from(new Set([3, 5, 7, 10, years])).sort((a, b) => a - b)
+    .map((y) => `<option value="${y}" ${y === years ? 'selected' : ''}>${y} 年</option>`).join('');
+  const accountOpts = accounts.map((a) => `<option value="${esc(a.address)}"></option>`).join('');
+  const toast = (msg, kind) => ctx.toast ? ctx.toast(msg, kind) : null;
+
+  root.innerHTML = `
+    <section class="page-head">
+      <div>
+        <h2>归档审计</h2>
+        <p class="sub">只读归档库 · 跨邮箱全文检索与 eDiscovery 导出${ctx.session?.isAuditor ? '（合规审计员只读）' : ''}</p>
+      </div>
+      <div class="head-ops">
+        ${canManage ? `<button class="btn ghost" id="ar-sync">${ICONS.refresh}<span>立即同步</span></button>` : ''}
+        <button class="btn ghost" id="ar-export-csv"><span>导出 CSV</span></button>
+        <button class="btn primary" id="ar-export-mbox"><span>导出 MBOX</span></button>
+      </div>
+    </section>
+    <div class="cards">
+      <div class="card"><div class="k">已归档邮件</div><div class="v">${Number(stats.messages) || 0}</div>
+        <div class="t">${status.enabled ? `每 ${Number(status.poll_seconds) || 20} 秒自动旁路采集` : '后台自动采集已关闭'}</div></div>
+      <div class="card"><div class="k">归档原文容量</div><div class="v">${fmtBytes(stats.raw_bytes)}</div>
+        <div class="t">SHA-256 内容寻址 · 只追加存储</div></div>
+      <div class="card"><div class="k">覆盖邮箱账号</div><div class="v">${Number(status.covered_accounts) || 0} / ${accounts.length}</div>
+        <div class="t">${accounts.length ? '含共享邮箱与普通账号' : '尚未开设邮箱'}</div></div>
+      <div class="card"><div class="k">最近同步</div><div class="v small">${status.last_sync_at ? fmtTime(status.last_sync_at) : '等待同步'}</div>
+        <div class="t">${esc(status.last_result || '首轮采集将在启动后自动运行')}</div></div>
+    </div>
+
+    <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+        <h3 style="margin:0">留存与合规策略</h3>
+        <span class="muted" style="font-size:12px">索引：${esc(status.backend)} · 原文：${esc(status.raw_storage)}</span>
+      </div>
+      <p class="sub" style="margin:0 0 12px">所有收发邮件在后台旁路复制到独立只读归档库，员工删除邮箱中的邮件不会影响归档；原始邮件按 SHA-256 只追加保存，仅超过留存期且未设法务保留的记录会被系统清理。</p>
+      <div style="display:flex;gap:16px;align-items:end;flex-wrap:wrap">
+        <label class="field" style="margin:0;min-width:120px"><span>留存年限</span>
+          <select id="ar-ret" ${canManage ? '' : 'disabled'}>${yearOpts}</select>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;min-height:38px">
+          <input type="checkbox" id="ar-hold" ${status.legal_hold ? 'checked' : ''} ${canManage ? '' : 'disabled'}>
+          <span>全局法务保留（暂停到期清理）</span>
+        </label>
+        ${canManage ? '<button class="btn primary" id="ar-save-policy" type="button">保存策略</button>' : '<span class="badge wait">只读视图</span>'}
+      </div>
+      ${accounts.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:12px">${accounts.map(archiveAccountChip).join('')}</div>` : ''}
+    </section>
+
+    <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap">
+        <h3 style="margin:0">eDiscovery 跨邮箱检索</h3>
+        <div class="ar-head-actions">
+          <button class="btn primary" type="submit" form="ar-search-form">检索</button>
+          <button class="btn ghost" type="button" id="ar-reset">重置</button>
+        </div>
+      </div>
+      <form id="ar-search-form" class="ar-filter">
+        <label class="field" style="grid-column:span 2"><span>全文关键词</span>
+          <input id="ar-q" class="input" placeholder="主题、正文、收发件人、附件名" autocomplete="off">
+        </label>
+        <label class="field"><span>邮箱账号</span>
+          <input id="ar-acct" class="input" list="ar-acct-list" placeholder="全部账号" autocomplete="off">
+          <datalist id="ar-acct-list">${accountOpts}</datalist>
+        </label>
+        <label class="field"><span>收发方向</span>
+          <select id="ar-dir">
+            <option value="">全部方向</option>
+            <option value="inbound">收信</option>
+            <option value="outbound">外发</option>
+            <option value="internal">内部</option>
+          </select>
+        </label>
+        <label class="field"><span>起始日期</span>
+          <input id="ar-since" class="input" type="date">
+        </label>
+        <label class="field"><span>截止日期</span>
+          <input id="ar-until" class="input" type="date">
+        </label>
+        <label class="field"><span>法务保留</span>
+          <select id="ar-lh">
+            <option value="">全部</option>
+            <option value="true">仅法务保留</option>
+            <option value="false">未保留</option>
+          </select>
+        </label>
+        <label class="field"><span>附件</span>
+          <select id="ar-att">
+            <option value="">全部</option>
+            <option value="true">有附件</option>
+            <option value="false">无附件</option>
+          </select>
+        </label>
+      </form>
+      <div id="ar-meta" class="muted" style="margin:14px 0 8px;font-size:12.5px">加载中…</div>
+      <div class="table-wrap">
+        <table class="grid ar-table">
+          <thead><tr><th>接收时间</th><th>邮箱账号</th><th>方向</th><th>主题</th><th>发件人 → 收件人</th><th>大小</th><th>保留</th><th style="text-align:right">操作</th></tr></thead>
+          <tbody id="ar-tbody"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody>
+        </table>
+      </div>
+      <div id="ar-pager" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px"></div>
+    </section>
+    <div id="drawer"></div>`;
+
+  const pageSize = 25;
+  let filter = {};
+  let offset = 0;
+  let total = 0;
+  let items = [];
+
+  const queryString = (extra = {}) => {
+    const p = new URLSearchParams();
+    Object.entries({ ...filter, ...extra }).forEach(([k, v]) => {
+      if (v !== '' && v !== null && v !== undefined) p.set(k, v);
+    });
+    return p.toString();
+  };
+
+  const readFilter = () => {
+    const f = {};
+    const q = root.querySelector('#ar-q').value.trim();
+    const acct = root.querySelector('#ar-acct').value.trim().toLowerCase();
+    const dir = root.querySelector('#ar-dir').value;
+    const since = root.querySelector('#ar-since').value;
+    const until = root.querySelector('#ar-until').value;
+    const lh = root.querySelector('#ar-lh').value;
+    const att = root.querySelector('#ar-att').value;
+    if (q) f.query = q;
+    if (acct) f.account = acct;
+    if (dir) f.direction = dir;
+    if (since) f.since = since;
+    if (until) f.until = until;
+    if (lh) f.legal_hold = lh;
+    if (att) f.has_attachment = att;
+    if (ctx.session?.isSuper) {
+      const tid = root.querySelector('#ar-tenant')?.value.trim();
+      if (tid) f.tenant_id = tid;
+    }
+    return f;
+  };
+
+  const briefAddrs = (list) => {
+    const arr = Array.isArray(list) ? list : [];
+    if (!arr.length) return '—';
+    const head = arr.slice(0, 2).join('、');
+    return arr.length > 2 ? `${head} 等 ${arr.length} 人` : head;
+  };
+
+  const pager = () => {
+    const el = root.querySelector('#ar-pager');
+    if (!el) return;
+    const from = total === 0 ? 0 : offset + 1;
+    const to = Math.min(offset + pageSize, total);
+    el.innerHTML = `
+      <span class="muted" style="font-size:12px">第 ${from}–${to} 条，共 ${total} 条匹配记录</span>
+      <span style="display:flex;gap:6px">
+        <button class="btn tiny" id="ar-prev" ${offset <= 0 ? 'disabled' : ''}>上一页</button>
+        <button class="btn tiny" id="ar-next" ${offset + pageSize >= total ? 'disabled' : ''}>下一页</button>
+      </span>`;
+    el.querySelector('#ar-prev')?.addEventListener('click', () => search(Math.max(0, offset - pageSize)));
+    el.querySelector('#ar-next')?.addEventListener('click', () => search(offset + pageSize));
+  };
+
+  const renderRows = () => {
+    const tbody = root.querySelector('#ar-tbody');
+    const meta = root.querySelector('#ar-meta');
+    if (!tbody) return;
+    if (meta) meta.textContent = `共 ${total} 封归档邮件${Object.keys(filter).length ? ' · 已应用筛选条件' : ''}`;
+    if (!items.length) {
+      tbody.innerHTML = `<tr><td colspan="8"><div class="empty" style="padding:34px 12px"><div class="empty-title">没有匹配的归档邮件</div><div class="empty-hint">${Number(stats.messages) ? '试试调整关键词或日期范围' : '等待后台首轮归档采集，或点击右上角「立即同步」'}</div></div></td></tr>`;
+      pager();
+      return;
+    }
+    tbody.innerHTML = items.map((m) => `
+      <tr>
+        <td class="muted nowrap">${fmtTime(m.received_at)}</td>
+        <td class="nowrap"><b class="mono">${esc(m.account)}</b></td>
+        <td>${archiveDirection(m.direction)}</td>
+        <td class="wrap"><b>${esc(m.subject || '（无主题）')}</b>${m.attachments && m.attachments.length ? `<div class="muted" style="font-size:11.5px">附件：${esc(m.attachments.join('、'))}</div>` : ''}</td>
+        <td class="wrap" style="font-size:12px">${esc(briefAddrs(m.from))}<div class="muted">→ ${esc(briefAddrs(m.to))}</div></td>
+        <td class="muted nowrap">${fmtBytes(m.size_bytes)}</td>
+        <td class="nowrap">${m.legal_hold ? '<span class="badge bad">法务保留</span>' : '<span class="muted">—</span>'}</td>
+        <td class="ops">
+          <button class="btn tiny" data-ar-view="${esc(m.id)}">查看</button>
+          <button class="btn tiny" data-ar-raw="${esc(m.id)}">原文</button>
+          ${canManage ? `<button class="btn tiny ${m.legal_hold ? 'ghost' : ''}" data-ar-hold="${esc(m.id)}" data-hold="${m.legal_hold ? '0' : '1'}">${m.legal_hold ? '取消保留' : '法务保留'}</button>` : ''}
+        </td>
+      </tr>`).join('');
+    pager();
+  };
+
+  async function downloadFile(url, fallbackName) {
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) {
+      let msg = `下载失败 (${res.status})`;
+      try { msg = (await res.json()).error || msg; } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const mm = /filename="?([^";]+)"?/i.exec(cd);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = mm ? mm[1] : fallbackName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    return res;
+  }
+
+  async function search(nextOffset = 0) {
+    offset = nextOffset;
+    const qs = queryString({ limit: pageSize, offset });
+    try {
+      const r = await ctx.api(`/archive/search?${qs}`);
+      items = r.items || [];
+      total = Number(r.total) || 0;
+      renderRows();
+    } catch (e) {
+      const tbody = root.querySelector('#ar-tbody');
+      if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="muted">检索失败：${esc(e.message)}</td></tr>`;
+    }
+  }
+
+  const closeDrawer = () => { const d = root.querySelector('#drawer'); if (d) d.innerHTML = ''; };
+
+  async function openDetail(id) {
+    let m;
+    try { m = await ctx.api(`/archive/messages/${encodeURIComponent(id)}`); }
+    catch (e) { toast(e.message, 'bad'); return; }
+    const drawer = root.querySelector('#drawer');
+    drawer.innerHTML = `<div class="drawer-mask"></div>
+      <div class="drawer wide" role="dialog" aria-modal="true" aria-label="归档邮件详情">
+        <h3>归档邮件 #${esc(m.id)}</h3>
+        <div class="meta-line">${archiveDirection(m.direction)} <span class="muted">· ${esc(m.account)} · ${fmtTime(m.received_at)} · ${fmtBytes(m.size_bytes)}</span></div>
+        <div class="notice-box" style="margin:12px 0">
+          <b>${esc(m.subject || '（无主题）')}</b>
+          <div style="font-size:12px;line-height:1.8;margin-top:6px">
+            发件人：${esc(briefAddrs(m.from))}<br>
+            收件人：${esc(briefAddrs(m.to))}${m.cc && m.cc.length ? `<br>抄送：${esc(briefAddrs(m.cc))}` : ''}<br>
+            原始存放：${esc(m.mailbox_name || m.mailbox_role || '—')} · 归档时间：${fmtTime(m.archived_at)}
+          </div>
+        </div>
+        ${m.attachments && m.attachments.length ? `<div class="meta-line">附件：${esc(m.attachments.join('、'))}</div>` : ''}
+        <div class="muted" style="font-size:11.5px;word-break:break-all;margin:8px 0">SHA-256：<code>${esc(m.raw_sha256)}</code>${m.rfc_message_id ? `<br>Message-ID：${esc(m.rfc_message_id)}` : ''}</div>
+        <div class="muted" style="margin:10px 0 6px">正文内容（归档快照）</div>
+        <pre style="margin:0;padding:12px;background:var(--bg-soft,#f4f4f5);border-radius:8px;white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px">${esc(m.body_text || '（无正文文本，请下载原始邮件查看）')}</pre>
+        <div class="drawer-ops">
+          <button type="button" class="btn ghost" id="ar-drawer-close">关闭</button>
+          ${canManage ? `<button type="button" class="btn ghost" id="ar-drawer-hold">${m.legal_hold ? '取消法务保留' : '设为法务保留'}</button>` : ''}
+          <button type="button" class="btn primary" id="ar-drawer-raw">下载原始邮件 (.eml)</button>
+        </div>
+      </div>`;
+    drawer.querySelector('.drawer-mask').addEventListener('click', closeDrawer);
+    drawer.querySelector('#ar-drawer-close').addEventListener('click', closeDrawer);
+    drawer.querySelector('#ar-drawer-raw').addEventListener('click', async () => {
+      try {
+        await downloadFile(`/api/v1/archive/messages/${encodeURIComponent(id)}/raw`, `archive-${id}.eml`);
+        toast('原始邮件已下载', 'ok');
+      } catch (e) { toast(e.message, 'bad'); }
+    });
+    drawer.querySelector('#ar-drawer-hold')?.addEventListener('click', async () => {
+      try {
+        await ctx.api(`/archive/messages/${encodeURIComponent(id)}/hold`, { method: 'POST', body: JSON.stringify({ hold: !m.legal_hold }) });
+        toast(!m.legal_hold ? '已设置法务保留' : '已取消法务保留', 'ok');
+        closeDrawer();
+        await search(offset);
+      } catch (e) { toast(e.message, 'bad'); }
+    });
+  }
+
+  root.querySelector('#ar-search-form').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    filter = readFilter();
+    search(0);
+  });
+  root.querySelector('#ar-reset').addEventListener('click', () => {
+    root.querySelector('#ar-search-form').reset();
+    filter = {};
+    search(0);
+  });
+  root.querySelector('#ar-tbody').addEventListener('click', async (ev) => {
+    const view = ev.target.closest('[data-ar-view]');
+    if (view) { openDetail(view.dataset.arView); return; }
+    const raw = ev.target.closest('[data-ar-raw]');
+    if (raw) {
+      try {
+        await downloadFile(`/api/v1/archive/messages/${encodeURIComponent(raw.dataset.arRaw)}/raw`, `archive-${raw.dataset.arRaw}.eml`);
+        toast('原始邮件已下载', 'ok');
+      } catch (e) { toast(e.message, 'bad'); }
+      return;
+    }
+    const hold = ev.target.closest('[data-ar-hold]');
+    if (hold) {
+      const want = hold.dataset.hold === '1';
+      try {
+        await ctx.api(`/archive/messages/${encodeURIComponent(hold.dataset.arHold)}/hold`, { method: 'POST', body: JSON.stringify({ hold: want }) });
+        toast(want ? '已设置法务保留' : '已取消法务保留', 'ok');
+        await search(offset);
+      } catch (e) { toast(e.message, 'bad'); }
+    }
+  });
+
+  root.querySelector('#ar-export-csv')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const qs = queryString({ format: 'csv', limit: 5000 });
+      const res = await downloadFile(`/api/v1/archive/export?${qs}`, 'archive-export.csv');
+      const count = res.headers.get('X-Archive-Export-Count') || '0';
+      const all = res.headers.get('X-Archive-Export-Total') || count;
+      toast(Number(all) > Number(count) ? `已导出 ${count} 封（共 ${all} 封，超出单次上限）` : `已导出 ${count} 封`, 'ok');
+    } catch (e) { toast(e.message, 'bad'); }
+    finally { btn.disabled = false; }
+  });
+  root.querySelector('#ar-export-mbox')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const qs = queryString({ format: 'mbox', limit: 5000 });
+      const res = await downloadFile(`/api/v1/archive/export?${qs}`, 'archive-export.mbox');
+      const count = res.headers.get('X-Archive-Export-Count') || '0';
+      const all = res.headers.get('X-Archive-Export-Total') || count;
+      toast(Number(all) > Number(count) ? `已导出 ${count} 封原始邮件（共 ${all} 封，超出单次上限）` : `已导出 ${count} 封原始邮件`, 'ok');
+    } catch (e) { toast(e.message, 'bad'); }
+    finally { btn.disabled = false; }
+  });
+
+  root.querySelector('#ar-sync')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.querySelector('span').textContent = '同步中…';
+    try {
+      const r = await ctx.api('/archive/sync', { method: 'POST', body: '{}' });
+      toast(`同步完成：新归档 ${Number(r.archived) || 0} 封${r.errors ? `，失败 ${r.errors} 次` : ''}`, r.errors ? 'warn' : 'ok');
+      renderArchive(root, ctx);
+    } catch (e) { toast(e.message, 'bad'); btn.disabled = false; btn.querySelector('span').textContent = '立即同步'; }
+  });
+
+  root.querySelector('#ar-save-policy')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const body = {
+        retention_years: Number(root.querySelector('#ar-ret').value),
+        legal_hold: root.querySelector('#ar-hold').checked,
+      };
+      await ctx.api('/archive/settings', { method: 'PUT', body: JSON.stringify(body) });
+      toast('归档留存策略已保存', 'ok');
+      renderArchive(root, ctx);
+    } catch (e) { toast(e.message, 'bad'); btn.disabled = false; }
+  });
+
+  await search(0);
 }

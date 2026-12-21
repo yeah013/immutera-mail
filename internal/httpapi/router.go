@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"gitee.com/l-zhiyuan/immutera-mail/internal/archive"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/cloudstore"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/config"
 	"gitee.com/l-zhiyuan/immutera-mail/internal/jmap"
@@ -47,6 +48,14 @@ type Server struct {
 	mfaMu         sync.Mutex
 	mfaChallenges map[string]*mfaChallenge
 	oidc          *oidcProvider
+	// 第 11 期：只读归档库、不可变原文存储与后台采集状态
+	archiveRepo       archive.Repository
+	archiveRaw        cloudstore.Store
+	archiveMu         sync.Mutex
+	archiveStateMu    sync.Mutex
+	archiveAccounts   map[string]archiveAccountStatus
+	archiveLastSync   time.Time
+	archiveLastResult string
 }
 
 // New 构造 Server；webDir 为白标前端目录。
@@ -97,25 +106,36 @@ func New(cfg config.Config, webDir string) *Server {
 		st, _ := cloudstore.NewLocal(dir)
 		cloud = st
 	}
+	archiveDir := strings.TrimSpace(cfg.ArchiveDir)
+	if archiveDir == "" {
+		archiveDir = "archive-data"
+	}
+	archiveRaw, _ := cloudstore.NewLocal(archiveDir)
 	srv := &Server{
-		cfg:           cfg,
-		engine:        jmap.New(cfg.EngineURL),
-		admin:         jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount, cfg.EngineUser, cfg.EnginePass),
-		registry:      store.NewWithDB(500, cfg.StateFile, cfg.DBURL),
-		creds:         creds,
-		limiter:       limiter,
-		revoked:       revoked,
-		secret:        secret,
-		webDir:        webDir,
-		cloud:         cloud,
-		cloudMax:      cloudMax,
-		cloudTTL:      cloudTTL,
-		push:          newPushService(cfg),
-		mfaChallenges: make(map[string]*mfaChallenge),
-		oidc:          newOIDCProvider(cfg),
+		cfg:             cfg,
+		engine:          jmap.New(cfg.EngineURL),
+		admin:           jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount, cfg.EngineUser, cfg.EnginePass),
+		registry:        store.NewWithDB(500, cfg.StateFile, cfg.DBURL),
+		creds:           creds,
+		limiter:         limiter,
+		revoked:         revoked,
+		secret:          secret,
+		webDir:          webDir,
+		cloud:           cloud,
+		cloudMax:        cloudMax,
+		cloudTTL:        cloudTTL,
+		push:            newPushService(cfg),
+		mfaChallenges:   make(map[string]*mfaChallenge),
+		oidc:            newOIDCProvider(cfg),
+		archiveRepo:     archive.Open(cfg.DBURL),
+		archiveRaw:      archiveRaw,
+		archiveAccounts: make(map[string]archiveAccountStatus),
 	}
 	srv.startWebhookPoller()
 	srv.startPushPoller()
+	if cfg.ArchiveEnabled {
+		srv.startArchivePoller()
+	}
 	return srv
 }
 
@@ -142,6 +162,16 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/security/client-password/rotate", s.authed(s.handleClientPasswordRotate))
 	mux.Handle("POST /api/v1/security/client-password/disable", s.authed(s.handleClientPasswordDisable))
 	mux.Handle("GET /api/v1/security/posture", s.authedAdmin(s.handleSecurityPosture))
+	// 第 11 期（企业能力第 2 阶段）：邮件归档、eDiscovery 检索导出与留存策略
+	mux.Handle("GET /api/v1/archive/status", s.authed(s.handleArchiveStatus))
+	mux.Handle("POST /api/v1/archive/sync", s.authed(s.handleArchiveSync))
+	mux.Handle("GET /api/v1/archive/search", s.authed(s.handleArchiveSearch))
+	mux.Handle("GET /api/v1/archive/export", s.authed(s.handleArchiveExport))
+	mux.Handle("GET /api/v1/archive/settings", s.authed(s.handleArchiveSettingsGet))
+	mux.Handle("PUT /api/v1/archive/settings", s.authed(s.handleArchiveSettingsSave))
+	mux.Handle("GET /api/v1/archive/messages/{id}", s.authed(s.handleArchiveDetail))
+	mux.Handle("GET /api/v1/archive/messages/{id}/raw", s.authed(s.handleArchiveRaw))
+	mux.Handle("POST /api/v1/archive/messages/{id}/hold", s.authed(s.handleArchiveHold))
 	// 第 7 期：超大附件公开提取下载页（凭提取码访问，无需登录）
 	mux.HandleFunc("GET /c/{id}", s.handleCloudPage)
 	mux.HandleFunc("POST /c/{id}", s.handleCloudPageDownload)

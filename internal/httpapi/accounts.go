@@ -109,8 +109,8 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 	role := strings.ToLower(strings.TrimSpace(in.Role))
-	if role != "" && role != "admin" && role != "user" {
-		apiError(w, &validate.FieldError{Field: "role", Message: "角色仅支持 admin 或 user"})
+	if role != "" && role != "admin" && role != "user" && role != "auditor" {
+		apiError(w, &validate.FieldError{Field: "role", Message: "角色仅支持 admin、auditor 或 user"})
 		return
 	}
 	if role == "user" {
@@ -296,8 +296,8 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 	newRole := cur.Role
 	if in.Role != nil {
 		r := strings.ToLower(strings.TrimSpace(*in.Role))
-		if r != "" && r != "admin" && r != "user" {
-			apiError(w, &validate.FieldError{Field: "role", Message: "角色仅支持 admin 或 user"})
+		if r != "" && r != "admin" && r != "user" && r != "auditor" {
+			apiError(w, &validate.FieldError{Field: "role", Message: "角色仅支持 admin、auditor 或 user"})
 			return
 		}
 		if r == "user" {

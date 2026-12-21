@@ -1583,3 +1583,20 @@ a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6)
 .sso-box { margin-top: 14px; }
 .sso-divider { display: flex; align-items: center; gap: 10px; color: var(--muted, #7a8494); font-size: 12px; margin-bottom: 10px; }
 .sso-divider::before, .sso-divider::after { content: ''; flex: 1; height: 1px; background: var(--border, #e3e6ec); }
+
+/* 归档与 eDiscovery */
+.ar-filter { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: end; }
+.ar-filter .field { margin: 0; display: block; min-width: 0; }
+.ar-filter .field > span { display: block; font-size: 12px; color: var(--ink-2); margin-bottom: 6px; font-weight: 500; }
+.ar-filter .field input, .ar-filter .field select {
+  width: 100%; max-width: 100%; box-sizing: border-box; height: 38px; padding: 0 10px;
+  font-family: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line-strong); border-radius: 9px; outline: none;
+}
+.ar-filter .field input:focus, .ar-filter .field select:focus { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.ar-head-actions { display: flex; gap: 8px; align-items: center; flex: 0 0 auto; }
+.ar-table td .badge { white-space: nowrap; }
+.ar-table td.ops { white-space: nowrap; width: 1%; text-align: right; }
+.ar-table td.ops .btn { margin-left: 4px; }
+.ar-table td.ops .btn:first-child { margin-left: 0; }
+@media (max-width: 760px) { .ar-filter { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

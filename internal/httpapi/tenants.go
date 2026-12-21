@@ -102,6 +102,7 @@ func (s *Server) sessionInfo(addr string) map[string]any {
 		"is_admin":        false,
 		"is_super_admin":  super,
 		"is_tenant_admin": false,
+		"is_auditor":      false,
 		"tenant_id":       "platform",
 		"tenant_name":     "平台管理",
 	}
@@ -120,6 +121,7 @@ func (s *Server) sessionInfo(addr string) map[string]any {
 	out["tenant_name"] = name
 	out["is_tenant_admin"] = ta
 	out["is_admin"] = ta
+	out["is_auditor"] = !ta && acct.Role == "auditor"
 	return out
 }
 
