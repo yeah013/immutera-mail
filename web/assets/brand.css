@@ -1620,3 +1620,23 @@ a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6)
   border-radius: 999px; background: var(--surface); font-size: 12.5px; cursor: pointer;
 }
 .dlp-dept:hover { border-color: var(--brand); }
+
+/* 第 4 阶段：加密与认证 */
+.crypto-select {
+  width: 100%;
+  min-width: 170px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface, #fff);
+  color: inherit;
+  font-size: 12.5px;
+}
+.crypto-select:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.mr-crypto-panel { margin: 10px 0 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-soft, #f7f7f8); }
+.mr-crypto-panel .mr-crypto-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.mr-crypto-panel pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 13px; line-height: 1.8; }
+.mr-crypto-panel .warnings { margin-top: 8px; font-size: 12px; color: var(--ink-3); }
+.crypto-ops { display: flex; flex-direction: column; gap: 6px; min-width: 210px; }
+.crypto-op-row { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.crypto-op-tag { width: 52px; flex: 0 0 52px; font-size: 11px; color: var(--ink-3); letter-spacing: .02em; }

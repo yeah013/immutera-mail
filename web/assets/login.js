@@ -4,12 +4,12 @@
 import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
-  renderTemplates, renderWebhooks, renderTenants, renderSecurity, renderArchive, renderDLP,
-} from './admin.js?v=1.7.0';
-import { renderMail, teardownMail } from './mail.js?v=1.7.0';
-import { renderContacts } from './contacts.js?v=1.7.0';
-import { renderCalendar } from './calendar.js?v=1.7.0';
-import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.7.0';
+  renderTemplates, renderWebhooks, renderTenants, renderSecurity, renderArchive, renderDLP, renderCrypto,
+} from './admin.js?v=1.8.0';
+import { renderMail, teardownMail } from './mail.js?v=1.8.0';
+import { renderContacts } from './contacts.js?v=1.8.0';
+import { renderCalendar } from './calendar.js?v=1.8.0';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.8.0';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -40,6 +40,7 @@ const ICON = {
   archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="5" rx="2"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M9 13h6"/></svg>',
   shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v6c0 4.4 3.1 7.6 7.5 9 4.4-1.4 7.5-4.6 7.5-9V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>',
   dlp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v6c0 4.4 3.1 7.6 7.5 9 4.4-1.4 7.5-4.6 7.5-9V6L12 3Z"/><path d="M8.5 12h7M12 8.5v7"/></svg>',
+  crypto: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15" r="1.4"/><path d="M12 16.4V18"/></svg>',
   bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
 };
 
@@ -183,7 +184,7 @@ function renderLogin() {
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
           <div id="sso-box" class="sso-box" hidden></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.7.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.8.0</span></div>
         </div>
       </main>
     </div>`;
@@ -302,7 +303,7 @@ function renderMFA(challengeId, address = '') {
             <button class="btn block" type="submit" id="mfa-submit">验 证</button>
           </form>
           <div class="meta-row" style="margin-top:12px"><a href="/#/login" id="mfa-back" style="color:var(--brand);text-decoration:none">使用其他账号重新登录</a></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.7.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.8.0</span></div>
         </div>
       </main>
     </div>`;
@@ -356,6 +357,7 @@ const VIEWS = {
   audit: { label: '留痕', icon: ICON.list, title: '操作留痕', admin: true, render: renderAudit },
   archive: { label: '归档审计', icon: ICON.archive, title: '归档与 eDiscovery', archive: true, render: renderArchive },
   dlp: { label: 'DLP 与审批', icon: ICON.dlp, title: 'DLP 与外发审批', admin: true, render: renderDLP },
+  crypto: { label: '加密与认证', icon: ICON.crypto, title: '加密与认证', admin: true, render: renderCrypto },
   security: { label: '安全中心', icon: ICON.shield, title: '安全中心', render: renderSecurity },
   settings: { label: '设置', icon: ICON.gear, title: '设置', admin: true, render: renderSettings },
 };
@@ -439,7 +441,7 @@ function renderShell(address, isAdmin = false, session = {}) {
           <div class="mob-more-row"><span>配色主题</span>${themeDots()}</div>
           <button class="btn block" id="mob-pwa-btn">${ICON.bell}<span>安装 App 与通知</span></button>
           <button class="btn ghost block mob-logout" id="mob-logout">${ICON.logout}<span>退出登录</span></button>
-          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.7.0</span></div>
+          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.8.0</span></div>
         </div>
       </section>
       <div class="toasts" id="toasts"></div>

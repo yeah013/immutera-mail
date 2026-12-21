@@ -743,6 +743,7 @@ type mailSendReq struct {
 	CloudAttachments []mailCloudRef     `json:"cloud_attachments"`
 	UndoSeconds      int                `json:"undo_seconds"`
 	ScheduledAt      string             `json:"scheduled_at"`
+	Crypto           string             `json:"crypto,omitempty"`
 }
 
 // splitAddrs 允许调用方把多个收件人写在同一个字符串里（逗号、分号或换行分隔）。
@@ -841,6 +842,20 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		return
 	}
 
+	// 第 4 阶段：解析加密/签名方式；未显式指定时沿用账号默认策略。
+	cryptoMode := strings.ToLower(strings.TrimSpace(in.Crypto))
+	if cryptoMode == "" {
+		if cid, ok := s.registry.GetCryptoIdentity(acc.mailbox); ok && strings.TrimSpace(cid.DefaultMode) != "" {
+			cryptoMode = strings.ToLower(strings.TrimSpace(cid.DefaultMode))
+		} else {
+			cryptoMode = "off"
+		}
+	}
+	if _, _, _, cerr := parseCryptoMode(cryptoMode); cerr != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", cerr.Error())
+		return
+	}
+
 	if did := strings.TrimSpace(in.DraftID); did != "" {
 		if !validMailID(did) {
 			writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "草稿标识不合法")
@@ -909,7 +924,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 				Subject: out.Subject, Text: out.Text,
 				To: append([]string(nil), out.To...), Cc: append([]string(nil), out.Cc...), Bcc: append([]string(nil), out.Bcc...),
 				Attachments: apprAtts, UndoSeconds: in.UndoSeconds, ScheduledAt: strings.TrimSpace(in.ScheduledAt),
-				Hits: dlpHits, Status: "pending",
+				CryptoMode: cryptoMode, Hits: dlpHits, Status: "pending",
 			})
 			s.registry.AppendAudit(store.Audit{
 				Actor: actor, Action: "dlp.approve_request", Target: saved.ID, Result: "pending",
@@ -1020,13 +1035,30 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		out.Sender = actor
 		out.SharedActor = actor
 	}
-	res, err := svc.SendWithHold(r.Context(), out, hold)
+	var res jmap.SendResult
+	if cryptoMode != "" && cryptoMode != "off" {
+		raw, berr := s.buildCryptoRaw(r.Context(), svc, acc.mailbox, actor, out, cryptoMode)
+		if berr != nil {
+			if reserved {
+				s.registry.RefundSendQuota(quotaKey, day)
+			}
+			writeErr(w, http.StatusBadRequest, "CRYPTO_FAILED", "加密/签名失败："+berr.Error())
+			return
+		}
+		res, err = svc.SendRawWithHold(r.Context(), raw, out, hold)
+	} else {
+		res, err = svc.SendWithHold(r.Context(), out, hold)
+	}
 	if err != nil {
 		if reserved {
 			s.registry.RefundSendQuota(quotaKey, day)
 		}
 		apiError(w, err)
 		return
+	}
+	cryptoLabel := ""
+	if cryptoMode != "" && cryptoMode != "off" {
+		cryptoLabel = "；加密=" + cryptoMode
 	}
 	if acc.shared {
 		detail := "发件人=" + acc.mailbox + "；主题=" + out.Subject + "；收件人=" + strings.Join(out.To, ",")
@@ -1041,12 +1073,12 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 	} else {
 		s.registry.AppendAudit(store.Audit{
 			Actor: actor, Action: "mail.send", Target: strings.Join(out.To, ","),
-			Result: "ok", Detail: out.Subject + schedLabel,
+			Result: "ok", Detail: out.Subject + schedLabel + cryptoLabel,
 		})
 	}
 	resp := map[string]any{
 		"ok": true, "id": res.DraftID, "submission_id": res.SubmissionID,
-		"send_at": res.SendAt, "undo_seconds": in.UndoSeconds,
+		"send_at": res.SendAt, "undo_seconds": in.UndoSeconds, "crypto": cryptoMode,
 	}
 	if in.UndoSeconds > 0 {
 		resp["undo_until"] = time.Now().Add(hold).UTC().Format(time.RFC3339)

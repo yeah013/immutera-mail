@@ -290,31 +290,33 @@ type sendCounter struct {
 // Registry 是并发安全的登记簿；配置了状态文件时，域名、账号与留痕会
 // 原子写入磁盘并在重启后恢复，避免每次重启控制面都丢失登记信息。
 type Registry struct {
-	mu              sync.RWMutex
-	db              *sql.DB
-	tenants         map[string]*Tenant
-	domains         map[string]*Domain
-	accounts        map[string]*Account
-	audit           []Audit
-	auditMax        int
-	path            string
-	revokedBefore   map[string]int64       // address -> 早于该 unix 秒签发的会话一律失效
-	sendCounts      map[string]sendCounter // address -> 当日外发计数（按北京时间）
-	sharedMailboxes map[string]*SharedMailbox
-	departments     map[string]*Department // key 为 normalizeDeptName
-	directory       DirectorySync
-	cloud           map[string]*CloudAttachment
-	templates       map[string]*MailTemplate
-	signatures      map[string]SignatureConfig // tenantID -> 签名档
-	sieveRules      map[string][]SieveRule     // address -> rules
-	vacations       map[string]VacationConfig
-	webhooks        map[string]*Webhook
-	pushSubs        map[string]*PushSubscription
-	pushAccounts    map[string]PushAccount
-	security        map[string]*AccountSecurity
-	loginEvents     []LoginEvent
-	dlpPolicies     map[string]*DLPPolicy
-	dlpApprovals    []*DLPApproval
+	mu               sync.RWMutex
+	db               *sql.DB
+	tenants          map[string]*Tenant
+	domains          map[string]*Domain
+	accounts         map[string]*Account
+	audit            []Audit
+	auditMax         int
+	path             string
+	revokedBefore    map[string]int64       // address -> 早于该 unix 秒签发的会话一律失效
+	sendCounts       map[string]sendCounter // address -> 当日外发计数（按北京时间）
+	sharedMailboxes  map[string]*SharedMailbox
+	departments      map[string]*Department // key 为 normalizeDeptName
+	directory        DirectorySync
+	cloud            map[string]*CloudAttachment
+	templates        map[string]*MailTemplate
+	signatures       map[string]SignatureConfig // tenantID -> 签名档
+	sieveRules       map[string][]SieveRule     // address -> rules
+	vacations        map[string]VacationConfig
+	webhooks         map[string]*Webhook
+	pushSubs         map[string]*PushSubscription
+	pushAccounts     map[string]PushAccount
+	security         map[string]*AccountSecurity
+	loginEvents      []LoginEvent
+	dlpPolicies      map[string]*DLPPolicy
+	dlpApprovals     []*DLPApproval
+	cryptoIdentities map[string]*CryptoIdentity
+	cryptoContacts   map[string]*CryptoContact
 }
 
 type persistedState struct {
@@ -340,6 +342,8 @@ type persistedState struct {
 	LoginEvents       []LoginEvent               `json:"login_events,omitempty"`
 	DLPPolicies       map[string]*DLPPolicy      `json:"dlp_policies,omitempty"`
 	DLPApprovals      []DLPApproval              `json:"dlp_approvals,omitempty"`
+	CryptoIdentities  []CryptoIdentity           `json:"crypto_identities,omitempty"`
+	CryptoContacts    []CryptoContact            `json:"crypto_contacts,omitempty"`
 }
 
 // New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
@@ -354,25 +358,27 @@ func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
 		auditMax = 500
 	}
 	r := &Registry{
-		tenants:         make(map[string]*Tenant),
-		domains:         make(map[string]*Domain),
-		accounts:        make(map[string]*Account),
-		auditMax:        auditMax,
-		revokedBefore:   make(map[string]int64),
-		sendCounts:      make(map[string]sendCounter),
-		sharedMailboxes: make(map[string]*SharedMailbox),
-		departments:     make(map[string]*Department),
-		cloud:           make(map[string]*CloudAttachment),
-		templates:       make(map[string]*MailTemplate),
-		signatures:      make(map[string]SignatureConfig),
-		sieveRules:      make(map[string][]SieveRule),
-		vacations:       make(map[string]VacationConfig),
-		webhooks:        make(map[string]*Webhook),
-		pushSubs:        make(map[string]*PushSubscription),
-		pushAccounts:    make(map[string]PushAccount),
-		security:        make(map[string]*AccountSecurity),
-		dlpPolicies:     make(map[string]*DLPPolicy),
-		path:            strings.TrimSpace(statePath),
+		tenants:          make(map[string]*Tenant),
+		domains:          make(map[string]*Domain),
+		accounts:         make(map[string]*Account),
+		auditMax:         auditMax,
+		revokedBefore:    make(map[string]int64),
+		sendCounts:       make(map[string]sendCounter),
+		sharedMailboxes:  make(map[string]*SharedMailbox),
+		departments:      make(map[string]*Department),
+		cloud:            make(map[string]*CloudAttachment),
+		templates:        make(map[string]*MailTemplate),
+		signatures:       make(map[string]SignatureConfig),
+		sieveRules:       make(map[string][]SieveRule),
+		vacations:        make(map[string]VacationConfig),
+		webhooks:         make(map[string]*Webhook),
+		pushSubs:         make(map[string]*PushSubscription),
+		pushAccounts:     make(map[string]PushAccount),
+		security:         make(map[string]*AccountSecurity),
+		dlpPolicies:      make(map[string]*DLPPolicy),
+		cryptoIdentities: make(map[string]*CryptoIdentity),
+		cryptoContacts:   make(map[string]*CryptoContact),
+		path:             strings.TrimSpace(statePath),
 	}
 	if strings.TrimSpace(dbURL) != "" {
 		db, err := openPG(dbURL)
@@ -588,6 +594,21 @@ func (r *Registry) decodeState(raw []byte) error {
 		a.TenantID = normalizeTenantID(a.TenantID)
 		r.dlpApprovals = append(r.dlpApprovals, &a)
 	}
+	for i := range st.CryptoIdentities {
+		id := cloneCryptoIdentity(st.CryptoIdentities[i])
+		if id.Address == "" {
+			continue
+		}
+		id.TenantID = normalizeTenantID(id.TenantID)
+		r.cryptoIdentities[id.Address] = &id
+	}
+	for i := range st.CryptoContacts {
+		c := cloneCryptoContact(st.CryptoContacts[i])
+		if c.Email == "" {
+			continue
+		}
+		r.cryptoContacts[c.Email] = &c
+	}
 	return nil
 }
 
@@ -653,6 +674,8 @@ func (r *Registry) saveLocked() {
 		LoginEvents:       r.loginEvents,
 		DLPPolicies:       r.dlpPolicies,
 		DLPApprovals:      make([]DLPApproval, 0, len(r.dlpApprovals)),
+		CryptoIdentities:  make([]CryptoIdentity, 0, len(r.cryptoIdentities)),
+		CryptoContacts:    make([]CryptoContact, 0, len(r.cryptoContacts)),
 	}
 	for _, t := range r.tenants {
 		st.Tenants = append(st.Tenants, *t)
@@ -690,6 +713,12 @@ func (r *Registry) saveLocked() {
 	for _, a := range r.dlpApprovals {
 		st.DLPApprovals = append(st.DLPApprovals, cloneDLPApproval(*a))
 	}
+	for _, id := range r.cryptoIdentities {
+		st.CryptoIdentities = append(st.CryptoIdentities, cloneCryptoIdentity(*id))
+	}
+	for _, c := range r.cryptoContacts {
+		st.CryptoContacts = append(st.CryptoContacts, cloneCryptoContact(*c))
+	}
 	sort.Slice(st.DLPApprovals, func(i, j int) bool { return st.DLPApprovals[i].CreatedAt.Before(st.DLPApprovals[j].CreatedAt) })
 	sort.Slice(st.Tenants, func(i, j int) bool { return st.Tenants[i].ID < st.Tenants[j].ID })
 	sort.Slice(st.Domains, func(i, j int) bool { return st.Domains[i].Name < st.Domains[j].Name })
@@ -702,6 +731,8 @@ func (r *Registry) saveLocked() {
 	sort.Slice(st.PushSubscriptions, func(i, j int) bool { return st.PushSubscriptions[i].ID < st.PushSubscriptions[j].ID })
 	sort.Slice(st.PushAccounts, func(i, j int) bool { return st.PushAccounts[i].Address < st.PushAccounts[j].Address })
 	sort.Slice(st.AccountSecurity, func(i, j int) bool { return st.AccountSecurity[i].Address < st.AccountSecurity[j].Address })
+	sort.Slice(st.CryptoIdentities, func(i, j int) bool { return st.CryptoIdentities[i].Address < st.CryptoIdentities[j].Address })
+	sort.Slice(st.CryptoContacts, func(i, j int) bool { return st.CryptoContacts[i].Email < st.CryptoContacts[j].Email })
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		log.Printf("[store] 序列化状态失败: %v", err)

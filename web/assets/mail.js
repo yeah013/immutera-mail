@@ -756,6 +756,8 @@ function renderReader(root, ctx, d, thread = []) {
 
   const canReply = canCompose();
   const canEdit = canWrite();
+  const cryptoProbe = `${d.text_body || ''} ${d.html_body || ''} ${(d.attachments || []).map((a) => `${a.name || ''} ${a.type || ''}`).join(' ')}`;
+  const looksCrypto = /pkcs7-mime|pkcs7-signature|multipart\/signed|multipart\/encrypted|BEGIN PGP|smime\.p7|\.p7m|\.p7s|\.asc/i.test(cryptoProbe);
   const proxyAddr = (d.sender || [])[0];
   pane.innerHTML = `
     <div class="mr-toolbar">
@@ -763,6 +765,7 @@ function renderReader(root, ctx, d, thread = []) {
         <button class="btn tiny m-only mr-back" id="mr-back">${ICON.back}<span>返回</span></button>
         ${canReply ? `<button class="btn tiny" id="mr-reply">${ICON.reply}<span>回复</span></button>
         <button class="btn tiny" id="mr-forward">${ICON.forward}<span>转发</span></button>` : ''}
+        ${looksCrypto ? `<button class="btn tiny" id="mr-decrypt">🔐<span>解密/验签</span></button>` : ''}
         ${d.draft && canEdit ? `<button class="btn tiny" id="mr-edit">${ICON.edit}<span>继续编辑</span></button>` : ''}
         ${!canReply ? '<span class="mr-readonly-tip">只读权限 · 不可回复</span>' : ''}
       </div>
@@ -788,10 +791,54 @@ function renderReader(root, ctx, d, thread = []) {
           <time class="mr-time">${esc(fmtFullTime(d.received_at))}</time>
         </div>
         ${atts}
+        <div id="mr-crypto-result"></div>
         <div class="mr-body">${bodyHtml}</div>
       </article>
     </div>`;
 
+  pane.querySelector('#mr-decrypt')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    const oldText = btn.innerHTML;
+    btn.textContent = '解密中…';
+    const box = pane.querySelector('#mr-crypto-result');
+    try {
+      const r = await mailApi(ctx, '/mail/messages/' + encodeURIComponent(d.id) + '/decrypt', { method: 'POST', body: '{}' });
+      const sigMap = {
+        valid: ['ok', '签名有效'],
+        valid_untrusted: ['info', '签名有效（自签名证书，未受信任）'],
+        invalid: ['bad', '签名无效'],
+        unknown_signer: ['wait', '未知签名人'],
+        unsigned: ['wait', '未签名'],
+      };
+      const sig = sigMap[r.signature_status] || ['info', r.signature_status || '—'];
+      const decHtml = r.html ? sanitizeHTML(r.html) : '';
+      if (box) {
+        box.innerHTML = `<div class="mr-crypto-panel">
+          <div class="mr-crypto-head">
+            <span class="badge info">${r.protocol === 'smime' ? 'S/MIME' : 'OpenPGP'}</span>
+            ${r.encrypted ? '<span class="badge ok">已加密</span>' : ''}
+            ${r.signed ? `<span class="badge ${sig[0]}">${esc(sig[1])}</span>` : '<span class="badge wait">未签名</span>'}
+            ${r.signer_email ? `<span class="muted" style="font-size:12px">签名人：${esc(r.signer || r.signer_email)} &lt;${esc(r.signer_email)}&gt;</span>` : ''}
+          </div>
+          ${decHtml.trim() ? `<div class="mr-html">${decHtml}</div>` : `<pre>${esc(r.text || '（解密后没有正文）')}</pre>`}
+          ${(r.warnings || []).length ? `<div class="warnings">${r.warnings.map((w) => `• ${esc(w)}`).join('<br>')}</div>` : ''}
+        </div>`;
+        if (r.text || decHtml.trim()) {
+          const bodyEl = pane.querySelector('.mr-body');
+          if (bodyEl) bodyEl.hidden = true;
+        }
+      }
+      ctx.toast(r.encrypted ? '已解密并完成验签' : '验签完成', 'ok');
+      btn.disabled = false;
+      btn.innerHTML = oldText;
+    } catch (e) {
+      if (box) box.innerHTML = `<div class="mr-crypto-panel"><span class="badge bad">解密失败</span><div class="muted" style="margin-top:6px;font-size:12px">${esc(e.message)}</div></div>`;
+      ctx.toast(e.message, 'bad');
+      btn.disabled = false;
+      btn.innerHTML = oldText;
+    }
+  });
   pane.querySelectorAll('.mr-thread-item').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (btn.dataset.id !== d.id) openMessage(root, ctx, btn.dataset.id);
@@ -952,6 +999,12 @@ function openCompose(root, ctx, preset = {}) {
         <div class="cf"><label for="c-tpl">模板</label>
           <select id="c-tpl" class="c-select"><option value="">不使用模板</option></select>
         </div>
+        <div class="cf"><label for="c-crypto">加密</label>
+          <select id="c-crypto" class="c-select" title="选择外发签名/加密方式">
+            <option value="off">不加密（普通邮件）</option>
+          </select>
+          <em class="c-cloud-tip" id="c-crypto-hint">普通明文邮件，不签名也不加密</em>
+        </div>
         <div class="cf"><label>附件</label>
           <div class="compose-atts" id="c-atts" hidden></div>
           <input type="file" id="c-file" multiple hidden>
@@ -995,6 +1048,38 @@ function openCompose(root, ctx, preset = {}) {
   const toEl = q('#c-to'), ccEl = q('#c-cc'), subjEl = q('#c-subj'), textEl = q('#c-text');
   const sendBtn = q('#c-send'), fileEl = q('#c-file'), cloudFileEl = q('#c-cloud-file'), statusEl = q('#c-status');
   const tplEl = q('#c-tpl'), schedEl = q('#c-sched'), undoEl = q('#c-undo');
+  const cryptoEl = q('#c-crypto'), cryptoHint = q('#c-crypto-hint');
+  const updateCryptoHint = () => {
+    if (!cryptoHint || !cryptoEl) return;
+    const v = cryptoEl.value;
+    if (v === 'off') cryptoHint.textContent = '普通明文邮件，不签名也不加密';
+    else if (v === 'smime_sign') cryptoHint.textContent = '仅追加 S/MIME 数字签名，正文仍为明文';
+    else if (v === 'pgp_sign') cryptoHint.textContent = '仅追加 OpenPGP 数字签名，正文仍为明文';
+    else cryptoHint.textContent = '发信前将用收件人公钥加密；外部联系人需先在管理端登记证书/公钥';
+  };
+  if (cryptoEl) {
+    cryptoEl.addEventListener('change', updateCryptoHint);
+    (async () => {
+      if (composeShared) { updateCryptoHint(); return; }
+      try {
+        const me = await ctx.api('/crypto/me');
+        const ready = me.ready || {};
+        const opts = [
+          ['off', '不加密（普通邮件）', false],
+          ['smime_sign', 'S/MIME 签名', !ready.smime_sign],
+          ['smime_encrypt', 'S/MIME 加密', false],
+          ['smime_sign_encrypt', 'S/MIME 签名并加密', !ready.smime_sign],
+          ['pgp_sign', 'OpenPGP 签名', !ready.pgp_sign],
+          ['pgp_encrypt', 'OpenPGP 加密', false],
+          ['pgp_sign_encrypt', 'OpenPGP 签名并加密', !ready.pgp_sign],
+        ];
+        cryptoEl.innerHTML = opts.map(([v, label, dis]) => `<option value="${v}" ${dis ? 'disabled' : ''}>${label}${dis ? '（未配置私钥）' : ''}</option>`).join('');
+        const cur = me.default_mode || 'off';
+        cryptoEl.value = opts.some(([v, , dis]) => v === cur && !dis) ? cur : 'off';
+      } catch {}
+      if (!closed) updateCryptoHint();
+    })();
+  }
 
   let draftId = preset.draftId || null;
   let atts = Array.isArray(preset.attachments)
@@ -1018,6 +1103,7 @@ function openCompose(root, ctx, preset = {}) {
       to: split(toEl.value), cc: split(ccEl.value), bcc: [],
       subject: subjEl.value.trim(), text: textEl.value,
       attachments: atts.map((a) => ({ blob_id: a.blob_id, name: a.name, type: a.type, size: a.size || 0 })),
+      crypto: cryptoEl ? cryptoEl.value : 'off',
     };
   }
   function isEmpty(p) {
@@ -1269,6 +1355,12 @@ function openCompose(root, ctx, preset = {}) {
         showUndoBar(root, ctx, r);
       } else if (scheduledAt) {
         ctx.toast(`已设置定时发送：${fmtFullTime(r.send_at || scheduledAt)}`, 'ok');
+      } else if (r.crypto && r.crypto !== 'off') {
+        const label = {
+          smime_sign: 'S/MIME 签名', smime_encrypt: 'S/MIME 加密', smime_sign_encrypt: 'S/MIME 签名并加密',
+          pgp_sign: 'OpenPGP 签名', pgp_encrypt: 'OpenPGP 加密', pgp_sign_encrypt: 'OpenPGP 签名并加密',
+        }[r.crypto] || r.crypto;
+        ctx.toast(`邮件已发送（${label}）`, 'ok');
       } else {
         ctx.toast('邮件已发送', 'ok');
       }

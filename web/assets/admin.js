@@ -3426,3 +3426,302 @@ export async function renderDLP(root, ctx) {
 
   renderAll();
 }
+
+/* ---------------- 第 4 阶段：加密与认证 ---------------- */
+const CRYPTO_MODES = [
+  ['off', '不加密（普通邮件）'],
+  ['smime_sign', 'S/MIME 签名'],
+  ['smime_encrypt', 'S/MIME 加密'],
+  ['smime_sign_encrypt', 'S/MIME 签名并加密'],
+  ['pgp_sign', 'OpenPGP 签名'],
+  ['pgp_encrypt', 'OpenPGP 加密'],
+  ['pgp_sign_encrypt', 'OpenPGP 签名并加密'],
+];
+
+function cryptoModeLabel(mode) {
+  return (CRYPTO_MODES.find((m) => m[0] === mode) || [mode, mode || '—'])[1];
+}
+
+function cryptoKeySummary(kind, rec) {
+  if (!rec) return '<span class="badge wait">未配置</span>';
+  const info = rec.info || {};
+  const ok = rec.has_private_key !== false && !!(info.subject || info.fingerprint || info.emails || info.user_ids || info.serial);
+  const bits = [];
+  if (kind === 'smime') {
+    if (info.subject) bits.push(info.subject);
+    if (info.serial) bits.push('序列号 ' + String(info.serial).slice(0, 16));
+    if (info.not_after) bits.push('到期 ' + fmtTime(info.not_after));
+  } else {
+    if (info.fingerprint) bits.push('指纹 ' + String(info.fingerprint).slice(-16).toUpperCase());
+    if (info.emails && info.emails.length) bits.push(info.emails.join('、'));
+    if (info.not_after) bits.push('到期 ' + fmtTime(info.not_after));
+  }
+  return `<span class="badge ${ok ? 'ok' : 'wait'}">${ok ? '已托管私钥' : '仅有公钥'}</span><div class="muted" style="font-size:11.5px;margin-top:4px;line-height:1.6;word-break:break-all">${esc(bits.join(' · ') || '—')}</div>`;
+}
+
+export async function renderCrypto(root, ctx) {
+  const toast = (msg, kind) => ctx.toast ? ctx.toast(msg, kind) : null;
+  let data = null;
+  const q = (sel) => root.querySelector(sel);
+
+  const load = async () => { data = await ctx.api('/crypto'); };
+
+  const post = async (path, body, method = 'POST') => ctx.api(path, { method, body: JSON.stringify(body || {}) });
+  const addrPath = (addr, tail) => `/crypto/accounts/${encodeURIComponent(addr)}/${tail}`;
+
+  const closeModal = () => { const m = q('#crypto-modal'); if (m) m.remove(); };
+  const openModal = (addr, kind, action) => {
+    const existing = q('#crypto-modal');
+    if (existing) existing.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'crypto-modal';
+    wrap.innerHTML = `<div class="drawer-mask"></div>
+      <div class="drawer wide" role="dialog" aria-modal="true" aria-label="配置加密密钥">
+        <h3>${action === 'upload' ? '导入' : '生成'} ${kind === 'smime' ? 'S/MIME 证书' : 'OpenPGP 密钥'} · ${esc(addr)}</h3>
+        <div class="meta-line muted">私钥由网关加密后托管，仅用于代发时的签名和收信解密，管理页面不会回显私钥内容。</div>
+        <div id="crypto-modal-body" style="margin-top:14px"></div>
+        <div class="drawer-ops">
+          <button type="button" class="btn ghost" id="cm-cancel">取消</button>
+          <button type="button" class="btn primary" id="cm-ok">${action === 'upload' ? '保存密钥' : '生成密钥'}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(wrap);
+    const body = wrap.querySelector('#crypto-modal-body');
+    if (action === 'generate') {
+      body.innerHTML = kind === 'smime'
+        ? `<label class="field"><span>证书名称（Common Name）</span><input id="cm-name" value="${esc(addr)}" autocomplete="off"></label>
+           <label class="field" style="margin-top:10px"><span>有效期（天）</span><input id="cm-days" type="number" value="730" min="30" max="3650"></label>
+           <div class="muted" style="margin-top:10px;font-size:12px">将生成 RSA 2048 自签名证书；对接外部客户时建议导入受信任 CA 签发的证书。</div>`
+        : `<label class="field"><span>密钥名称（Name）</span><input id="cm-name" value="${esc(addr)}" autocomplete="off"></label>
+           <label class="field" style="margin-top:10px"><span>有效期（天，0 表示不过期）</span><input id="cm-days" type="number" value="0" min="0" max="3650"></label>
+           <div class="muted" style="margin-top:10px;font-size:12px">将生成 RSA 2048 OpenPGP 密钥对；私钥由网关加密托管。</div>`;
+    } else if (kind === 'smime') {
+      body.innerHTML = `<label class="field"><span>证书（PEM，可包含证书链）</span><textarea id="cm-cert" rows="6" placeholder="-----BEGIN CERTIFICATE-----" spellcheck="false"></textarea></label>
+        <label class="field" style="margin-top:10px"><span>私钥（PEM）</span><textarea id="cm-key" rows="6" placeholder="-----BEGIN PRIVATE KEY-----" spellcheck="false"></textarea></label>
+        <label class="field" style="margin-top:10px"><span>私钥口令（可选）</span><input id="cm-pass" type="password" autocomplete="off"></label>`;
+    } else {
+      body.innerHTML = `<label class="field"><span>PGP 私钥（ASCII Armor，含私钥块）</span><textarea id="cm-key" rows="7" placeholder="-----BEGIN PGP PRIVATE KEY BLOCK-----" spellcheck="false"></textarea></label>
+        <label class="field" style="margin-top:10px"><span>PGP 公钥（可选，留空从私钥提取）</span><textarea id="cm-pub" rows="5" placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----" spellcheck="false"></textarea></label>
+        <label class="field" style="margin-top:10px"><span>私钥口令（可选）</span><input id="cm-pass" type="password" autocomplete="off"></label>`;
+    }
+    wrap.querySelector('.drawer-mask').addEventListener('click', closeModal);
+    wrap.querySelector('#cm-cancel').addEventListener('click', closeModal);
+    wrap.querySelector('#cm-ok').addEventListener('click', async () => {
+      const btn = wrap.querySelector('#cm-ok');
+      btn.disabled = true;
+      try {
+        if (action === 'generate') {
+          const name = (wrap.querySelector('#cm-name')?.value || addr).trim();
+          const days = Number(wrap.querySelector('#cm-days')?.value || 0);
+          const r = kind === 'smime'
+            ? await post(addrPath(addr, 'smime/generate'), { common_name: name, valid_days: days })
+            : await post(addrPath(addr, 'pgp/generate'), { name, valid_days: days });
+          toast(r.message || '密钥已生成', 'ok');
+        } else if (kind === 'smime') {
+          await post(addrPath(addr, 'smime'), {
+            cert_pem: wrap.querySelector('#cm-cert').value,
+            private_key_pem: wrap.querySelector('#cm-key').value,
+            password: wrap.querySelector('#cm-pass').value,
+          }, 'PUT');
+          toast('S/MIME 证书与私钥已保存', 'ok');
+        } else {
+          await post(addrPath(addr, 'pgp'), {
+            public_key: wrap.querySelector('#cm-pub').value,
+            private_key: wrap.querySelector('#cm-key').value,
+            passphrase: wrap.querySelector('#cm-pass').value,
+          }, 'PUT');
+          toast('OpenPGP 密钥已保存', 'ok');
+        }
+        closeModal();
+        await reload();
+      } catch (e) {
+        toast(e.message, 'bad');
+        btn.disabled = false;
+      }
+    });
+  };
+
+  async function reload() {
+    await load();
+    renderAll();
+  }
+
+  function renderAll() {
+    const ids = data.identities || [];
+    const accounts = data.accounts || [];
+    const contacts = data.contacts || [];
+    const stats = data.stats || {};
+    const tr = data.transport || {};
+    const byAddr = new Map(ids.map((x) => [String(x.address || '').toLowerCase(), x]));
+    const maxAgeTxt = tr.mta_sts_max_age ? `${Math.round(Number(tr.mta_sts_max_age) / 86400)} 天` : '—';
+    // 合并账号登记簿与已有加密身份：即使账号不在登记簿（例如外部代管或历史数据），也要能看到并维护其密钥。
+    const rowAccountMap = new Map();
+    accounts.forEach((a) => rowAccountMap.set(String(a.address || '').toLowerCase(), a));
+    ids.forEach((id) => {
+      const addr = String(id.address || '').toLowerCase();
+      if (addr && !rowAccountMap.has(addr)) rowAccountMap.set(addr, { address: id.address, display_name: '未在账号登记簿', disabled: false });
+    });
+    const rowAccounts = Array.from(rowAccountMap.values()).sort((a, b) => String(a.address || '').localeCompare(String(b.address || '')));
+
+    const rows = rowAccounts.map((a) => {
+      const addr = String(a.address || '').toLowerCase();
+      const id = byAddr.get(addr) || {};
+      const hasSmime = !!(id.smime && id.smime.info);
+      const hasPgp = !!(id.pgp && id.pgp.info);
+      const smimePriv = !!(id.smime && id.smime.has_private_key);
+      const pgpPriv = !!(id.pgp && id.pgp.has_private_key);
+      const currentMode = id.default_mode || 'off';
+      return `<tr>
+        <td style="min-width:185px"><b>${esc(a.address)}</b>${a.display_name ? `<div class="muted" style="font-size:11.5px;margin-top:2px">${esc(a.display_name)}</div>` : ''}${a.disabled ? ' <span class="badge bad">已禁用</span>' : ''}</td>
+        <td style="min-width:210px">${cryptoKeySummary('smime', id.smime)}</td>
+        <td style="min-width:210px">${cryptoKeySummary('pgp', id.pgp)}</td>
+        <td>
+          <select class="crypto-select" data-crypto-mode="${esc(addr)}" title="该账号默认外发加密方式">
+            ${CRYPTO_MODES.map(([m, label]) => {
+              const needsSmime = m.startsWith('smime_');
+              const needsPgp = m.startsWith('pgp_');
+              const disabled = (needsSmime && !smimePriv) || (needsPgp && !pgpPriv);
+              return `<option value="${m}" ${m === currentMode ? 'selected' : ''} ${disabled ? 'disabled' : ''}>${disabled ? label + '（需先配置私钥）' : label}</option>`;
+            }).join('')}
+          </select>
+        </td>
+        <td class="ops"><div class="crypto-ops">
+          <div class="crypto-op-row"><span class="crypto-op-tag">S/MIME</span>
+            <button type="button" class="btn tiny" data-crypto-gen="smime" data-addr="${esc(addr)}">生成</button>
+            <button type="button" class="btn tiny" data-crypto-up="smime" data-addr="${esc(addr)}">导入</button>
+            ${hasSmime ? `<button type="button" class="btn tiny danger" data-crypto-del="smime" data-addr="${esc(addr)}">删除</button>` : ''}
+          </div>
+          <div class="crypto-op-row"><span class="crypto-op-tag">PGP</span>
+            <button type="button" class="btn tiny" data-crypto-gen="pgp" data-addr="${esc(addr)}">生成</button>
+            <button type="button" class="btn tiny" data-crypto-up="pgp" data-addr="${esc(addr)}">导入</button>
+            ${hasPgp ? `<button type="button" class="btn tiny danger" data-crypto-del="pgp" data-addr="${esc(addr)}">删除</button>` : ''}
+          </div>
+        </div></td>
+      </tr>`;
+    }).join('');
+
+    root.innerHTML = `
+      <section class="page-head">
+        <div>
+          <h2>加密与认证</h2>
+          <p class="sub">S/MIME 与 OpenPGP 密钥托管 · 外发签名/加密 · 收信解密验签 · 传输层合规${ctx.session?.isSuper ? '（平台管理员）' : '（租户级）'}</p>
+        </div>
+        <div class="head-ops">
+          <button class="btn ghost" id="crypto-refresh">${ICONS.refresh}<span>刷新</span></button>
+        </div>
+      </section>
+      <div class="cards">
+        <div class="card"><div class="k">S/MIME 就绪账号</div><div class="v">${Number(stats.smime_ready) || 0}</div><div class="t">已托管证书与私钥，可用于签名/加密</div></div>
+        <div class="card"><div class="k">OpenPGP 就绪账号</div><div class="v">${Number(stats.pgp_ready) || 0}</div><div class="t">已托管 OpenPGP 密钥对</div></div>
+        <div class="card"><div class="k">外部联系人公钥</div><div class="v">${Number(stats.contacts) || contacts.length}</div><div class="t">用于给外部收件人加密</div></div>
+        <div class="card"><div class="k">传输认证</div><div class="v small">${tr.force_https ? 'HTTPS 已强制' : 'HTTPS 未强制'}</div><div class="t">MTA-STS：${esc(tr.mta_sts_mode || '未启用')}${tr.mta_sts_mx ? ' · ' + esc(tr.mta_sts_mx) : ''}</div></div>
+      </div>
+
+      <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;flex-wrap:wrap">
+          <h3 style="margin:0">传输与认证</h3>
+          <span class="badge ${tr.force_https && tr.mta_sts_mode === 'enforce' ? 'ok' : tr.mta_sts_mode ? 'info' : 'wait'}">${tr.force_https && tr.mta_sts_mode === 'enforce' ? '已强制加密传输' : '部分启用'}</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          <span class="badge ${tr.force_https ? 'ok' : 'wait'}">强制 HTTPS：${tr.force_https ? '已启用' : '未启用'}</span>
+          <span class="badge ${tr.mta_sts_mode ? 'ok' : 'wait'}">MTA-STS：${esc(tr.mta_sts_mode || '未启用')}</span>
+          <span class="badge info">策略 MX：${esc(tr.mta_sts_mx || '—')}</span>
+          <span class="badge info">策略缓存：${esc(maxAgeTxt)}</span>
+          <span class="badge info">外发签名/加密：已接入发信链路</span>
+        </div>
+        <p class="sub" style="margin:10px 0 0">SMTP 入站/出站传输层 TLS 与 MTA-STS 策略由引擎和反向代理执行；S/MIME、OpenPGP 在网关层完成 MIME 封装、签名、加密与收信解密验签。</p>
+      </section>
+
+      <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+          <h3 style="margin:0">账号加密身份</h3>
+          <span class="muted" style="font-size:12px">共 ${rowAccounts.length} 个账号 · 私钥加密托管，页面不回显</span>
+        </div>
+        ${rowAccounts.length ? `<div style="overflow:auto"><table class="grid ar-table">
+          <thead><tr><th>账号</th><th>S/MIME</th><th>OpenPGP</th><th>默认发送方式</th><th>密钥操作</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>` : empty('暂无邮箱账号', '先在「账号」页创建邮箱账号，再为其配置加密身份')}
+      </section>
+
+      <section class="table-wrap" style="padding:16px;margin-bottom:16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+          <h3 style="margin:0">外部联系人公钥 / 证书</h3>
+          <span class="muted" style="font-size:12px">给外部收件人发送加密邮件前，需先登记对方的 S/MIME 证书或 PGP 公钥</span>
+        </div>
+        <form id="crypto-contact-form" class="ar-filter" style="margin-bottom:14px">
+          <label class="field"><span>联系人邮箱</span><input id="cc-email" placeholder="client@example.com" autocomplete="off"></label>
+          <label class="field"><span>协议</span><select id="cc-proto"><option value="smime">S/MIME 证书</option><option value="pgp">OpenPGP 公钥</option></select></label>
+          <label class="field" style="grid-column:span 2"><span>证书 / 公钥（PEM 或 ASCII Armor）</span><textarea id="cc-material" rows="2" placeholder="-----BEGIN CERTIFICATE----- 或 -----BEGIN PGP PUBLIC KEY BLOCK-----" spellcheck="false"></textarea></label>
+          <div style="display:flex;align-items:flex-end;gap:8px"><button class="btn primary" type="submit">保存公钥</button></div>
+        </form>
+        ${contacts.length ? `<div style="overflow:auto"><table class="grid ar-table">
+          <thead><tr><th>联系人</th><th>协议</th><th>摘要</th><th>更新时间</th><th>操作</th></tr></thead>
+          <tbody>${contacts.map((c) => {
+            const info = c.smime_info || c.pgp_info || {};
+            let line = '';
+            if (c.protocol === 'smime') line = [info.subject, info.serial, info.not_after ? '到期 ' + fmtTime(info.not_after) : ''].filter(Boolean).join(' · ');
+            else line = [info.fingerprint ? '指纹 ' + String(info.fingerprint).toUpperCase() : '', (info.emails || []).join('、')].filter(Boolean).join(' · ');
+            return `<tr>
+              <td><b>${esc(c.email)}</b></td>
+              <td><span class="badge ${c.protocol === 'smime' ? 'info' : 'ok'}">${c.protocol === 'smime' ? 'S/MIME' : 'OpenPGP'}</span></td>
+              <td class="wrap" style="font-size:12px"><span class="muted" style="word-break:break-all">${esc(line || '—')}</span></td>
+              <td class="nowrap">${fmtTime(c.updated_at)}</td>
+              <td class="ops"><button type="button" class="btn tiny danger" data-contact-del="${esc(c.email)}">删除</button></td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>` : empty('尚未登记联系人公钥', '登记外部客户的 S/MIME 证书或 PGP 公钥后，即可在写信时选择对应方式加密')}
+      </section>`;
+
+    q('#crypto-refresh')?.addEventListener('click', () => reload().catch((e) => toast(e.message, 'bad')));
+
+    root.querySelectorAll('[data-crypto-gen]').forEach((btn) => btn.addEventListener('click', () => openModal(btn.dataset.addr, btn.dataset.cryptoGen, 'generate')));
+    root.querySelectorAll('[data-crypto-up]').forEach((btn) => btn.addEventListener('click', () => openModal(btn.dataset.addr, btn.dataset.cryptoUp, 'upload')));
+    root.querySelectorAll('[data-crypto-del]').forEach((btn) => btn.addEventListener('click', async () => {
+      const kind = btn.dataset.cryptoDel;
+      const addr = btn.dataset.addr;
+      if (!confirm(`确定删除 ${addr} 的 ${kind === 'smime' ? 'S/MIME' : 'PGP'} 密钥吗？删除后将无法使用该协议签名或解密。`)) return;
+      try {
+        await post(addrPath(addr, kind), {}, 'DELETE');
+        toast('密钥已删除', 'ok');
+        await reload();
+      } catch (e) { toast(e.message, 'bad'); }
+    }));
+    root.querySelectorAll('[data-crypto-mode]').forEach((sel) => sel.addEventListener('change', async () => {
+      const addr = sel.dataset.cryptoMode;
+      const mode = sel.value;
+      try {
+        await post(addrPath(addr, 'preferences'), { default_mode: mode }, 'PUT');
+        toast(`已将 ${addr} 的默认发送方式设为「${cryptoModeLabel(mode)}」`, 'ok');
+        await reload();
+      } catch (e) {
+        toast(e.message, 'bad');
+        await reload().catch(() => {});
+      }
+    }));
+    root.querySelectorAll('[data-contact-del]').forEach((btn) => btn.addEventListener('click', async () => {
+      const email = btn.dataset.contactDel;
+      if (!confirm(`确定删除联系人 ${email} 的公钥/证书吗？`)) return;
+      try {
+        await post(`/crypto/contacts/${encodeURIComponent(email)}`, {}, 'DELETE');
+        toast('联系人公钥已删除', 'ok');
+        await reload();
+      } catch (e) { toast(e.message, 'bad'); }
+    }));
+    q('#crypto-contact-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const email = q('#cc-email').value.trim();
+      const protocol = q('#cc-proto').value;
+      const material = q('#cc-material').value.trim();
+      if (!email || !material) { toast('请填写联系人邮箱与证书/公钥内容', 'warn'); return; }
+      try {
+        await post('/crypto/contacts', { email, protocol, material }, 'PUT');
+        toast('联系人公钥已保存', 'ok');
+        await reload();
+      } catch (e) { toast(e.message, 'bad'); }
+    });
+  }
+
+  try { await load(); }
+  catch (e) { root.innerHTML = empty('无法读取加密与认证配置', e.message); return; }
+  renderAll();
+}

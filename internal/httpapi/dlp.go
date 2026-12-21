@@ -808,10 +808,21 @@ func (s *Server) sendApprovedApproval(ctx context.Context, a store.DLPApproval) 
 			}
 		}
 	}
-	res, err := svc.SendWithHold(ctx, out, hold)
-	if err != nil {
+	var res jmap.SendResult
+	var sendErr error
+	if a.CryptoMode != "" && a.CryptoMode != "off" {
+		raw, berr := s.buildCryptoRaw(ctx, svc, a.Mailbox, a.Requester, out, a.CryptoMode)
+		if berr != nil {
+			refund()
+			return "", "", berr
+		}
+		res, sendErr = svc.SendRawWithHold(ctx, raw, out, hold)
+	} else {
+		res, sendErr = svc.SendWithHold(ctx, out, hold)
+	}
+	if sendErr != nil {
 		refund()
-		return "", "", err
+		return "", "", sendErr
 	}
 	return res.SubmissionID, res.SendAt, nil
 }

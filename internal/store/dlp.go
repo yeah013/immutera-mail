@@ -72,6 +72,7 @@ type DLPApproval struct {
 	Attachments  []DLPApprovalAttachment `json:"attachments,omitempty"`
 	UndoSeconds  int                     `json:"undo_seconds,omitempty"`
 	ScheduledAt  string                  `json:"scheduled_at,omitempty"`
+	CryptoMode   string                  `json:"crypto_mode,omitempty"`
 	Hits         []DLPApprovalHit        `json:"hits,omitempty"`
 	Status       string                  `json:"status"` // pending | rejected | sent | failed | canceled
 	CreatedAt    time.Time               `json:"created_at"`
