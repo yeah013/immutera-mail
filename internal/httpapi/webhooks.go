@@ -97,6 +97,9 @@ func (s *Server) handleWebhookList(w http.ResponseWriter, r *http.Request, actor
 	list := s.registry.ListWebhooks()
 	out := make([]map[string]any, 0, len(list))
 	for _, wh := range list {
+		if !s.webhookInScope(actor, wh) {
+			continue
+		}
 		out = append(out, webhookView(wh, s))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"webhooks": out})
@@ -118,6 +121,11 @@ func (s *Server) handleWebhookCreate(w http.ResponseWriter, r *http.Request, act
 		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "被监听的邮箱必须是已存在的账号或共享邮箱")
 		return
 	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
+		return
+	}
+	tid := s.registry.TenantOfAddress(addr)
 	rawURL, err := validateWebhookURL(in.URL)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", err.Error())
@@ -140,7 +148,7 @@ func (s *Server) handleWebhookCreate(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 	wh := store.Webhook{
-		ID: randomHex(8), Name: name, Address: addr, URL: rawURL, SigningSecret: secret,
+		ID: randomHex(8), TenantID: tid, Name: name, Address: addr, URL: rawURL, SigningSecret: secret,
 		Enabled: true, LastSeenAt: time.Now().UTC(),
 	}
 	if in.Enabled != nil {
@@ -182,6 +190,10 @@ func (s *Server) handleWebhookUpdate(w http.ResponseWriter, r *http.Request, act
 	old, ok := s.registry.GetWebhook(id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "Webhook 不存在")
+		return
+	}
+	if !s.webhookInScope(actor, old) {
+		s.denyTenant(w)
 		return
 	}
 	var in webhookUpdateReq
@@ -240,6 +252,10 @@ func (s *Server) handleWebhookDelete(w http.ResponseWriter, r *http.Request, act
 	old, ok := s.registry.GetWebhook(id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "Webhook 不存在")
+		return
+	}
+	if !s.webhookInScope(actor, old) {
+		s.denyTenant(w)
 		return
 	}
 	s.registry.DeleteWebhook(id)
@@ -324,6 +340,10 @@ func (s *Server) handleWebhookTest(w http.ResponseWriter, r *http.Request, actor
 	wh, ok := s.registry.GetWebhook(id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "Webhook 不存在")
+		return
+	}
+	if !s.webhookInScope(actor, wh) {
+		s.denyTenant(w)
 		return
 	}
 	payload := map[string]any{
@@ -484,4 +504,16 @@ func (s *Server) pollOneWebhook(ctx context.Context, wh store.Webhook) {
 		})
 	}
 	log.Printf("[webhook] %s 本轮处理 %d 封新邮件（成功 %d，失败 %d）", wh.Address, len(fresh), okCount, failCount)
+}
+
+func (s *Server) webhookInScope(actor string, wh store.Webhook) bool {
+	sc := s.adminScope(actor)
+	if sc.Super {
+		return true
+	}
+	tid := s.registry.TenantOfAddress(wh.Address)
+	if wh.TenantID != "" {
+		tid = wh.TenantID
+	}
+	return sc.TenantID != "" && tid == sc.TenantID
 }

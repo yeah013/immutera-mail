@@ -176,6 +176,41 @@ func (a *Admin) DestroyDomain(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	// 引擎创建域名时会自动生成两条 DkimSignature 并链接到 Domain；
+	// 在 Stalwart 中这些对象会阻止 Domain 销毁（objectIsLinked），需先解除。
+	_, sigRes, err := a.call(ctx, methodCall{
+		name: "x:DkimSignature/get",
+		args: map[string]any{"accountId": a.AccountID, "ids": nil},
+	})
+	if err != nil {
+		return err
+	}
+	var sigIDs []string
+	if list, ok := sigRes["list"].([]any); ok {
+		for _, raw := range list {
+			item, _ := raw.(map[string]any)
+			if item == nil {
+				continue
+			}
+			if did, _ := item["domainId"].(string); did == id {
+				if sid, _ := item["id"].(string); sid != "" {
+					sigIDs = append(sigIDs, sid)
+				}
+			}
+		}
+	}
+	if len(sigIDs) > 0 {
+		_, sigDel, err := a.call(ctx, methodCall{
+			name: "x:DkimSignature/set",
+			args: map[string]any{"accountId": a.AccountID, "destroy": sigIDs},
+		})
+		if err != nil {
+			return err
+		}
+		if msg := setResult("x:DkimSignature/set", sigDel); msg != "" {
+			return fmt.Errorf("%w: %s", ErrConflict, msg)
+		}
+	}
 	_, res, err := a.call(ctx, methodCall{
 		name: "x:Domain/set",
 		args: map[string]any{

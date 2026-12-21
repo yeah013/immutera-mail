@@ -23,7 +23,10 @@ type Config struct {
 	EnginePass string
 	// StateFile 是域名/账号登记簿的持久化文件路径；为空时仅保存在内存。
 	StateFile string
-	DevMode   bool // 开发模式：放宽静态资源缓存
+	// DBURL 是 PostgreSQL 连接串（可选）。配置后登记簿以 PostgreSQL JSONB 快照为主存储，
+	// 首次启用会把现有 StateFile 自动导入数据库。
+	DBURL   string
+	DevMode bool // 开发模式：放宽静态资源缓存
 	// 第 7 期：超大附件中转站与公开链接
 	CloudDir      string // 本地云盘目录（默认 cloud-data）
 	CloudMaxBytes int64  // 单个超大附件上限，默认 2 GiB
@@ -58,6 +61,7 @@ func Load() Config {
 		EngineUser:        env("IM_ENGINE_USER", ""),
 		EnginePass:        env("IM_ENGINE_PASS", ""),
 		StateFile:         env("IM_STATE_FILE", ""),
+		DBURL:             strings.TrimSpace(env("IM_DB_URL", "")),
 		DevMode:           env("IM_DEV", "") == "1",
 		CloudDir:          env("IM_CLOUD_DIR", ""),
 		CloudMaxBytes:     int64(envInt("IM_CLOUD_MAX_BYTES", 2<<30)),

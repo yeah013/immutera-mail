@@ -865,7 +865,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request, actor st
 		out.Text = text
 	}
 	// 第 7 期：管理员强制统一企业签名档（仅 Webmail/网关外发生效，直连 SMTP 不经过此处）
-	if sig := s.registry.GetSignature(); sig.Enabled && strings.TrimSpace(sig.Text) != "" {
+	if sig := s.registry.SignatureFor(s.registry.TenantOfActor(actor)); sig.Enabled && strings.TrimSpace(sig.Text) != "" {
 		st := strings.TrimSpace(sig.Text)
 		if !strings.HasSuffix(strings.TrimSpace(out.Text), st) {
 			out.Text = strings.TrimRight(out.Text, "\n") + "\n\n" + sig.Text

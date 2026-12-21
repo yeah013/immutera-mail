@@ -29,7 +29,7 @@ func (s *Server) isAdmin(actor string) bool {
 
 // requireAdmin 在非管理员访问管理接口时返回 403。
 func (s *Server) requireAdmin(w http.ResponseWriter, actor string) bool {
-	if s.isAdmin(actor) {
+	if s.canAdmin(actor) {
 		return true
 	}
 	writeErr(w, http.StatusForbidden, "FORBIDDEN", "仅管理员可以执行该操作")
@@ -177,6 +177,9 @@ func (s *Server) normalizeSharedMembers(raw []sharedMemberReq, sharedAddr string
 		if _, ok := s.registry.GetAccount(addr); !ok {
 			return nil, &validate.FieldError{Field: "members", Message: "成员必须是本系统已开设的账号：" + addr}
 		}
+		if s.registry.TenantOfActor(addr) != s.registry.TenantOfActor(sharedAddr) {
+			return nil, &validate.FieldError{Field: "members", Message: "成员必须属于同一租户：" + addr}
+		}
 		if seen[addr] {
 			continue
 		}
@@ -191,9 +194,13 @@ func (s *Server) handleSharedMailboxList(w http.ResponseWriter, r *http.Request,
 	if !s.requireAdmin(w, actor) {
 		return
 	}
+	sc := s.adminScope(actor)
 	items := s.registry.ListSharedMailboxes()
 	views := make([]sharedMailboxView, 0, len(items))
 	for _, m := range items {
+		if !sc.Super && s.registry.TenantOfAddress(m.Address) != sc.TenantID {
+			continue
+		}
 		views = append(views, sharedView(m, ""))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": views, "count": len(views)})
@@ -228,8 +235,15 @@ func (s *Server) handleSharedMailboxCreate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	at := strings.LastIndex(addr, "@")
-	if _, ok := s.registry.GetDomain(addr[at+1:]); !ok {
+	domName := addr[at+1:]
+	if _, ok := s.registry.GetDomain(domName); !ok {
 		apiError(w, store.ErrDomainMissing)
+		return
+	}
+	sc := s.adminScope(actor)
+	tid := s.registry.TenantOfDomain(domName)
+	if !sc.Super && tid != sc.TenantID {
+		s.denyTenant(w)
 		return
 	}
 	if _, ok := s.registry.GetAccount(addr); ok {
@@ -270,6 +284,9 @@ func (s *Server) handleSharedMailboxCreate(w http.ResponseWriter, r *http.Reques
 		apiError(w, err)
 		return
 	}
+	if !s.checkTenantAccountQuota(w, tid, quota) {
+		return
+	}
 	pwd, err := randomStrongPassword()
 	if err != nil {
 		apiError(w, err)
@@ -292,7 +309,7 @@ func (s *Server) handleSharedMailboxCreate(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	saved, err := s.registry.UpsertSharedMailbox(store.SharedMailbox{
-		Address: addr, DisplayName: display, Description: desc, Secret: enc, Members: members,
+		Address: addr, TenantID: tid, DisplayName: display, Description: desc, Secret: enc, Members: members,
 		QuotaBytes: quota, DailySendLimit: in.DailySendLimit, MaxRecipients: in.MaxRecipients,
 	})
 	if err != nil {
@@ -305,7 +322,7 @@ func (s *Server) handleSharedMailboxCreate(w http.ResponseWriter, r *http.Reques
 		roleDetail = "未委派成员"
 	}
 	s.registry.AppendAudit(store.Audit{
-		Actor: actor, Action: "shared_mailbox.create", Target: addr, Result: "synced", Detail: display + "，" + roleDetail,
+		TenantID: tid, Actor: actor, Action: "shared_mailbox.create", Target: addr, Result: "synced", Detail: display + "，" + roleDetail,
 	})
 	writeJSON(w, http.StatusCreated, sharedView(saved, ""))
 }
@@ -323,6 +340,10 @@ func (s *Server) handleSharedMailboxPatch(w http.ResponseWriter, r *http.Request
 	cur, ok := s.registry.GetSharedMailbox(addr)
 	if !ok {
 		apiError(w, store.ErrNotFound)
+		return
+	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
 		return
 	}
 	var in sharedMailboxPatchReq
@@ -418,6 +439,13 @@ func (s *Server) handleSharedMailboxDelete(w http.ResponseWriter, r *http.Reques
 		apiError(w, store.ErrNotFound)
 		return
 	}
+	if !s.canManageAddress(actor, actor) {
+		_ = actor
+	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
+		return
+	}
 	if cur.DailySendLimit > 0 {
 		_ = s.admin.SyncAccountThrottle(r.Context(), addr, 0)
 	}
@@ -448,7 +476,7 @@ func (s *Server) handleSharedMailboxAudit(w http.ResponseWriter, r *http.Request
 		apiError(w, store.ErrNotFound)
 		return
 	}
-	if _, member := s.registry.SharedRole(addr, actor); !member && !s.isAdmin(actor) {
+	if _, member := s.registry.SharedRole(addr, actor); !member && !s.canManageAddress(actor, addr) {
 		writeErr(w, http.StatusForbidden, "FORBIDDEN", "无权查看该共享邮箱的操作记录")
 		return
 	}
@@ -491,6 +519,10 @@ func (s *Server) handleSharedMailboxClientCredentials(w http.ResponseWriter, r *
 		apiError(w, store.ErrNotFound)
 		return
 	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
+		return
+	}
 	if strings.TrimSpace(m.Secret) == "" {
 		writeErr(w, http.StatusConflict, "CLIENT_ACCESS_UNAVAILABLE", "该共享邮箱尚未生成客户端密码，请先重置密码")
 		return
@@ -519,6 +551,10 @@ func (s *Server) handleSharedMailboxRotatePassword(w http.ResponseWriter, r *htt
 	cur, ok := s.registry.GetSharedMailbox(addr)
 	if !ok {
 		apiError(w, store.ErrNotFound)
+		return
+	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
 		return
 	}
 	pwd, err := randomStrongPassword()

@@ -68,6 +68,8 @@ func apiError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "记录不存在")
 	case errors.Is(err, store.ErrHasAccounts):
 		writeErr(w, http.StatusConflict, "DOMAIN_IN_USE", "该域名下仍有账号，请先删除账号")
+	case errors.Is(err, store.ErrTenantInUse):
+		writeErr(w, http.StatusConflict, "TENANT_IN_USE", "租户下仍有资源，不能删除")
 	case errors.Is(err, store.ErrDomainMissing):
 		writeErr(w, http.StatusBadRequest, "DOMAIN_MISSING", "所属域名尚未登记")
 	case errors.Is(err, jmap.ErrNoEngine):
@@ -105,13 +107,21 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 
 type domainCreateReq struct {
 	Name         string `json:"name"`
+	TenantID     string `json:"tenant_id"`
 	DKIMSelector string `json:"dkim_selector"`
 	SkipEngine   bool   `json:"skip_engine"`
 }
 
 // handleDomainList 返回全部域名及其同步状态。
 func (s *Server) handleDomainList(w http.ResponseWriter, r *http.Request, actor string) {
-	items := s.registry.ListDomains()
+	sc := s.adminScope(actor)
+	all := s.registry.ListDomains()
+	items := make([]store.Domain, 0, len(all))
+	for _, d := range all {
+		if sc.Super || s.registry.TenantOfDomain(d.Name) == sc.TenantID {
+			items = append(items, d)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 }
 
@@ -130,6 +140,17 @@ func (s *Server) handleDomainCreate(w http.ResponseWriter, r *http.Request, acto
 		apiError(w, store.ErrExists)
 		return
 	}
+	sc := s.adminScope(actor)
+	tid := sc.TenantID
+	if sc.Super && strings.TrimSpace(in.TenantID) != "" {
+		tid = strings.ToLower(strings.TrimSpace(in.TenantID))
+	}
+	if tid == "" {
+		tid = tenantDefaultID
+	}
+	if !s.checkTenantDomainQuota(w, tid) {
+		return
+	}
 	selector := strings.TrimSpace(in.DKIMSelector)
 	if selector == "" {
 		selector = "im"
@@ -137,6 +158,7 @@ func (s *Server) handleDomainCreate(w http.ResponseWriter, r *http.Request, acto
 
 	item, err := s.registry.UpsertDomain(store.Domain{
 		Name:         name,
+		TenantID:     tid,
 		DKIMSelector: selector,
 		State:        store.StatePending,
 	})
@@ -191,6 +213,10 @@ func (s *Server) handleDomainPatch(w http.ResponseWriter, r *http.Request, actor
 	cur, ok := s.registry.GetDomain(name)
 	if !ok {
 		apiError(w, store.ErrNotFound)
+		return
+	}
+	if !s.canManageDomain(actor, name) {
+		s.denyTenant(w)
 		return
 	}
 	var in domainPatchReq
@@ -287,6 +313,10 @@ func (s *Server) handleDomainDelete(w http.ResponseWriter, r *http.Request, acto
 		apiError(w, store.ErrNotFound)
 		return
 	}
+	if !s.canManageDomain(actor, name) {
+		s.denyTenant(w)
+		return
+	}
 	if err := s.admin.DestroyDomain(r.Context(), name); err != nil {
 		if !errors.Is(err, jmap.ErrNoEngine) {
 			apiError(w, err)
@@ -310,6 +340,10 @@ func (s *Server) handleDomainVerify(w http.ResponseWriter, r *http.Request, acto
 	item, ok := s.registry.GetDomain(name)
 	if !ok {
 		apiError(w, store.ErrNotFound)
+		return
+	}
+	if !s.canManageDomain(actor, name) {
+		s.denyTenant(w)
 		return
 	}
 	records := []map[string]string{

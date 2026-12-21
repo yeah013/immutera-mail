@@ -388,9 +388,10 @@ export async function renderAccounts(root, ctx) {
     const toggleBtn = a.forward_to ? ''
       : `<button class="btn tiny" data-toggle="${esc(a.address)}" data-disabled="${a.disabled}">${a.disabled ? '启用' : '停用'}</button>`;
     const dirLine = a.external_id ? `<div class="meta-line">目录 ID：${esc(a.external_id)}</div>` : '';
+    const roleTag = a.role === 'admin' ? '<span class="badge info">租户管理员</span>' : '';
     return `
     <tr>
-      <td><b>${esc(a.address)}</b>${a.display_name ? `<div class="err">${esc(a.display_name)}</div>` : ''}${aliasChips}${dirLine}</td>
+      <td><b>${esc(a.address)}</b> ${roleTag}${a.display_name ? `<div class="err">${esc(a.display_name)}</div>` : ''}${aliasChips}${dirLine}</td>
       <td>${a.department ? `<span class="badge info">${esc(a.department)}</span>` : '<span class="muted">未分配</span>'}</td>
       <td>${esc(a.domain)}</td>
       <td>${fmtSize(a.quota_bytes)}</td>
@@ -544,6 +545,12 @@ function accountEditForm(root, ctx, a, departments = []) {
         <textarea id="ae-alias" rows="3" placeholder="每行一个地址，例如 sales@example.com">${esc((a.aliases || []).join('\n'))}</textarea>
         <em>别名与主邮箱共用同一收件箱，也可作为发件身份；域名需已登记</em>
       </label>
+      <label class="field"><span>租户角色</span>
+        <select id="ae-role">
+          <option value="user" ${a.role !== 'admin' ? 'selected' : ''}>普通成员</option>
+          <option value="admin" ${a.role === 'admin' ? 'selected' : ''}>租户管理员（可管理本租户域名、账号、共享邮箱、模板与 Webhook）</option>
+        </select>
+      </label>
       <div class="form-grid">
         <label class="field"><span>单日外发上限（封）</span>
           <input id="ae-daily" type="number" min="0" max="100000" value="${a.daily_send_limit || 0}">
@@ -570,6 +577,7 @@ function accountEditForm(root, ctx, a, departments = []) {
     const daily_send_limit = Number(box.querySelector('#ae-daily').value || 0);
     const max_recipients = Number(box.querySelector('#ae-max').value || 0);
     const department = box.querySelector('#ae-dept').value;
+    const role = box.querySelector('#ae-role').value;
     const btn = ev.target.querySelector('button[type=submit]');
     btn.disabled = true;
     try {
@@ -577,7 +585,7 @@ function accountEditForm(root, ctx, a, departments = []) {
         method: 'PATCH',
         body: JSON.stringify({
           display_name, quota_bytes: Math.round(gb * 1024 ** 3), aliases,
-          daily_send_limit, max_recipients, department,
+          daily_send_limit, max_recipients, department, role,
         }),
       });
       close();
@@ -2135,6 +2143,263 @@ function webhookDrawer(root, ctx, h, accounts, shared) {
       ctx.toast(editing ? 'Webhook 已更新' : 'Webhook 已创建', 'ok');
       close();
       renderWebhooks(root, ctx);
+    } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; }
+  });
+}
+
+
+/* ---------------- 租户（多租户 SaaS） ---------------- */
+const PLAN_LABEL = { starter: '入门版', business: '商业版', enterprise: '企业版' };
+const TENANT_STATUS = { active: ['正常', 'ok'], suspended: ['已停用', 'bad'] };
+
+function quotaText(used, max) {
+  return max > 0 ? `${used} / ${max}` : `${used} / 不限`;
+}
+
+export async function renderTenants(root, ctx) {
+  let data;
+  try {
+    data = await ctx.api('/tenants');
+  } catch (e) {
+    root.innerHTML = empty('无法读取租户列表', e.message);
+    return;
+  }
+  const rows = data.items.map((t) => {
+    const st = TENANT_STATUS[t.status] || [t.status, 'wait'];
+    const u = t.usage || {};
+    const storageUsed = fmtSize(u.storage_bytes || 0);
+    const storageMax = t.max_storage_bytes > 0 ? fmtSize(t.max_storage_bytes) : '不限';
+    return `
+    <tr>
+      <td><b>${esc(t.name)}</b><div class="meta-line"><code>${esc(t.id)}</code>${t.slug && t.slug !== t.id ? ` · ${esc(t.slug)}` : ''}</div></td>
+      <td><span class="badge info">${esc(PLAN_LABEL[t.plan] || t.plan)}</span> <span class="badge ${st[1]}">${esc(st[0])}</span></td>
+      <td>${quotaText(u.domains || 0, t.max_domains)}</td>
+      <td>${quotaText((u.accounts || 0) + (u.shared_mailboxes || 0), t.max_accounts)}${t.admin_count ? `<div class="meta-line">管理员 ${t.admin_count} 人</div>` : ''}</td>
+      <td>${esc(storageUsed)} / ${esc(storageMax)}</td>
+      <td class="muted">${esc(t.owner_email || '—')}<div class="meta-line">${fmtTime(t.created_at)}</div></td>
+      <td class="ops">
+        <button class="btn tiny" data-edit-t="${esc(t.id)}">编辑</button>
+        <button class="btn tiny" data-toggle-t="${esc(t.id)}" data-status="${esc(t.status)}">${t.status === 'active' ? '停用' : '启用'}</button>
+        ${t.id === 'default' ? '' : `<button class="btn tiny danger" data-del-t="${esc(t.id)}">${ICONS.trash}</button>`}
+      </td>
+    </tr>`;
+  }).join('');
+  root.innerHTML = `
+    <section class="page-head">
+      <div><h2>租户</h2><p class="sub">共 ${data.count} 个租户 · 多租户 SaaS 隔离与套餐配额，数据快照存于 PostgreSQL</p></div>
+      <div class="head-ops"><button class="btn primary" id="t-new">${ICONS.plus}<span>开通租户</span></button></div>
+    </section>
+    <div class="cards">
+      <div class="card"><div class="k">租户总数</div><div class="v">${data.count}</div><div class="t">含默认组织 default</div></div>
+      <div class="card"><div class="k">正常租户</div><div class="v">${data.items.filter((x) => x.status === 'active').length}</div><div class="t">停用后无法登录与新增资源</div></div>
+      <div class="card"><div class="k">套餐分布</div><div class="v small">${['starter', 'business', 'enterprise'].map((p) => `${PLAN_LABEL[p]} ${data.items.filter((x) => x.plan === p).length}`).join(' · ')}</div><div class="t">配额可在编辑中单独覆盖</div></div>
+    </div>
+    ${data.count === 0 ? empty('还没有租户', '点击「开通租户」创建第一个客户组织')
+      : `<div class="table-wrap"><table class="grid">
+        <thead><tr><th>租户</th><th>套餐 / 状态</th><th>域名配额</th><th>账号配额</th><th>存储配额</th><th>负责人 / 创建时间</th><th>操作</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`}
+    <section class="hint-block">
+      <h3>租户隔离说明</h3>
+      <ol>
+        <li>平台管理员可管理全部租户；租户管理员只能管理本租户域名、账号、共享邮箱、模板签名与 Webhook。</li>
+        <li>部门动态组、目录同步、邮件列表、投递队列与外发中继属于平台级能力，仅平台管理员可操作。</li>
+        <li>停用租户会立即撤销该租户全部账号会话，并阻止其继续登录或新建资源；历史邮件不丢失。</li>
+      </ol>
+    </section>
+    <div id="drawer"></div>`;
+
+  root.querySelector('#t-new')?.addEventListener('click', () => tenantForm(root, ctx));
+  root.querySelectorAll('[data-edit-t]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const t = data.items.find((x) => x.id === b.dataset.editT);
+      if (t) tenantEditForm(root, ctx, t);
+    });
+  });
+  root.querySelectorAll('[data-toggle-t]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const id = b.dataset.toggleT;
+      const next = b.dataset.status === 'active' ? 'suspended' : 'active';
+      if (next === 'suspended' && !confirm(`停用租户 ${id}？该租户所有账号将被立即登出且无法再登录。`)) return;
+      try {
+        await ctx.api(`/tenants/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ status: next }) });
+        ctx.toast(next === 'active' ? '租户已启用' : '租户已停用', 'ok');
+        renderTenants(root, ctx);
+      } catch (e) { ctx.toast(e.message, 'bad'); }
+    });
+  });
+  root.querySelectorAll('[data-del-t]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const id = b.dataset.delT;
+      if (!confirm(`删除租户 ${id}？仅当该租户下没有域名、账号、共享邮箱、模板或 Webhook 时允许删除。`)) return;
+      try {
+        await ctx.api(`/tenants/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        ctx.toast('租户已删除', 'ok');
+        renderTenants(root, ctx);
+      } catch (e) { ctx.toast(e.message, 'bad'); }
+    });
+  });
+}
+
+function tenantForm(root, ctx) {
+  const box = root.querySelector('#drawer');
+  if (!box) return;
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer wide" id="tnf">
+      <h3>开通租户</h3>
+      <div class="form-grid">
+        <label class="field"><span>租户名称</span>
+          <input id="tn-name" placeholder="例如：深圳某某科技有限公司" maxlength="80" required>
+        </label>
+        <label class="field"><span>租户标识（slug）</span>
+          <input id="tn-slug" placeholder="例如：acme" pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]" required>
+          <em>3–32 位小写字母、数字或连字符，创建后不可修改</em>
+        </label>
+      </div>
+      <div class="form-grid">
+        <label class="field"><span>套餐</span>
+          <select id="tn-plan">
+            <option value="starter" selected>入门版（1 域名 / 5 账号 / 10 GB）</option>
+            <option value="business">商业版（5 域名 / 50 账号 / 100 GB）</option>
+            <option value="enterprise">企业版（不限）</option>
+          </select>
+        </label>
+        <label class="field"><span>负责人邮箱</span>
+          <input id="tn-owner" type="email" placeholder="admin@customer.com">
+        </label>
+      </div>
+      <div class="hint-block" style="margin:8px 0 12px"><h3 style="margin:0 0 4px;font-size:13px">可选：同时登记主域名并创建租户管理员</h3>
+        <p class="sub" style="margin:0">填写域名、管理员邮箱与初始密码后，开通时自动登记域名并创建该租户的管理员账号（可勾选跳过引擎推送，仅建登记记录）。</p></div>
+      <div class="form-grid">
+        <label class="field"><span>主域名</span>
+          <input id="tn-domain" placeholder="例如：customer.com" autocomplete="off">
+        </label>
+        <label class="field"><span>DKIM 选择器</span>
+          <input id="tn-dkim" placeholder="im" autocomplete="off">
+        </label>
+      </div>
+      <div class="form-grid">
+        <label class="field"><span>管理员邮箱（需属于主域名）</span>
+          <input id="tn-admin" type="email" placeholder="admin@customer.com" autocomplete="off">
+        </label>
+        <label class="field"><span>管理员显示名</span>
+          <input id="tn-admin-name" placeholder="租户管理员" maxlength="64">
+        </label>
+      </div>
+      <label class="field"><span>管理员初始密码</span>
+        <input id="tn-admin-pwd" type="password" placeholder="至少 10 位，包含大小写字母、数字或符号中的三类" autocomplete="new-password">
+        <em>创建后请通过安全渠道交给客户并提醒尽快修改</em>
+      </label>
+      <label class="field" style="flex-direction:row;align-items:center;gap:8px"><input id="tn-skip" type="checkbox" style="width:auto">
+        <span>跳过引擎推送（仅写入控制面登记簿，稍后可在域名/账号页重试同步）</span></label>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="tn-cancel">取消</button>
+        <button type="submit" class="btn primary">开通</button>
+      </div>
+    </form>`;
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#tn-cancel').addEventListener('click', close);
+  box.querySelector('#tnf').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const payload = {
+      name: box.querySelector('#tn-name').value.trim(),
+      slug: box.querySelector('#tn-slug').value.trim(),
+      plan: box.querySelector('#tn-plan').value,
+      owner_email: box.querySelector('#tn-owner').value.trim(),
+      primary_domain: box.querySelector('#tn-domain').value.trim(),
+      dkim_selector: box.querySelector('#tn-dkim').value.trim(),
+      admin_email: box.querySelector('#tn-admin').value.trim(),
+      admin_display_name: box.querySelector('#tn-admin-name').value.trim(),
+      admin_password: box.querySelector('#tn-admin-pwd').value,
+      skip_engine: box.querySelector('#tn-skip').checked,
+    };
+    if (payload.admin_email && !payload.admin_password) { ctx.toast('请填写管理员初始密码', 'warn'); return; }
+    if (payload.primary_domain && !payload.admin_email) { ctx.toast('登记主域名时请同时填写管理员邮箱', 'warn'); return; }
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      await ctx.api('/tenants', { method: 'POST', body: JSON.stringify(payload) });
+      close();
+      ctx.toast('租户已开通', 'ok');
+      renderTenants(root, ctx);
+    } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; }
+  });
+}
+
+function tenantEditForm(root, ctx, t) {
+  const box = root.querySelector('#drawer');
+  if (!box || !t) return;
+  const gb = t.max_storage_bytes > 0 ? Math.round(t.max_storage_bytes / 1024 ** 3) : 0;
+  box.innerHTML = `<div class="drawer-mask"></div>
+    <form class="drawer" id="tef">
+      <h3>编辑租户 · ${esc(t.name)}</h3>
+      <label class="field"><span>租户名称</span>
+        <input id="te-name" value="${esc(t.name)}" maxlength="80">
+      </label>
+      <div class="form-grid">
+        <label class="field"><span>状态</span>
+          <select id="te-status">
+            <option value="active" ${t.status === 'active' ? 'selected' : ''}>正常</option>
+            <option value="suspended" ${t.status === 'suspended' ? 'selected' : ''}>已停用（立即登出全部账号）</option>
+          </select>
+        </label>
+        <label class="field"><span>套餐</span>
+          <select id="te-plan">
+            <option value="starter" ${t.plan === 'starter' ? 'selected' : ''}>入门版</option>
+            <option value="business" ${t.plan === 'business' ? 'selected' : ''}>商业版</option>
+            <option value="enterprise" ${t.plan === 'enterprise' ? 'selected' : ''}>企业版</option>
+          </select>
+          <em>切换套餐会按套餐默认值重置下方配额</em>
+        </label>
+      </div>
+      <div class="form-grid">
+        <label class="field"><span>域名上限（0 不限）</span>
+          <input id="te-domains" type="number" min="0" value="${t.max_domains}">
+        </label>
+        <label class="field"><span>账号上限（0 不限）</span>
+          <input id="te-accounts" type="number" min="0" value="${t.max_accounts}">
+        </label>
+      </div>
+      <label class="field"><span>总存储上限（GB，0 不限）</span>
+        <input id="te-storage" type="number" min="0" value="${gb}">
+      </label>
+      <label class="field"><span>负责人邮箱</span>
+        <input id="te-owner" type="email" value="${esc(t.owner_email || '')}">
+      </label>
+      <div class="drawer-ops">
+        <button type="button" class="btn ghost" id="te-cancel">取消</button>
+        <button type="submit" class="btn primary">保存</button>
+      </div>
+    </form>`;
+  const presets = { starter: [1, 5, 10], business: [5, 50, 100], enterprise: [0, 0, 0] };
+  const planSel = box.querySelector('#te-plan');
+  planSel.addEventListener('change', () => {
+    const p = presets[planSel.value] || presets.starter;
+    box.querySelector('#te-domains').value = p[0];
+    box.querySelector('#te-accounts').value = p[1];
+    box.querySelector('#te-storage').value = p[2];
+  });
+  const close = () => { box.innerHTML = ''; };
+  box.querySelector('.drawer-mask').addEventListener('click', close);
+  box.querySelector('#te-cancel').addEventListener('click', close);
+  box.querySelector('#tef').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const payload = {
+      name: box.querySelector('#te-name').value.trim(),
+      status: box.querySelector('#te-status').value,
+      plan: planSel.value,
+      max_domains: Number(box.querySelector('#te-domains').value || 0),
+      max_accounts: Number(box.querySelector('#te-accounts').value || 0),
+      max_storage_bytes: Math.round(Number(box.querySelector('#te-storage').value || 0) * 1024 ** 3),
+      owner_email: box.querySelector('#te-owner').value.trim(),
+    };
+    const btn = ev.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      await ctx.api(`/tenants/${encodeURIComponent(t.id)}`, { method: 'PATCH', body: JSON.stringify(payload) });
+      close();
+      ctx.toast('租户设置已保存', 'ok');
+      renderTenants(root, ctx);
     } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; }
   });
 }

@@ -22,6 +22,7 @@ type accountCreateReq struct {
 	Password    string `json:"password"`
 	QuotaBytes  int64  `json:"quota_bytes"`
 	Department  string `json:"department"`
+	Role        string `json:"role"`
 	SkipEngine  bool   `json:"skip_engine"`
 }
 
@@ -33,6 +34,7 @@ type accountPatchReq struct {
 	DailySendLimit *int      `json:"daily_send_limit"`
 	MaxRecipients  *int      `json:"max_recipients"`
 	Department     *string   `json:"department"`
+	Role           *string   `json:"role"`
 }
 
 // handleAccountList 返回账号列表，可按 domain 查询参数过滤。
@@ -44,7 +46,14 @@ func (s *Server) handleAccountList(w http.ResponseWriter, r *http.Request, actor
 			return
 		}
 	}
-	items := s.registry.ListAccounts(domain)
+	sc := s.adminScope(actor)
+	all := s.registry.ListAccounts(domain)
+	items := make([]store.Account, 0, len(all))
+	for _, a := range all {
+		if sc.Super || s.registry.TenantOfDomain(a.Domain) == sc.TenantID {
+			items = append(items, a)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 }
 
@@ -84,6 +93,28 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 		apiError(w, store.ErrExists)
 		return
 	}
+	at := strings.LastIndex(addr, "@")
+	dom, ok := s.registry.GetDomain(addr[at+1:])
+	if !ok {
+		apiError(w, store.ErrDomainMissing)
+		return
+	}
+	if !s.canManageDomain(actor, dom.Name) {
+		s.denyTenant(w)
+		return
+	}
+	tid := s.registry.TenantOfDomain(dom.Name)
+	if !s.checkTenantAccountQuota(w, tid, quota) {
+		return
+	}
+	role := strings.ToLower(strings.TrimSpace(in.Role))
+	if role != "" && role != "admin" && role != "user" {
+		apiError(w, &validate.FieldError{Field: "role", Message: "角色仅支持 admin 或 user"})
+		return
+	}
+	if role == "user" {
+		role = ""
+	}
 	department := ""
 	if strings.TrimSpace(in.Department) != "" {
 		d, ok := s.registry.GetDepartment(in.Department)
@@ -98,6 +129,7 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 		Address:     addr,
 		DisplayName: name,
 		QuotaBytes:  quota,
+		Role:        role,
 		Department:  department,
 		State:       store.StatePending,
 	})
@@ -117,7 +149,7 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 
 	if err := s.admin.CreateAccount(r.Context(), addr, name, in.Password, quota); err != nil {
 		item, _ = s.registry.UpsertAccount(store.Account{
-			Address: addr, DisplayName: name, QuotaBytes: quota, Department: department,
+			Address: addr, DisplayName: name, QuotaBytes: quota, Role: role, Department: department,
 			State: store.StateFailed, LastError: describe(err),
 		})
 		s.registry.AppendAudit(store.Audit{
@@ -129,7 +161,7 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request, act
 	}
 
 	item, _ = s.registry.UpsertAccount(store.Account{
-		Address: addr, DisplayName: name, QuotaBytes: quota, Department: department,
+		Address: addr, DisplayName: name, QuotaBytes: quota, Role: role, Department: department,
 		State: store.StateSynced, LastError: "",
 	})
 	s.registry.AppendAudit(store.Audit{
@@ -149,6 +181,14 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 	cur, ok := s.registry.GetAccount(addr)
 	if !ok {
 		apiError(w, store.ErrNotFound)
+		return
+	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
+		return
+	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
 		return
 	}
 	var in accountPatchReq
@@ -174,6 +214,11 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 		if err := validate.QuotaBytes(*in.QuotaBytes); err != nil {
 			apiError(w, err)
 			return
+		}
+		if *in.QuotaBytes > cur.QuotaBytes {
+			if !s.checkTenantStorageQuota(w, s.registry.TenantOfActor(addr), *in.QuotaBytes-cur.QuotaBytes) {
+				return
+			}
 		}
 		cur.QuotaBytes = *in.QuotaBytes
 		patch["quotas"] = map[string]any{"maxDiskQuota": *in.QuotaBytes}
@@ -245,6 +290,27 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 		}
 		changed = true
 	}
+	roleChanged := false
+	newRole := cur.Role
+	if in.Role != nil {
+		r := strings.ToLower(strings.TrimSpace(*in.Role))
+		if r != "" && r != "admin" && r != "user" {
+			apiError(w, &validate.FieldError{Field: "role", Message: "角色仅支持 admin 或 user"})
+			return
+		}
+		if r == "user" {
+			r = ""
+		}
+		if r != cur.Role {
+			if cur.Role == "admin" && r != "admin" && s.registry.CountTenantAdmins(s.registry.TenantOfActor(addr)) <= 1 {
+				writeErr(w, http.StatusBadRequest, "LAST_TENANT_ADMIN", "租户至少需要保留一名管理员")
+				return
+			}
+			newRole = r
+			roleChanged = true
+			changed = true
+		}
+	}
 	if !changed {
 		writeJSON(w, http.StatusOK, cur)
 		return
@@ -288,6 +354,12 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 	if err != nil {
 		apiError(w, err)
 		return
+	}
+	if roleChanged {
+		if out, err = s.registry.SetAccountRole(addr, newRole); err != nil {
+			apiError(w, err)
+			return
+		}
 	}
 	s.registry.AppendAudit(store.Audit{
 		Actor: actor, Action: "account.update", Target: addr, Result: "synced",
@@ -358,6 +430,10 @@ func (s *Server) handleAccountOffboard(w http.ResponseWriter, r *http.Request, a
 		apiError(w, store.ErrNotFound)
 		return
 	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
+		return
+	}
 	if cur.ForwardTo != "" {
 		writeErr(w, http.StatusConflict, "ALREADY_OFFBOARDED", "该账号已设置转发交接，请先恢复")
 		return
@@ -377,6 +453,10 @@ func (s *Server) handleAccountOffboard(w http.ResponseWriter, r *http.Request, a
 	}
 	if successor == addr {
 		apiError(w, &validate.FieldError{Field: "successor", Message: "接手人不能是账号本人"})
+		return
+	}
+	if s.registry.TenantOfActor(successor) != s.registry.TenantOfActor(addr) {
+		apiError(w, &validate.FieldError{Field: "successor", Message: "接手人必须属于同一租户"})
 		return
 	}
 	next, ok := s.registry.GetAccount(successor)
@@ -453,6 +533,10 @@ func (s *Server) handleAccountRestore(w http.ResponseWriter, r *http.Request, ac
 		apiError(w, store.ErrNotFound)
 		return
 	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
+		return
+	}
 	if err := s.admin.DeleteForwardRules(r.Context(), addr); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
 		s.accountPatchFailed(w, actor, addr, err)
 		return
@@ -494,6 +578,10 @@ func (s *Server) handleAccountPasswordReset(w http.ResponseWriter, r *http.Reque
 	}
 	if _, ok := s.registry.GetAccount(addr); !ok {
 		apiError(w, store.ErrNotFound)
+		return
+	}
+	if !s.canManageAddress(actor, addr) {
+		s.denyTenant(w)
 		return
 	}
 	var in accountPasswordReq

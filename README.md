@@ -66,7 +66,7 @@ M2 的 Webmail 能力：
 体验优化（v0.8.1）：
 
 - **域名管理 DNS 记录抽屉重构**：由拥挤的三列表格改为卡片列表，完整展示记录值与说明，长 DKIM/TXT 值不再逐字符换行；每条记录的主机记录、记录值均支持一键复制，并提供「复制全部记录」
-- **登记簿持久化**：域名、账号与操作留痕通过 `IM_STATE_FILE` 原子写入磁盘（生产为 `/var/lib/immutera-mail/registry.json`），控制面重启不再丢失域名/账号登记；引擎已存在同名域名时重新登记按幂等处理
+- **登记簿持久化**：域名、账号与操作留痕通过 `IM_STATE_FILE` 原子写入磁盘（生产为 `/var/lib/immutera-mail/registry.json`；第 9 期起配置 `IM_DB_URL` 后以 PostgreSQL JSONB 快照为主存储并自动从该文件导入），控制面重启不再丢失域名/账号登记；引擎已存在同名域名时重新登记按幂等处理
 
 第 4 期能力（v0.9.0）：
 
@@ -114,6 +114,16 @@ M2 的 Webmail 能力：
 - **移动端 Webmail 单栏体验**（≤760px）：底部导航（邮件/通讯录/日历/更多）、「更多」底部面板（全部功能入口、主题切换、App 与通知、退出）、文件夹抽屉、列表 → 阅读 → 返回的单栏切换、写信全屏适配安全区；桌面端布局保持不变
 - **新增接口**：`GET /api/v1/push/config`、`POST /api/v1/push/subscribe`、`POST /api/v1/push/unsubscribe`、`POST /api/v1/push/test`（均需登录）
 - **部署注意**：网关环境变量可选 `IM_VAPID_PUBLIC_KEY`、`IM_VAPID_PRIVATE_KEY`、`IM_VAPID_SUBJECT`（默认 `mailto:noreply@ysdv.cn`）、`IM_VAPID_KEY_FILE`、`IM_PUSH_POLL_SECONDS`（默认 8）；`IM_PUSH_ALLOW_INSECURE` 仅用于本机 `http://127.0.0.1` 冒烟测试，生产保持关闭。网关运行用户需可写状态目录以生成 VAPID 密钥文件；对外必须使用 HTTPS（Web Push 与 Service Worker 的硬性要求）。`sw.js` 由网关设置 `Cache-Control: no-cache` 与 `Service-Worker-Allowed: /`，`.webmanifest` 返回 `application/manifest+json`
+
+第 9 期能力（v1.4.0）：
+
+- **登记簿迁移 PostgreSQL**：新增 `IM_DB_URL`（PostgreSQL 连接串）。配置后网关把域名、账号、共享邮箱、模板、Webhook、租户、签名档与操作留痕整体以 JSONB 单行快照存入 `immutera_mail_registry` 表（`id=1`，含 revision 与 updated_at），每次变更 UPSERT 持久化；首次启用且数据库无快照时自动从 `IM_STATE_FILE` 导入现有 `registry.json`，数据库不可用时回退文件存储。未配置 `IM_DB_URL` 时保持原有 JSON 文件模式兼容
+- **多租户模型**：新增租户实体（ID/slug/名称/状态/套餐/负责人/配额），历史数据自动归入默认租户 `default`（企业版、不限额）；域名归属租户，账号新增 `role`（`admin` 为租户管理员）；共享邮箱、模板、Webhook、审计均带租户归属，签名档由全局改为按租户独立配置（旧签名自动迁移到 `default`）
+- **租户隔离与权限边界**：平台管理员（`IM_ENGINE_USER`）管理全部租户；租户管理员只能管理本租户域名、账号、共享邮箱、模板签名、Webhook、概览与审计，跨租户资源操作返回 403 `TENANT_FORBIDDEN`；部门动态组、目录同步/SCIM、邮件列表、投递队列与外发中继为平台级能力，仅平台管理员可用；共享邮箱成员与离职接手人必须属于同一租户
+- **套餐配额与租户生命周期**：`starter` 1 域名 / 5 账号 / 10 GiB、`business` 5 / 50 / 100 GiB、`enterprise` 不限（0 表示不限）；创建域名、账号和共享邮箱时校验租户状态与数量/存储配额，超限返回 409 `TENANT_QUOTA`；停用租户（`suspended`）立即撤销该租户全部账号会话并阻止登录与新建资源（403 `TENANT_SUSPENDED`），历史邮件不丢失；仍有资源时禁止删除租户（409 `TENANT_IN_USE`）
+- **租户管理台**：管理台新增「租户」视图（仅平台管理员可见），支持租户列表与用量展示、开通向导（可同时登记主域名并创建租户管理员账号，支持跳过引擎推送）、编辑名称/套餐/配额/负责人、停用/启用与删除；账号编辑弹窗新增「租户角色」选择并可设/取消租户管理员（至少保留一名管理员）；登录与会话接口返回 `is_super_admin`、`is_tenant_admin`、`tenant_id`、`tenant_name`，界面显示所属租户与身份
+- **新增接口**：`GET|POST /api/v1/tenants`、`GET|PATCH|DELETE /api/v1/tenants/{id}`（均需平台管理员）；`PATCH /api/v1/accounts/{address}` 与 `POST /api/v1/accounts` 支持 `role`；`GET /api/v1/overview` 增加 `tenant_id`/`is_super` 字段
+- **部署注意**：新增环境变量 `IM_DB_URL`（可选，如 `postgres://immutera_mail:***@127.0.0.1:5432/immutera_mail?sslmode=disable`，建议放在权限 0640 的网关环境文件中）；升级前备份 `/var/lib/immutera-mail/registry.json` 与 PostgreSQL；首次启动自动建表并导入现有登记簿
 
 ## 3. 快速开始
 
@@ -164,7 +174,10 @@ internal/jmap/        引擎会话探测、管理侧与用户侧 JMAP 客户端
 internal/vault/       会话凭据内存保管箱（不落盘、不写日志）
 internal/cloudstore/  第 7 期：超大附件私有存储（本地云盘 / S3-MinIO SigV4）
 internal/httpapi/push.go  第 8 期：VAPID / Web Push 加密推送与新邮件轮询
-web/                  白标前端（无构建步骤，原生 ESM；第 8 期含 PWA manifest / Service Worker / 图标）
+internal/store/pg.go  第 9 期：PostgreSQL JSONB 快照持久化（pgx/v5）
+internal/store/tenants.go 第 9 期：多租户存储、用量统计与分租户签名档
+internal/httpapi/tenants.go 第 9 期：租户作用域、套餐配额与租户 CRUD API
+web/                  白标前端（无构建步骤，原生 ESM；含 PWA manifest / Service Worker / 图标与租户管理台）
 docs/BRAND.md         品牌规范：命名、色板、字体、文案语气
 docs/ARCHITECTURE.md  组件、端口、数据流、故障域
 docs/MIGRATION.md     历史邮件与账号迁移指南

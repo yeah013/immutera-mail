@@ -14,12 +14,20 @@ import (
 
 // handleOverview 汇总登记规模与引擎状态，供首屏卡片展示。
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, actor string) {
-	domains, accounts, pending := s.registry.Stats()
+	sc := s.adminScope(actor)
+	var domains, accounts, pending int
+	if sc.Super {
+		domains, accounts, pending = s.registry.Stats()
+	} else {
+		domains, accounts, pending = s.registry.StatsForTenant(sc.TenantID)
+	}
 	reachable, latency := s.engine.Reachable(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domains":      domains,
 		"accounts":     accounts,
 		"pending_sync": pending,
+		"tenant_id":    sc.TenantID,
+		"is_super":     sc.Super,
 		"engine": map[string]any{
 			"configured": s.cfg.EngineURL != "",
 			"reachable":  reachable,
@@ -38,7 +46,13 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request, actor strin
 			limit = n
 		}
 	}
-	items := s.registry.ListAudit(limit)
+	sc := s.adminScope(actor)
+	var items []store.Audit
+	if sc.Super {
+		items = s.registry.ListAudit(limit)
+	} else {
+		items = s.registry.ListAuditForTenant(sc.TenantID, limit)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 }
 
@@ -57,8 +71,13 @@ func (s *Server) handleResync(w http.ResponseWriter, r *http.Request, actor stri
 	repaired, failed := 0, 0
 	failures := make([]map[string]string, 0, 8)
 
+	sc := s.adminScope(actor)
+	domainList := s.registry.ListDomains()
+	if !sc.Super {
+		domainList = s.registry.ListDomainsByTenant(sc.TenantID)
+	}
 	var wg sync.WaitGroup
-	for _, d := range s.registry.ListDomains() {
+	for _, d := range domainList {
 		if d.State == store.StateSynced {
 			continue
 		}
@@ -103,7 +122,11 @@ func (s *Server) handleResync(w http.ResponseWriter, r *http.Request, actor stri
 	wg.Wait()
 
 	// 账号依赖域名先落地，故域名重试结束后再处理账号
-	for _, a := range s.registry.ListAccounts("") {
+	accountList := s.registry.ListAccounts("")
+	if !sc.Super {
+		accountList = s.registry.ListAccountsByTenant(sc.TenantID)
+	}
+	for _, a := range accountList {
 		if a.State == store.StateSynced {
 			continue
 		}
@@ -136,10 +159,12 @@ func (s *Server) handleResync(w http.ResponseWriter, r *http.Request, actor stri
 		_, _ = s.registry.UpsertAccount(cur)
 	}
 
-	// 账号状态修复后再刷新部门动态组，确保新同步的账号及时进组。
-	for _, d := range s.registry.ListDepartments() {
-		if d.GroupAddress != "" {
-			s.syncDepartmentBestEffort(ctx, d.Name)
+	// 账号状态修复后再刷新部门动态组，确保新同步的账号及时进组（仅平台管理员）。
+	if sc.Super {
+		for _, d := range s.registry.ListDepartments() {
+			if d.GroupAddress != "" {
+				s.syncDepartmentBestEffort(ctx, d.Name)
+			}
 		}
 	}
 

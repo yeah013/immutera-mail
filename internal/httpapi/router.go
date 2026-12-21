@@ -96,7 +96,7 @@ func New(cfg config.Config, webDir string) *Server {
 		cfg:      cfg,
 		engine:   jmap.New(cfg.EngineURL),
 		admin:    jmap.NewAdmin(cfg.EngineURL, cfg.EngineAccount, cfg.EngineUser, cfg.EnginePass),
-		registry: store.New(500, cfg.StateFile),
+		registry: store.NewWithDB(500, cfg.StateFile, cfg.DBURL),
 		creds:    creds,
 		limiter:  limiter,
 		revoked:  revoked,
@@ -140,10 +140,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/accounts/{address}/password", s.authedAdmin(s.handleAccountPasswordReset))
 
 	// 邮件列表：对接引擎 x:MailingList 对象，分发类地址（all@、dev@ 等）
-	mux.Handle("GET /api/v1/mailing-lists", s.authedAdmin(s.handleMailingListList))
-	mux.Handle("POST /api/v1/mailing-lists", s.authedAdmin(s.handleMailingListCreate))
-	mux.Handle("PUT /api/v1/mailing-lists/{id}", s.authedAdmin(s.handleMailingListUpdate))
-	mux.Handle("DELETE /api/v1/mailing-lists/{id}", s.authedAdmin(s.handleMailingListDelete))
+	mux.Handle("GET /api/v1/mailing-lists", s.authedSuperAdmin(s.handleMailingListList))
+	mux.Handle("POST /api/v1/mailing-lists", s.authedSuperAdmin(s.handleMailingListCreate))
+	mux.Handle("PUT /api/v1/mailing-lists/{id}", s.authedSuperAdmin(s.handleMailingListUpdate))
+	mux.Handle("DELETE /api/v1/mailing-lists/{id}", s.authedSuperAdmin(s.handleMailingListDelete))
 	// 共享邮箱：独立引擎账号 + 成员角色矩阵（readonly / reply / send），发送留痕可查
 	mux.Handle("GET /api/v1/shared-mailboxes", s.authedAdmin(s.handleSharedMailboxList))
 	mux.Handle("POST /api/v1/shared-mailboxes", s.authedAdmin(s.handleSharedMailboxCreate))
@@ -155,18 +155,18 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/shared-mailboxes/{address}/client-password/rotate", s.authedAdmin(s.handleSharedMailboxRotatePassword))
 
 	// 部门与动态邮件组：账号归属部门，活跃成员自动同步到引擎 MailingList
-	mux.Handle("GET /api/v1/departments", s.authedAdmin(s.handleDepartmentList))
-	mux.Handle("POST /api/v1/departments", s.authedAdmin(s.handleDepartmentCreate))
-	mux.Handle("POST /api/v1/departments/sync", s.authedAdmin(s.handleDepartmentSyncAll))
-	mux.Handle("PATCH /api/v1/departments/{name}", s.authedAdmin(s.handleDepartmentPatch))
-	mux.Handle("DELETE /api/v1/departments/{name}", s.authedAdmin(s.handleDepartmentDelete))
+	mux.Handle("GET /api/v1/departments", s.authedSuperAdmin(s.handleDepartmentList))
+	mux.Handle("POST /api/v1/departments", s.authedSuperAdmin(s.handleDepartmentCreate))
+	mux.Handle("POST /api/v1/departments/sync", s.authedSuperAdmin(s.handleDepartmentSyncAll))
+	mux.Handle("PATCH /api/v1/departments/{name}", s.authedSuperAdmin(s.handleDepartmentPatch))
+	mux.Handle("DELETE /api/v1/departments/{name}", s.authedSuperAdmin(s.handleDepartmentDelete))
 
 	// 企业目录同步：CSV 批量导入 + SCIM 2.0 配置与入站端点
-	mux.Handle("POST /api/v1/directory/import", s.authedAdmin(s.handleDirectoryImport))
-	mux.Handle("GET /api/v1/directory/scim", s.authedAdmin(s.handleDirectorySCIMConfig))
-	mux.Handle("PATCH /api/v1/directory/scim", s.authedAdmin(s.handleDirectorySCIMPatch))
-	mux.Handle("POST /api/v1/directory/scim/token", s.authedAdmin(s.handleDirectorySCIMTokenCreate))
-	mux.Handle("DELETE /api/v1/directory/scim/token", s.authedAdmin(s.handleDirectorySCIMRevoke))
+	mux.Handle("POST /api/v1/directory/import", s.authedSuperAdmin(s.handleDirectoryImport))
+	mux.Handle("GET /api/v1/directory/scim", s.authedSuperAdmin(s.handleDirectorySCIMConfig))
+	mux.Handle("PATCH /api/v1/directory/scim", s.authedSuperAdmin(s.handleDirectorySCIMPatch))
+	mux.Handle("POST /api/v1/directory/scim/token", s.authedSuperAdmin(s.handleDirectorySCIMTokenCreate))
+	mux.Handle("DELETE /api/v1/directory/scim/token", s.authedSuperAdmin(s.handleDirectorySCIMRevoke))
 	mux.HandleFunc("GET /scim/v2/ServiceProviderConfig", s.scimAuth(s.handleSCIMServiceProviderConfig))
 	mux.HandleFunc("GET /scim/v2/ResourceTypes", s.scimAuth(s.handleSCIMResourceTypes))
 	mux.HandleFunc("GET /scim/v2/Schemas", s.scimAuth(s.handleSCIMSchemas))
@@ -186,18 +186,23 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/overview", s.authedAdmin(s.handleOverview))
 	mux.Handle("GET /api/v1/audit", s.authedAdmin(s.handleAudit))
 	mux.Handle("POST /api/v1/sync", s.authedAdmin(s.handleResync))
+	mux.Handle("GET /api/v1/tenants", s.authedSuperAdmin(s.handleTenantList))
+	mux.Handle("POST /api/v1/tenants", s.authedSuperAdmin(s.handleTenantCreate))
+	mux.Handle("GET /api/v1/tenants/{id}", s.authedSuperAdmin(s.handleTenantGet))
+	mux.Handle("PATCH /api/v1/tenants/{id}", s.authedSuperAdmin(s.handleTenantPatch))
+	mux.Handle("DELETE /api/v1/tenants/{id}", s.authedSuperAdmin(s.handleTenantDelete))
 
 	// 队列投递管理：查看引擎发送队列、重试/取消、暂停/恢复 MTA 投递
-	mux.Handle("GET /api/v1/queue", s.authedAdmin(s.handleQueueList))
-	mux.Handle("POST /api/v1/queue/pause", s.authedAdmin(s.handleQueuePause))
-	mux.Handle("POST /api/v1/queue/resume", s.authedAdmin(s.handleQueueResume))
-	mux.Handle("POST /api/v1/queue/{id}/retry", s.authedAdmin(s.handleQueueRetry))
-	mux.Handle("DELETE /api/v1/queue/{id}", s.authedAdmin(s.handleQueueCancel))
+	mux.Handle("GET /api/v1/queue", s.authedSuperAdmin(s.handleQueueList))
+	mux.Handle("POST /api/v1/queue/pause", s.authedSuperAdmin(s.handleQueuePause))
+	mux.Handle("POST /api/v1/queue/resume", s.authedSuperAdmin(s.handleQueueResume))
+	mux.Handle("POST /api/v1/queue/{id}/retry", s.authedSuperAdmin(s.handleQueueRetry))
+	mux.Handle("DELETE /api/v1/queue/{id}", s.authedSuperAdmin(s.handleQueueCancel))
 
 	// 外发中继：读取/保存引擎 Relay 路由与默认外发策略，测试 SMTP 连接与认证
-	mux.Handle("GET /api/v1/relay", s.authedAdmin(s.handleRelayGet))
-	mux.Handle("PUT /api/v1/relay", s.authedAdmin(s.handleRelaySave))
-	mux.Handle("POST /api/v1/relay/test", s.authedAdmin(s.handleRelayTest))
+	mux.Handle("GET /api/v1/relay", s.authedSuperAdmin(s.handleRelayGet))
+	mux.Handle("PUT /api/v1/relay", s.authedSuperAdmin(s.handleRelaySave))
+	mux.Handle("POST /api/v1/relay/test", s.authedSuperAdmin(s.handleRelayTest))
 
 	// 邮件接口：以当前登录用户的凭据访问引擎，供三栏视图与写信使用
 	mux.Handle("GET /api/v1/mail/mailboxes", s.authed(s.handleMailMailboxes))
@@ -336,6 +341,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.limiter.Reset(keys...)
+	if !s.tenantActive(in.Address) {
+		writeErr(w, http.StatusForbidden, "TENANT_SUSPENDED", "所属组织已停用，请联系平台管理员")
+		return
+	}
 
 	// 登录成功：凭据暂存内存，供本次会话以用户身份调用引擎
 	s.creds.Put(in.Address, in.Password, 12*time.Hour)
@@ -349,12 +358,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Secure:   r.TLS != nil,
 		MaxAge:   int((12 * time.Hour).Seconds()),
 	})
-	writeJSON(w, http.StatusOK, map[string]any{
-		"address":  in.Address,
-		"state":    sess.State,
-		"apiUrl":   sess.APIURL,
-		"is_admin": s.isAdmin(in.Address),
-	})
+	out := s.sessionInfo(in.Address)
+	out["address"] = in.Address
+	out["state"] = sess.State
+	out["apiUrl"] = sess.APIURL
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -382,7 +390,14 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "SESSION_EXPIRED", "会话已过期")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"address": addr, "expiresAt": exp.Unix(), "is_admin": s.isAdmin(addr)})
+	if !s.tenantActive(addr) {
+		writeErr(w, http.StatusForbidden, "TENANT_SUSPENDED", "所属组织已停用，请联系平台管理员")
+		return
+	}
+	out := s.sessionInfo(addr)
+	out["address"] = addr
+	out["expiresAt"] = exp.Unix()
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ---------- 会话签名 ----------

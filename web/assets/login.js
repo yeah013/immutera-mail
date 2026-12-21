@@ -4,12 +4,12 @@
 import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
-  renderTemplates, renderWebhooks,
-} from './admin.js?v=1.3.0';
-import { renderMail, teardownMail } from './mail.js?v=1.3.0';
-import { renderContacts } from './contacts.js?v=1.3.0';
-import { renderCalendar } from './calendar.js?v=1.3.0';
-import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.3.0';
+  renderTemplates, renderWebhooks, renderTenants,
+} from './admin.js?v=1.4.0';
+import { renderMail, teardownMail } from './mail.js?v=1.4.0';
+import { renderContacts } from './contacts.js?v=1.4.0';
+import { renderCalendar } from './calendar.js?v=1.4.0';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.4.0';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -36,6 +36,7 @@ const ICON = {
   directory: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 12h7M4 17h7"/><path d="M17 9v9M14 15l3 3 3-3"/></svg>',
   template: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2.5"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
   webhook: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.8 15.8 7.2M8.2 13.2l7.6 3.6"/></svg>',
+  org: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="4" rx="1"/><rect x="3" y="17" width="6" height="4" rx="1"/><rect x="15" y="17" width="6" height="4" rx="1"/><path d="M12 7v4M6 17v-3h12v3"/></svg>',
   bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
 };
 
@@ -96,7 +97,7 @@ initPWA();
 (async function boot() {
   try {
     const s = await api('/session');
-    renderShell(s.address, s.is_admin);
+    renderShell(s.address, s.is_admin, s);
   } catch (err) {
     // 网络不可达（离线）或服务端暂时异常时显示离线外壳，而不是误导为“未登录”
     if (!err || !err.status || err.status >= 500) renderOffline(err);
@@ -214,7 +215,7 @@ function renderLogin() {
       });
       if (app.querySelector('#remember').checked) localStorage.setItem(LAST_ADDR, addr.value.trim());
       else localStorage.removeItem(LAST_ADDR);
-      renderShell(s.address, s.is_admin);
+      renderShell(s.address, s.is_admin, s);
     } catch (err) {
       submit.disabled = false;
       submit.classList.remove('loading');
@@ -247,40 +248,46 @@ const VIEWS = {
   domains: { label: '域名', icon: ICON.globe, title: '域名管理', admin: true, render: renderDomains },
   accounts: { label: '账号', icon: ICON.users, title: '账号管理', admin: true, render: renderAccounts },
   shared: { label: '共享邮箱', icon: ICON.shared, title: '共享邮箱', admin: true, render: renderSharedMailboxes },
-  departments: { label: '部门', icon: ICON.dept, title: '部门与动态邮件组', admin: true, render: renderDepartments },
-  directory: { label: '目录同步', icon: ICON.directory, title: '目录同步', admin: true, render: renderDirectory },
-  lists: { label: '邮件列表', icon: ICON.mailList, title: '邮件列表', admin: true, render: renderMailingLists },
-  queue: { label: '队列', icon: ICON.queue, title: '队列投递', admin: true, render: renderQueue },
-  relay: { label: '中继', icon: ICON.relay, title: '外发中继', admin: true, render: renderRelay },
+  departments: { label: '部门', icon: ICON.dept, title: '部门与动态邮件组', admin: true, superOnly: true, render: renderDepartments },
+  directory: { label: '目录同步', icon: ICON.directory, title: '目录同步', admin: true, superOnly: true, render: renderDirectory },
+  lists: { label: '邮件列表', icon: ICON.mailList, title: '邮件列表', admin: true, superOnly: true, render: renderMailingLists },
+  queue: { label: '队列', icon: ICON.queue, title: '队列投递', admin: true, superOnly: true, render: renderQueue },
+  relay: { label: '中继', icon: ICON.relay, title: '外发中继', admin: true, superOnly: true, render: renderRelay },
   templates: { label: '模板签名', icon: ICON.template, title: '模板与签名', admin: true, render: renderTemplates },
   webhooks: { label: 'Webhook', icon: ICON.webhook, title: 'Webhook 联动', admin: true, render: renderWebhooks },
+  tenants: { label: '租户', icon: ICON.org, title: '租户管理', admin: true, superOnly: true, render: renderTenants },
   audit: { label: '留痕', icon: ICON.list, title: '操作留痕', admin: true, render: renderAudit },
   settings: { label: '设置', icon: ICON.gear, title: '设置', admin: true, render: renderSettings },
 };
 
-let shellState = { address: '', view: 'mail', isAdmin: false };
+let shellState = { address: '', view: 'mail', isAdmin: false, isSuper: false, tenantId: '', tenantName: '', isTenantAdmin: false };
 
 function currentView() {
   const raw = (location.hash || '').replace(/^#\/?/, '').trim();
-  return VIEWS[raw] && (!VIEWS[raw].admin || shellState.isAdmin) ? raw : 'mail';
+  const v = VIEWS[raw];
+  return v && (!v.admin || shellState.isAdmin) && (!v.superOnly || shellState.isSuper) ? raw : 'mail';
 }
 
 const MOBILE_PRIMARY = ['mail', 'contacts', 'calendar'];
 
 async function doLogout() {
-  const ctx = { api, toast };
+  const ctx = { api, toast, session: { address: shellState.address, isAdmin: shellState.isAdmin, isSuper: shellState.isSuper, isTenantAdmin: shellState.isTenantAdmin, tenantId: shellState.tenantId, tenantName: shellState.tenantName } };
   // 共享设备退出前关闭本设备推送订阅，避免下一位使用者收到上一位的新邮件提醒
   await logoutCleanup(ctx);
   try { await fetch('/api/v1/session', { method: 'DELETE' }); } catch {}
   renderLogin();
 }
 
-function renderShell(address, isAdmin = false) {
+function renderShell(address, isAdmin = false, session = {}) {
   document.title = `${address} · 立言邮`;
   shellState.address = address;
   shellState.isAdmin = !!isAdmin;
+  shellState.isSuper = !!session.is_super_admin;
+  shellState.isTenantAdmin = !!session.is_tenant_admin;
+  shellState.tenantId = session.tenant_id || '';
+  shellState.tenantName = session.tenant_name || '';
   const name = address.split('@')[0];
-  const allowed = Object.entries(VIEWS).filter(([, v]) => !v.admin || shellState.isAdmin);
+  const allowed = Object.entries(VIEWS).filter(([, v]) => (!v.admin || shellState.isAdmin) && (!v.superOnly || shellState.isSuper));
   const items = allowed.map(([key, v]) => `
     <button class="nav-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`).join('');
   const extraItems = allowed.filter(([key]) => !MOBILE_PRIMARY.includes(key)).map(([key, v]) => `
@@ -294,7 +301,7 @@ function renderShell(address, isAdmin = false) {
         <div class="nav-foot">
           <div class="who">
             <span class="av">${esc(name.slice(0, 1).toUpperCase())}</span>
-            <div class="meta"><b>${esc(name)}</b><span>${esc(address)}</span></div>
+            <div class="meta"><b>${esc(name)}</b><span>${esc(address)}</span>${shellState.isSuper ? '<span>平台管理 · 全部租户</span>' : shellState.tenantName ? `<span>${esc(shellState.tenantName)}${shellState.isTenantAdmin ? ' · 租户管理员' : ''}</span>` : ''}</div>
           </div>
           <button class="nav-item" id="logout">${ICON.logout}<span>退出登录</span></button>
         </div>
@@ -331,7 +338,7 @@ function renderShell(address, isAdmin = false) {
           <div class="mob-more-row"><span>配色主题</span>${themeDots()}</div>
           <button class="btn block" id="mob-pwa-btn">${ICON.bell}<span>安装 App 与通知</span></button>
           <button class="btn ghost block mob-logout" id="mob-logout">${ICON.logout}<span>退出登录</span></button>
-          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.3.0</span></div>
+          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.4.0</span></div>
         </div>
       </section>
       <div class="toasts" id="toasts"></div>

@@ -5,6 +5,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -33,10 +34,26 @@ var (
 	ErrDomainMissing = errors.New("账号所属域名不存在")
 )
 
+// Tenant 是 SaaS 多租户组织。所有域名、账号及配置均归属某个租户；ID=default 为历史数据与平台默认租户。
+type Tenant struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	Slug            string    `json:"slug"`
+	Status          string    `json:"status"` // active / suspended
+	Plan            string    `json:"plan"`   // starter / business / enterprise
+	OwnerEmail      string    `json:"owner_email,omitempty"`
+	MaxDomains      int       `json:"max_domains"`       // 0 表示不限
+	MaxAccounts     int       `json:"max_accounts"`      // 0 表示不限
+	MaxStorageBytes int64     `json:"max_storage_bytes"` // 0 表示不限
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
 // Domain 是域名登记项。
 type Domain struct {
 	Name         string    `json:"name"`
 	Status       string    `json:"status"` // active / disabled
+	TenantID     string    `json:"tenant_id,omitempty"`
 	Description  string    `json:"description,omitempty"`
 	Aliases      []string  `json:"aliases,omitempty"`   // 域名别名，收信时等价于本域
 	CatchAll     string    `json:"catch_all,omitempty"` // 未匹配地址的兜底收件人
@@ -62,6 +79,7 @@ type Account struct {
 	ForwardRuleID  string    `json:"forward_rule_id,omitempty"`  // 引擎侧转发规则 id
 	Department     string    `json:"department,omitempty"`       // 所属部门（用于动态邮件组）
 	ExternalID     string    `json:"external_id,omitempty"`      // SCIM / 目录源的外部标识
+	Role           string    `json:"role,omitempty"`             // admin 表示租户管理员
 	State          SyncState `json:"sync_state"`
 	LastError      string    `json:"last_error,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
@@ -79,6 +97,7 @@ type SharedMember struct {
 type SharedMailbox struct {
 	Address        string         `json:"address"`
 	DisplayName    string         `json:"display_name"`
+	TenantID       string         `json:"tenant_id,omitempty"`
 	Description    string         `json:"description,omitempty"`
 	Secret         string         `json:"secret,omitempty"` // AES-GCM 加密后的引擎密码，API 层绝不返回
 	QuotaBytes     int64          `json:"quota_bytes,omitempty"`
@@ -133,6 +152,7 @@ type MailTemplate struct {
 	Subject   string    `json:"subject"`
 	Body      string    `json:"body"`
 	Owner     string    `json:"owner,omitempty"`
+	TenantID  string    `json:"tenant_id,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -185,6 +205,7 @@ type Webhook struct {
 	ID            string            `json:"id"`
 	Name          string            `json:"name"`
 	Address       string            `json:"address"`
+	TenantID      string            `json:"tenant_id,omitempty"`
 	URL           string            `json:"url"`
 	SigningSecret string            `json:"signing_secret"`
 	MailboxSecret string            `json:"mailbox_secret,omitempty"`
@@ -224,12 +245,13 @@ type PushAccount struct {
 
 // Audit 是一条操作留痕，用于界面展示与事后追责。
 type Audit struct {
-	At     time.Time `json:"at"`
-	Actor  string    `json:"actor"`
-	Action string    `json:"action"`
-	Target string    `json:"target"`
-	Result string    `json:"result"`
-	Detail string    `json:"detail,omitempty"`
+	At       time.Time `json:"at"`
+	TenantID string    `json:"tenant_id,omitempty"`
+	Actor    string    `json:"actor"`
+	Action   string    `json:"action"`
+	Target   string    `json:"target"`
+	Result   string    `json:"result"`
+	Detail   string    `json:"detail,omitempty"`
 }
 
 type sendCounter struct {
@@ -241,6 +263,8 @@ type sendCounter struct {
 // 原子写入磁盘并在重启后恢复，避免每次重启控制面都丢失登记信息。
 type Registry struct {
 	mu              sync.RWMutex
+	db              *sql.DB
+	tenants         map[string]*Tenant
 	domains         map[string]*Domain
 	accounts        map[string]*Account
 	audit           []Audit
@@ -253,8 +277,8 @@ type Registry struct {
 	directory       DirectorySync
 	cloud           map[string]*CloudAttachment
 	templates       map[string]*MailTemplate
-	signature       SignatureConfig
-	sieveRules      map[string][]SieveRule // address -> rules
+	signatures      map[string]SignatureConfig // tenantID -> 签名档
+	sieveRules      map[string][]SieveRule     // address -> rules
 	vacations       map[string]VacationConfig
 	webhooks        map[string]*Webhook
 	pushSubs        map[string]*PushSubscription
@@ -262,30 +286,39 @@ type Registry struct {
 }
 
 type persistedState struct {
-	Domains           []Domain                  `json:"domains"`
-	Accounts          []Account                 `json:"accounts"`
-	Audit             []Audit                   `json:"audit"`
-	RevokedBefore     map[string]int64          `json:"session_revoked_before,omitempty"`
-	SendCounts        map[string]sendCounter    `json:"send_counts,omitempty"`
-	SharedMailboxes   []SharedMailbox           `json:"shared_mailboxes,omitempty"`
-	Departments       []Department              `json:"departments,omitempty"`
-	DirectorySync     DirectorySync             `json:"directory_sync,omitempty"`
-	CloudAttachments  []CloudAttachment         `json:"cloud_attachments,omitempty"`
-	Templates         []MailTemplate            `json:"templates,omitempty"`
-	Signature         SignatureConfig           `json:"signature,omitempty"`
-	SieveRules        map[string][]SieveRule    `json:"sieve_rules,omitempty"`
-	Vacations         map[string]VacationConfig `json:"vacations,omitempty"`
-	Webhooks          []Webhook                 `json:"webhooks,omitempty"`
-	PushSubscriptions []PushSubscription        `json:"push_subscriptions,omitempty"`
-	PushAccounts      []PushAccount             `json:"push_accounts,omitempty"`
+	Tenants           []Tenant                   `json:"tenants,omitempty"`
+	Domains           []Domain                   `json:"domains"`
+	Accounts          []Account                  `json:"accounts"`
+	Audit             []Audit                    `json:"audit"`
+	RevokedBefore     map[string]int64           `json:"session_revoked_before,omitempty"`
+	SendCounts        map[string]sendCounter     `json:"send_counts,omitempty"`
+	SharedMailboxes   []SharedMailbox            `json:"shared_mailboxes,omitempty"`
+	Departments       []Department               `json:"departments,omitempty"`
+	DirectorySync     DirectorySync              `json:"directory_sync,omitempty"`
+	CloudAttachments  []CloudAttachment          `json:"cloud_attachments,omitempty"`
+	Templates         []MailTemplate             `json:"templates,omitempty"`
+	Signature         SignatureConfig            `json:"signature,omitempty"` // 兼容旧数据
+	Signatures        map[string]SignatureConfig `json:"signatures,omitempty"`
+	SieveRules        map[string][]SieveRule     `json:"sieve_rules,omitempty"`
+	Vacations         map[string]VacationConfig  `json:"vacations,omitempty"`
+	Webhooks          []Webhook                  `json:"webhooks,omitempty"`
+	PushSubscriptions []PushSubscription         `json:"push_subscriptions,omitempty"`
+	PushAccounts      []PushAccount              `json:"push_accounts,omitempty"`
 }
 
 // New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
 func New(auditMax int, statePath ...string) *Registry {
+	return NewWithDB(auditMax, firstOrEmpty(statePath), "")
+}
+
+// NewWithDB 在文件持久化之外支持 PostgreSQL 持久化。dbURL 非空时以数据库为主存储，
+// 首次启动若数据库尚无快照则从状态文件导入；数据库不可用时自动回退到文件模式。
+func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
 	if auditMax <= 0 {
 		auditMax = 500
 	}
 	r := &Registry{
+		tenants:         make(map[string]*Tenant),
 		domains:         make(map[string]*Domain),
 		accounts:        make(map[string]*Account),
 		auditMax:        auditMax,
@@ -295,34 +328,90 @@ func New(auditMax int, statePath ...string) *Registry {
 		departments:     make(map[string]*Department),
 		cloud:           make(map[string]*CloudAttachment),
 		templates:       make(map[string]*MailTemplate),
+		signatures:      make(map[string]SignatureConfig),
 		sieveRules:      make(map[string][]SieveRule),
 		vacations:       make(map[string]VacationConfig),
 		webhooks:        make(map[string]*Webhook),
 		pushSubs:        make(map[string]*PushSubscription),
 		pushAccounts:    make(map[string]PushAccount),
+		path:            strings.TrimSpace(statePath),
 	}
-	if len(statePath) > 0 {
-		r.path = strings.TrimSpace(statePath[0])
+	if strings.TrimSpace(dbURL) != "" {
+		db, err := openPG(dbURL)
+		if err != nil {
+			log.Printf("[store] PostgreSQL 初始化失败，回退文件持久化: %v", err)
+		} else {
+			r.db = db
+			log.Println("[store] 已启用 PostgreSQL 持久化")
+		}
+	}
+	if r.db != nil {
+		raw, ok, err := r.loadDB()
+		if err != nil {
+			log.Printf("[store] 读取 PostgreSQL 快照失败: %v", err)
+		} else if ok {
+			if err := r.decodeState(raw); err != nil {
+				log.Printf("[store] PostgreSQL 快照损坏，已忽略: %v", err)
+			} else {
+				_, hadDefault := r.tenants[defaultTenantID]
+				r.ensureDefaultTenant()
+				if !hadDefault {
+					r.saveLocked() // 旧快照首次升级：把默认租户与历史数据归属写回数据库
+				}
+				return r
+			}
+		}
 	}
 	if r.path != "" {
-		r.load()
+		if loaded := r.load(); loaded {
+			r.ensureDefaultTenant()
+			if r.db != nil {
+				r.saveLocked() // 首次启用 PostgreSQL：把现有文件快照（含默认租户）导入数据库
+			}
+		}
 	}
+	r.ensureDefaultTenant()
 	return r
 }
 
+func firstOrEmpty(v []string) string {
+	if len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
 // load 读取状态文件；文件不存在或损坏时从空登记簿启动，不让控制面无法启动。
-func (r *Registry) load() {
+func (r *Registry) load() bool {
 	raw, err := os.ReadFile(r.path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Printf("[store] 读取状态文件失败: %v", err)
 		}
-		return
+		return false
 	}
+	if err := r.decodeState(raw); err != nil {
+		log.Printf("[store] 状态文件损坏，已忽略: %v", err)
+		return false
+	}
+	return true
+}
+
+func (r *Registry) decodeState(raw []byte) error {
 	var st persistedState
 	if err := json.Unmarshal(raw, &st); err != nil {
-		log.Printf("[store] 状态文件损坏，已忽略: %v", err)
-		return
+		return err
+	}
+	for i := range st.Tenants {
+		t := st.Tenants[i]
+		t.ID = normalizeTenantID(t.ID)
+		if t.ID == "" {
+			continue
+		}
+		if t.Status == "" {
+			t.Status = "active"
+		}
+		r.tenants[t.ID] = &t
 	}
 	for i := range st.Domains {
 		d := st.Domains[i]
@@ -330,6 +419,7 @@ func (r *Registry) load() {
 			continue
 		}
 		d.Name = strings.ToLower(strings.TrimSpace(d.Name))
+		d.TenantID = normalizeTenantID(d.TenantID)
 		if d.State == "" {
 			d.State = StatePending
 		}
@@ -349,6 +439,9 @@ func (r *Registry) load() {
 	if len(st.Audit) > r.auditMax {
 		st.Audit = st.Audit[len(st.Audit)-r.auditMax:]
 	}
+	for i := range st.Audit {
+		st.Audit[i].TenantID = normalizeTenantID(st.Audit[i].TenantID)
+	}
 	r.audit = st.Audit
 	if st.RevokedBefore != nil {
 		r.revokedBefore = st.RevokedBefore
@@ -362,6 +455,7 @@ func (r *Registry) load() {
 		if m.Address == "" {
 			continue
 		}
+		m.TenantID = normalizeTenantID(m.TenantID)
 		r.sharedMailboxes[m.Address] = &m
 	}
 	for i := range st.Departments {
@@ -386,9 +480,16 @@ func (r *Registry) load() {
 		if t.ID == "" {
 			continue
 		}
+		t.TenantID = normalizeTenantID(t.TenantID)
 		r.templates[t.ID] = &t
 	}
-	r.signature = st.Signature
+	if len(st.Signatures) > 0 {
+		for tid, sig := range st.Signatures {
+			r.signatures[tenantOrDefault(tid)] = sig
+		}
+	} else if st.Signature.Enabled || st.Signature.Text != "" {
+		r.signatures[defaultTenantID] = st.Signature
+	}
 	for addr, rules := range st.SieveRules {
 		r.sieveRules[strings.ToLower(strings.TrimSpace(addr))] = rules
 	}
@@ -400,6 +501,7 @@ func (r *Registry) load() {
 		if w.ID == "" {
 			continue
 		}
+		w.TenantID = normalizeTenantID(w.TenantID)
 		r.webhooks[w.ID] = &w
 	}
 	for i := range st.PushSubscriptions {
@@ -417,11 +519,48 @@ func (r *Registry) load() {
 		}
 		r.pushAccounts[pa.Address] = pa
 	}
+	return nil
 }
 
-// saveLocked 原子写入状态文件；调用方必须已持有写锁。
+// ensureDefaultTenant 补齐平台默认租户，并把历史无租户字段的数据归入 default。
+func (r *Registry) ensureDefaultTenant() {
+	now := time.Now().UTC()
+	if _, ok := r.tenants[defaultTenantID]; !ok {
+		r.tenants[defaultTenantID] = &Tenant{
+			ID: defaultTenantID, Name: "默认组织", Slug: defaultTenantID,
+			Status: "active", Plan: "enterprise", CreatedAt: now, UpdatedAt: now,
+		}
+	}
+	for _, d := range r.domains {
+		if d.TenantID == "" {
+			d.TenantID = defaultTenantID
+		}
+	}
+	for _, m := range r.sharedMailboxes {
+		if m.TenantID == "" {
+			m.TenantID = r.tenantOfAddressLocked(m.Address)
+		}
+	}
+	for _, t := range r.templates {
+		if t.TenantID == "" {
+			t.TenantID = defaultTenantID
+		}
+	}
+	for _, w := range r.webhooks {
+		if w.TenantID == "" {
+			w.TenantID = r.tenantOfAddressLocked(w.Address)
+		}
+	}
+	for i := range r.audit {
+		if r.audit[i].TenantID == "" {
+			r.audit[i].TenantID = defaultTenantID
+		}
+	}
+}
+
+// saveLocked 原子写入状态文件或 PostgreSQL；调用方必须已持有写锁。
 func (r *Registry) saveLocked() {
-	if r.path == "" {
+	if r.path == "" && r.db == nil {
 		return
 	}
 	st := persistedState{
@@ -435,12 +574,15 @@ func (r *Registry) saveLocked() {
 		DirectorySync:     r.directory,
 		CloudAttachments:  make([]CloudAttachment, 0, len(r.cloud)),
 		Templates:         make([]MailTemplate, 0, len(r.templates)),
-		Signature:         r.signature,
+		Signatures:        r.signatures,
 		SieveRules:        r.sieveRules,
 		Vacations:         r.vacations,
 		Webhooks:          make([]Webhook, 0, len(r.webhooks)),
 		PushSubscriptions: make([]PushSubscription, 0, len(r.pushSubs)),
 		PushAccounts:      make([]PushAccount, 0, len(r.pushAccounts)),
+	}
+	for _, t := range r.tenants {
+		st.Tenants = append(st.Tenants, *t)
 	}
 	for _, d := range r.domains {
 		st.Domains = append(st.Domains, *d)
@@ -469,6 +611,7 @@ func (r *Registry) saveLocked() {
 	for _, pa := range r.pushAccounts {
 		st.PushAccounts = append(st.PushAccounts, pa)
 	}
+	sort.Slice(st.Tenants, func(i, j int) bool { return st.Tenants[i].ID < st.Tenants[j].ID })
 	sort.Slice(st.Domains, func(i, j int) bool { return st.Domains[i].Name < st.Domains[j].Name })
 	sort.Slice(st.Accounts, func(i, j int) bool { return st.Accounts[i].Address < st.Accounts[j].Address })
 	sort.Slice(st.SharedMailboxes, func(i, j int) bool { return st.SharedMailboxes[i].Address < st.SharedMailboxes[j].Address })
@@ -481,6 +624,16 @@ func (r *Registry) saveLocked() {
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		log.Printf("[store] 序列化状态失败: %v", err)
+		return
+	}
+	if r.db != nil {
+		if err := r.saveDB(raw); err == nil {
+			return
+		} else {
+			log.Printf("[store] 写入 PostgreSQL 失败，回退状态文件: %v", err)
+		}
+	}
+	if r.path == "" {
 		return
 	}
 	if dir := filepath.Dir(r.path); dir != "" && dir != "." {
@@ -512,6 +665,9 @@ func (r *Registry) UpsertDomain(d Domain) (Domain, error) {
 	now := time.Now().UTC()
 	if cur, ok := r.domains[name]; ok {
 		cur.Status = orDefault(d.Status, cur.Status)
+		if d.TenantID != "" {
+			cur.TenantID = tenantOrDefault(d.TenantID)
+		}
 		if d.DKIMSelector != "" {
 			cur.DKIMSelector = d.DKIMSelector
 		}
@@ -530,6 +686,7 @@ func (r *Registry) UpsertDomain(d Domain) (Domain, error) {
 	}
 	item := &Domain{
 		Name:         name,
+		TenantID:     tenantOrDefault(d.TenantID),
 		Status:       orDefault(d.Status, "active"),
 		Description:  d.Description,
 		Aliases:      normalizeStrings(d.Aliases),
@@ -639,6 +796,9 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 		cur.ForwardRuleID = a.ForwardRuleID
 		cur.Department = strings.TrimSpace(a.Department)
 		cur.ExternalID = strings.TrimSpace(a.ExternalID)
+		if a.Role != "" {
+			cur.Role = a.Role
+		}
 		if a.State != "" {
 			cur.State = a.State
 		}
@@ -661,6 +821,7 @@ func (r *Registry) UpsertAccount(a Account) (Account, error) {
 		ForwardRuleID:  a.ForwardRuleID,
 		Department:     strings.TrimSpace(a.Department),
 		ExternalID:     strings.TrimSpace(a.ExternalID),
+		Role:           strings.TrimSpace(a.Role),
 		State:          orDefaultState(a.State, StatePending),
 		LastError:      a.LastError,
 		CreatedAt:      now,
@@ -828,6 +989,9 @@ func (r *Registry) UpsertSharedMailbox(in SharedMailbox) (SharedMailbox, error) 
 	defer r.mu.Unlock()
 	now := time.Now().UTC()
 	if cur, ok := r.sharedMailboxes[addr]; ok {
+		if in.TenantID != "" {
+			cur.TenantID = tenantOrDefault(in.TenantID)
+		}
 		cur.DisplayName = in.DisplayName
 		cur.Description = strings.TrimSpace(in.Description)
 		if in.Secret != "" {
@@ -846,6 +1010,7 @@ func (r *Registry) UpsertSharedMailbox(in SharedMailbox) (SharedMailbox, error) 
 	}
 	item := &SharedMailbox{
 		Address:        addr,
+		TenantID:       tenantOrDefault(in.TenantID),
 		DisplayName:    in.DisplayName,
 		Description:    strings.TrimSpace(in.Description),
 		Secret:         in.Secret,
@@ -1196,18 +1361,11 @@ func (r *Registry) DeleteTemplate(id string) bool {
 }
 
 func (r *Registry) GetSignature() SignatureConfig {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.signature
+	return r.SignatureFor(defaultTenantID)
 }
 
 func (r *Registry) SetSignature(in SignatureConfig) SignatureConfig {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	in.UpdatedAt = time.Now().UTC()
-	r.signature = in
-	r.saveLocked()
-	return in
+	return r.SetSignatureFor(defaultTenantID, in)
 }
 
 func normalizeAccountKey(addr string) string { return strings.ToLower(strings.TrimSpace(addr)) }
@@ -1511,6 +1669,10 @@ func (r *Registry) AppendAudit(e Audit) {
 	defer r.mu.Unlock()
 	if e.At.IsZero() {
 		e.At = time.Now().UTC()
+	}
+	e.TenantID = tenantOrDefault(e.TenantID)
+	if e.TenantID == defaultTenantID && e.Target != "" {
+		e.TenantID = r.tenantForAuditLocked(e)
 	}
 	r.audit = append(r.audit, e)
 	if len(r.audit) > r.auditMax {

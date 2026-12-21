@@ -37,9 +37,17 @@ func validateTemplate(in *templateReq) string {
 func (s *Server) handleTemplateList(w http.ResponseWriter, r *http.Request, actor string) {
 	all := s.registry.ListTemplates()
 	out := make([]store.MailTemplate, 0, len(all))
-	admin := s.isAdmin(actor)
+	sc := s.adminScope(actor)
+	tid := s.registry.TenantOfActor(actor)
 	for _, t := range all {
-		if admin || t.Owner == "" || t.Owner == actor {
+		tt := t.TenantID
+		if tt == "" {
+			tt = tenantDefaultID
+		}
+		if !sc.Super && tt != tid {
+			continue
+		}
+		if s.canAdmin(actor) || t.Owner == "" || t.Owner == actor {
 			out = append(out, t)
 		}
 	}
@@ -57,7 +65,7 @@ func (s *Server) handleTemplateCreate(w http.ResponseWriter, r *http.Request, ac
 	}
 	now := time.Now().UTC()
 	t := store.MailTemplate{
-		ID: randomHex(8), Name: in.Name, Subject: in.Subject, Body: in.Body,
+		ID: randomHex(8), TenantID: s.registry.TenantOfActor(actor), Name: in.Name, Subject: in.Subject, Body: in.Body,
 		Owner: "", CreatedAt: now, UpdatedAt: now,
 	}
 	t = s.registry.PutTemplate(t)
@@ -70,6 +78,10 @@ func (s *Server) handleTemplateUpdate(w http.ResponseWriter, r *http.Request, ac
 	old, ok := s.registry.GetTemplate(id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "模板不存在")
+		return
+	}
+	if !s.canAdmin(actor) || !s.templateInScope(actor, old) {
+		s.denyTenant(w)
 		return
 	}
 	var in templateReq
@@ -93,6 +105,10 @@ func (s *Server) handleTemplateDelete(w http.ResponseWriter, r *http.Request, ac
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "模板不存在")
 		return
 	}
+	if !s.canAdmin(actor) || !s.templateInScope(actor, old) {
+		s.denyTenant(w)
+		return
+	}
 	s.registry.DeleteTemplate(id)
 	s.registry.AppendAudit(store.Audit{Actor: actor, Action: "template.delete", Target: old.Name, Result: "ok", Detail: old.ID})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -100,7 +116,7 @@ func (s *Server) handleTemplateDelete(w http.ResponseWriter, r *http.Request, ac
 
 // handleSignatureGet 返回当前统一签名档配置（普通用户也可读取用于写信页提示）。
 func (s *Server) handleSignatureGet(w http.ResponseWriter, r *http.Request, actor string) {
-	writeJSON(w, http.StatusOK, s.registry.GetSignature())
+	writeJSON(w, http.StatusOK, s.registry.SignatureFor(s.registry.TenantOfActor(actor)))
 }
 
 type signatureReq struct {
@@ -121,10 +137,23 @@ func (s *Server) handleSignatureSave(w http.ResponseWriter, r *http.Request, act
 		writeErr(w, http.StatusBadRequest, "INVALID_FIELD", "启用统一签名档时签名内容不能为空")
 		return
 	}
-	cfg := s.registry.SetSignature(store.SignatureConfig{Enabled: in.Enabled, Text: in.Text, UpdatedAt: time.Now().UTC()})
+	tid := s.registry.TenantOfActor(actor)
+	cfg := s.registry.SetSignatureFor(tid, store.SignatureConfig{Enabled: in.Enabled, Text: in.Text, UpdatedAt: time.Now().UTC()})
 	s.registry.AppendAudit(store.Audit{
-		Actor: actor, Action: "signature.update", Target: "企业签名档",
+		TenantID: tid, Actor: actor, Action: "signature.update", Target: "企业签名档",
 		Result: "ok", Detail: map[bool]string{true: "启用", false: "停用"}[in.Enabled],
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "signature": cfg})
+}
+
+func (s *Server) templateInScope(actor string, t store.MailTemplate) bool {
+	sc := s.adminScope(actor)
+	if sc.Super {
+		return true
+	}
+	tt := t.TenantID
+	if tt == "" {
+		tt = tenantDefaultID
+	}
+	return tt == sc.TenantID
 }
