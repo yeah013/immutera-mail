@@ -1,6 +1,6 @@
-#!/usr/bin/env bash
+#!/usr/bin/env sh
 # Gitee Go 构建阶段直接 SSH 部署到生产，不依赖主机组 Agent
-set -euo pipefail
+set -eu
 
 RELEASE="${1:-dist/release.tgz}"
 HOST="${DEPLOY_HOST:-118.193.33.166}"
@@ -11,12 +11,35 @@ if [ ! -f "$RELEASE" ]; then
   exit 1
 fi
 
-if ! command -v ssh >/dev/null 2>&1; then
-  echo "ssh client not found, installing openssh-client..." >&2
-  if [ "$(id -u)" -eq 0 ]; then
+install_ssh() {
+  if command -v apt-get >/dev/null 2>&1; then
     apt-get update -qq && apt-get install -y -qq openssh-client >/dev/null
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache openssh-client >/dev/null
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q openssh-clients >/dev/null
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q openssh-clients >/dev/null
   else
-    sudo -n apt-get update -qq && sudo -n apt-get install -y -qq openssh-client >/dev/null
+    echo "ERROR: no supported package manager to install ssh" >&2
+    return 1
+  fi
+}
+
+if ! command -v ssh >/dev/null 2>&1; then
+  echo "[ci] ssh client not found, installing..." >&2
+  if [ "$(id -u)" -eq 0 ]; then
+    install_ssh
+  elif command -v sudo >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      sudo -n apt-get update -qq && sudo -n apt-get install -y -qq openssh-client >/dev/null
+    elif command -v apk >/dev/null 2>&1; then
+      sudo -n apk add --no-cache openssh-client >/dev/null
+    elif command -v dnf >/dev/null 2>&1; then
+      sudo -n dnf install -y -q openssh-clients >/dev/null
+    elif command -v yum >/dev/null 2>&1; then
+      sudo -n yum install -y -q openssh-clients >/dev/null
+    fi
   fi
 fi
 command -v ssh >/dev/null 2>&1 || { echo "ERROR: ssh client unavailable" >&2; exit 1; }
@@ -27,6 +50,7 @@ chmod 700 "$HOME_DIR/.ssh"
 KEY="$HOME_DIR/.ssh/im_deploy_key"
 umask 077
 
+echo "[ci] preparing deploy key..."
 if [ -n "${IM_DEPLOY_KEY_B64:-}" ]; then
   printf '%s' "$IM_DEPLOY_KEY_B64" | tr -d '\r\n ' | base64 -d > "$KEY"
 elif [ -n "${IM_DEPLOY_KEY_1:-}" ]; then
@@ -42,7 +66,7 @@ if [ ! -s "$KEY" ]; then
   exit 1
 fi
 
-echo "Deploying $(du -h "$RELEASE" | cut -f1) bundle to ${USER_NAME}@${HOST}..."
+echo "[ci] deploying $(du -h "$RELEASE" | cut -f1) bundle to ${USER_NAME}@${HOST}..."
 ssh -i "$KEY" \
   -o BatchMode=yes \
   -o StrictHostKeyChecking=no \

@@ -30,7 +30,7 @@ stages:
           - printf '%s' "$VERSION" > dist/release/VERSION
           - tar -czf dist/release.tgz -C dist/release .
           - ls -lh dist/release.tgz
-          - bash deploy/ci-pipeline-deploy.sh dist/release.tgz
+          - sh deploy/ci-pipeline-deploy.sh dist/release.tgz
         artifacts:
           - name: BUILD_ARTIFACT
             path:
