@@ -24,9 +24,10 @@ func main() {
 	cfg := config.Load()
 	webDir := env("IM_WEB_DIR", defaultWebDir())
 
+	apiServer := httpapi.New(cfg, webDir)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           httpapi.New(cfg, webDir).Handler(),
+		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 		WriteTimeout:      15 * time.Minute,
@@ -50,6 +51,7 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("shutdown: %v", err)
 	}
+	apiServer.Flush()
 }
 
 // defaultWebDir 按可执行文件位置推断 web 目录，兼容 go run 与 systemd 部署。

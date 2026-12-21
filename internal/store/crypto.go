@@ -51,10 +51,16 @@ func cloneCryptoIdentity(in CryptoIdentity) CryptoIdentity {
 	out.Address = strings.ToLower(strings.TrimSpace(out.Address))
 	if in.SMIME != nil {
 		cp := *in.SMIME
+		if in.SMIME.Info.EmailAddresses != nil {
+			cp.Info.EmailAddresses = append([]string(nil), in.SMIME.Info.EmailAddresses...)
+		}
 		out.SMIME = &cp
 	}
 	if in.PGP != nil {
 		cp := *in.PGP
+		if in.PGP.Info.Identities != nil {
+			cp.Info.Identities = append([]string(nil), in.PGP.Info.Identities...)
+		}
 		out.PGP = &cp
 	}
 	return out
@@ -66,10 +72,12 @@ func cloneCryptoContact(in CryptoContact) CryptoContact {
 	out.Protocol = strings.ToLower(strings.TrimSpace(out.Protocol))
 	if in.SMIMEInfo != nil {
 		cp := *in.SMIMEInfo
+		cp.EmailAddresses = append([]string(nil), in.SMIMEInfo.EmailAddresses...)
 		out.SMIMEInfo = &cp
 	}
 	if in.PGPInfo != nil {
 		cp := *in.PGPInfo
+		cp.Identities = append([]string(nil), in.PGPInfo.Identities...)
 		out.PGPInfo = &cp
 	}
 	return out

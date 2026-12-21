@@ -139,6 +139,13 @@ func New(cfg config.Config, webDir string) *Server {
 	return srv
 }
 
+// Flush 等待登记簿已入队的异步持久化快照全部落盘，供网关优雅停机时调用。
+func (s *Server) Flush() {
+	if s != nil && s.registry != nil {
+		s.registry.Flush()
+	}
+}
+
 // Handler 返回完整路由。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()

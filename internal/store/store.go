@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -319,6 +318,14 @@ type Registry struct {
 	cryptoIdentities map[string]*CryptoIdentity
 	cryptoContacts   map[string]*CryptoContact
 	revision         int64 // PostgreSQL 快照版本号，用于乐观锁防止多实例互相覆盖
+
+	// 异步持久化：写锁内只做轻量快照复制，JSON 序列化与磁盘/数据库 IO 全部交给后台 worker。
+	asyncPersist bool
+	persistCh    chan persistJob
+	persistMu    sync.Mutex
+	persistCond  *sync.Cond
+	persistSeq   uint64 // 已入队的最新快照序号
+	persistedSeq uint64 // 已落盘的最新快照序号
 }
 
 type persistedState struct {
@@ -348,14 +355,20 @@ type persistedState struct {
 	CryptoContacts    []CryptoContact            `json:"crypto_contacts,omitempty"`
 }
 
-// New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用持久化。
+// New 构造登记簿，auditMax 为留痕保留条数；可选传入状态文件路径以启用同步持久化。
 func New(auditMax int, statePath ...string) *Registry {
-	return NewWithDB(auditMax, firstOrEmpty(statePath), "")
+	return newRegistry(auditMax, firstOrEmpty(statePath), "", false)
 }
 
 // NewWithDB 在文件持久化之外支持 PostgreSQL 持久化。dbURL 非空时以数据库为主存储，
 // 首次启动若数据库尚无快照则从状态文件导入；数据库不可用时自动回退到文件模式。
+// 使用异步持久化：状态变更只复制快照入队，序列化与落盘在后台 worker 完成。
 func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
+	// PostgreSQL 生产模式使用异步持久化；纯文件模式（含测试）保持同步写入，确保文件即时可见。
+	return newRegistry(auditMax, statePath, dbURL, strings.TrimSpace(dbURL) != "")
+}
+
+func newRegistry(auditMax int, statePath, dbURL string, async bool) *Registry {
 	if auditMax <= 0 {
 		auditMax = 500
 	}
@@ -382,6 +395,7 @@ func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
 		cryptoContacts:   make(map[string]*CryptoContact),
 		path:             strings.TrimSpace(statePath),
 	}
+	r.persistCond = sync.NewCond(&r.persistMu)
 	if strings.TrimSpace(dbURL) != "" {
 		db, err := openPG(dbURL)
 		if err != nil {
@@ -390,6 +404,10 @@ func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
 			r.db = db
 			log.Println("[store] 已启用 PostgreSQL 持久化")
 		}
+	}
+	if async {
+		r.asyncPersist = true
+		r.persistCh = make(chan persistJob, 1)
 	}
 	if r.db != nil {
 		raw, rev, ok, err := r.loadDB()
@@ -405,6 +423,7 @@ func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
 				if !hadDefault {
 					r.saveLocked() // 旧快照首次升级：把默认租户与历史数据归属写回数据库
 				}
+				r.startPersistWorker()
 				return r
 			}
 		}
@@ -418,6 +437,7 @@ func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
 		}
 	}
 	r.ensureDefaultTenant()
+	r.startPersistWorker()
 	return r
 }
 
@@ -657,132 +677,18 @@ func (r *Registry) ensureDefaultTenant() {
 	}
 }
 
-// saveLocked 原子写入状态文件或 PostgreSQL；调用方必须已持有写锁。
+// saveLocked 持久化当前状态；调用方必须已持有写锁。
+// 异步模式只在锁内复制快照并异步入队，序列化与落盘由后台 worker 完成。
 func (r *Registry) saveLocked() {
 	if r.path == "" && r.db == nil {
 		return
 	}
-	st := persistedState{
-		Domains:           make([]Domain, 0, len(r.domains)),
-		Accounts:          make([]Account, 0, len(r.accounts)),
-		Audit:             r.audit,
-		RevokedBefore:     r.revokedBefore,
-		SendCounts:        r.sendCounts,
-		SharedMailboxes:   make([]SharedMailbox, 0, len(r.sharedMailboxes)),
-		Departments:       make([]Department, 0, len(r.departments)),
-		DirectorySync:     r.directory,
-		CloudAttachments:  make([]CloudAttachment, 0, len(r.cloud)),
-		Templates:         make([]MailTemplate, 0, len(r.templates)),
-		Signatures:        r.signatures,
-		SieveRules:        r.sieveRules,
-		Vacations:         r.vacations,
-		Webhooks:          make([]Webhook, 0, len(r.webhooks)),
-		PushSubscriptions: make([]PushSubscription, 0, len(r.pushSubs)),
-		PushAccounts:      make([]PushAccount, 0, len(r.pushAccounts)),
-		AccountSecurity:   make([]AccountSecurity, 0, len(r.security)),
-		LoginEvents:       r.loginEvents,
-		DLPPolicies:       r.dlpPolicies,
-		DLPApprovals:      make([]DLPApproval, 0, len(r.dlpApprovals)),
-		CryptoIdentities:  make([]CryptoIdentity, 0, len(r.cryptoIdentities)),
-		CryptoContacts:    make([]CryptoContact, 0, len(r.cryptoContacts)),
-	}
-	for _, t := range r.tenants {
-		st.Tenants = append(st.Tenants, *t)
-	}
-	for _, d := range r.domains {
-		st.Domains = append(st.Domains, *d)
-	}
-	for _, a := range r.accounts {
-		st.Accounts = append(st.Accounts, *a)
-	}
-	for _, m := range r.sharedMailboxes {
-		st.SharedMailboxes = append(st.SharedMailboxes, *m)
-	}
-	for _, d := range r.departments {
-		st.Departments = append(st.Departments, *d)
-	}
-	for _, c := range r.cloud {
-		st.CloudAttachments = append(st.CloudAttachments, *c)
-	}
-	for _, t := range r.templates {
-		st.Templates = append(st.Templates, *t)
-	}
-	for _, w := range r.webhooks {
-		st.Webhooks = append(st.Webhooks, *w)
-	}
-	for _, ps := range r.pushSubs {
-		st.PushSubscriptions = append(st.PushSubscriptions, *ps)
-	}
-	for _, pa := range r.pushAccounts {
-		st.PushAccounts = append(st.PushAccounts, pa)
-	}
-	for _, sec := range r.security {
-		st.AccountSecurity = append(st.AccountSecurity, *sec)
-	}
-	for _, a := range r.dlpApprovals {
-		st.DLPApprovals = append(st.DLPApprovals, cloneDLPApproval(*a))
-	}
-	for _, id := range r.cryptoIdentities {
-		st.CryptoIdentities = append(st.CryptoIdentities, cloneCryptoIdentity(*id))
-	}
-	for _, c := range r.cryptoContacts {
-		cc := cloneCryptoContact(*c)
-		cc.TenantID = normalizeTenantID(cc.TenantID)
-		st.CryptoContacts = append(st.CryptoContacts, cc)
-	}
-	sort.Slice(st.DLPApprovals, func(i, j int) bool { return st.DLPApprovals[i].CreatedAt.Before(st.DLPApprovals[j].CreatedAt) })
-	sort.Slice(st.Tenants, func(i, j int) bool { return st.Tenants[i].ID < st.Tenants[j].ID })
-	sort.Slice(st.Domains, func(i, j int) bool { return st.Domains[i].Name < st.Domains[j].Name })
-	sort.Slice(st.Accounts, func(i, j int) bool { return st.Accounts[i].Address < st.Accounts[j].Address })
-	sort.Slice(st.SharedMailboxes, func(i, j int) bool { return st.SharedMailboxes[i].Address < st.SharedMailboxes[j].Address })
-	sort.Slice(st.Departments, func(i, j int) bool { return st.Departments[i].Name < st.Departments[j].Name })
-	sort.Slice(st.CloudAttachments, func(i, j int) bool { return st.CloudAttachments[i].ID < st.CloudAttachments[j].ID })
-	sort.Slice(st.Templates, func(i, j int) bool { return st.Templates[i].ID < st.Templates[j].ID })
-	sort.Slice(st.Webhooks, func(i, j int) bool { return st.Webhooks[i].ID < st.Webhooks[j].ID })
-	sort.Slice(st.PushSubscriptions, func(i, j int) bool { return st.PushSubscriptions[i].ID < st.PushSubscriptions[j].ID })
-	sort.Slice(st.PushAccounts, func(i, j int) bool { return st.PushAccounts[i].Address < st.PushAccounts[j].Address })
-	sort.Slice(st.AccountSecurity, func(i, j int) bool { return st.AccountSecurity[i].Address < st.AccountSecurity[j].Address })
-	sort.Slice(st.CryptoIdentities, func(i, j int) bool { return st.CryptoIdentities[i].Address < st.CryptoIdentities[j].Address })
-	sort.Slice(st.CryptoContacts, func(i, j int) bool {
-		if st.CryptoContacts[i].TenantID == st.CryptoContacts[j].TenantID {
-			return st.CryptoContacts[i].Email < st.CryptoContacts[j].Email
-		}
-		return st.CryptoContacts[i].TenantID < st.CryptoContacts[j].TenantID
-	})
-	raw, err := json.Marshal(st)
-	if err != nil {
-		log.Printf("[store] 序列化状态失败: %v", err)
+	st := r.snapshotLocked()
+	if r.asyncPersist {
+		r.enqueueSnapshotLocked(st)
 		return
 	}
-	if r.db != nil {
-		if err := r.saveDB(raw, r.revision); err == nil {
-			r.revision++
-			return
-		} else if errors.Is(err, errSnapshotConflict) {
-			// 乐观锁冲突：说明另一实例已更新快照，拒绝用旧状态覆盖，也不回退写本地文件。
-			log.Printf("[store] PostgreSQL 快照版本冲突，本次写入已放弃: %v", err)
-			return
-		} else {
-			log.Printf("[store] 写入 PostgreSQL 失败，回退状态文件: %v", err)
-		}
-	}
-	if r.path == "" {
-		return
-	}
-	if dir := filepath.Dir(r.path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			log.Printf("[store] 创建状态目录失败: %v", err)
-			return
-		}
-	}
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		log.Printf("[store] 写入状态文件失败: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, r.path); err != nil {
-		log.Printf("[store] 替换状态文件失败: %v", err)
-	}
+	r.persistSnapshot(st, &r.revision)
 }
 
 // ---------- 域名 ----------
