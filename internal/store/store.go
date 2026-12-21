@@ -749,7 +749,7 @@ func (r *Registry) saveLocked() {
 		}
 		return st.CryptoContacts[i].TenantID < st.CryptoContacts[j].TenantID
 	})
-	raw, err := json.MarshalIndent(st, "", "  ")
+	raw, err := json.Marshal(st)
 	if err != nil {
 		log.Printf("[store] 序列化状态失败: %v", err)
 		return

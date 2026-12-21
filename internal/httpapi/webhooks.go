@@ -192,7 +192,8 @@ func (s *Server) handleWebhookCreate(w http.ResponseWriter, r *http.Request, act
 	} else {
 		// 共享邮箱：确认现有密文可用
 		if _, _, err := s.webhookMailboxPassword(store.Webhook{Address: addr}); err != nil {
-			writeErr(w, http.StatusBadRequest, "SHARED_SECRET_INVALID", err.Error())
+			log.Printf("[webhook] 共享邮箱凭据不可用: %v", err)
+			writeErr(w, http.StatusBadRequest, "SHARED_SECRET_INVALID", "共享邮箱凭据不可用，请先重新保存共享邮箱密码")
 			return
 		}
 	}

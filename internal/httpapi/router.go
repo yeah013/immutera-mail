@@ -396,7 +396,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	keys := []string{"ip:" + clientIP(r), "addr:" + in.Address}
+	// 只按来源 IP 与「IP+账号」组合计数，避免攻击者从任意 IP 失败登录即可锁定受害者账号。
+	keys := []string{"ip:" + clientIP(r), "pair:" + clientIP(r) + "|" + strings.ToLower(strings.TrimSpace(in.Address))}
 	if left, blocked := s.limiter.Blocked(keys...); blocked {
 		w.Header().Set("Retry-After", strconv.Itoa(RetryAfterSeconds(left)))
 		writeErr(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", "登录尝试过于频繁，请稍后再试")

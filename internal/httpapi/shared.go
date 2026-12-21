@@ -439,9 +439,6 @@ func (s *Server) handleSharedMailboxDelete(w http.ResponseWriter, r *http.Reques
 		apiError(w, store.ErrNotFound)
 		return
 	}
-	if !s.canManageAddress(actor, actor) {
-		_ = actor
-	}
 	if !s.canManageAddress(actor, addr) {
 		s.denyTenant(w)
 		return

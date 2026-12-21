@@ -278,8 +278,38 @@ func (a *Admin) domainID(ctx context.Context, name string) (string, error) {
 // ---------- 账号 ----------
 
 // FindAccountID 按完整邮箱地址解析引擎账号 id。
-// 引擎的 Account.name 只存 local part，必须通过完整 emailAddress 归一化匹配。
+// 优先使用服务端过滤查询，避免账号规模增大后全量拉取超过 4MB 响应上限；引擎不支持时回退全量扫描。
 func (a *Admin) FindAccountID(ctx context.Context, addr string) (string, map[string]any, error) {
+	want := strings.ToLower(strings.TrimSpace(addr))
+	_, qres, qerr := a.call(ctx, methodCall{
+		name: "x:Account/query",
+		args: map[string]any{
+			"accountId": a.AccountID,
+			"filter":    map[string]any{"emailAddress": want},
+			"limit":     5,
+		},
+	})
+	if qerr == nil {
+		if rawIDs, ok := qres["ids"].([]any); ok && len(rawIDs) > 0 {
+			ids := make([]string, 0, len(rawIDs))
+			for _, v := range rawIDs {
+				if id, ok := v.(string); ok && id != "" {
+					ids = append(ids, id)
+				}
+			}
+			if len(ids) > 0 {
+				_, gres, gerr := a.call(ctx, methodCall{
+					name: "x:Account/get",
+					args: map[string]any{"accountId": a.AccountID, "ids": ids},
+				})
+				if gerr == nil {
+					if id, obj, ok := matchAccount(gres, want); ok {
+						return id, obj, nil
+					}
+				}
+			}
+		}
+	}
 	_, res, err := a.call(ctx, methodCall{
 		name: "x:Account/get",
 		args: map[string]any{"accountId": a.AccountID, "ids": nil},
@@ -287,8 +317,14 @@ func (a *Admin) FindAccountID(ctx context.Context, addr string) (string, map[str
 	if err != nil {
 		return "", nil, err
 	}
+	if id, obj, ok := matchAccount(res, want); ok {
+		return id, obj, nil
+	}
+	return "", nil, fmt.Errorf("%w: account %s not found on engine", ErrNotFoundOnEngine, addr)
+}
+
+func matchAccount(res map[string]any, want string) (string, map[string]any, bool) {
 	list, _ := res["list"].([]any)
-	want := strings.ToLower(strings.TrimSpace(addr))
 	for _, item := range list {
 		o, ok := item.(map[string]any)
 		if !ok {
@@ -297,12 +333,12 @@ func (a *Admin) FindAccountID(ctx context.Context, addr string) (string, map[str
 		if strings.EqualFold(str(o["emailAddress"]), want) {
 			id := str(o["id"])
 			if id == "" {
-				return "", nil, fmt.Errorf("%w: account id is empty", ErrBadPayload)
+				return "", nil, false
 			}
-			return id, o, nil
+			return id, o, true
 		}
 	}
-	return "", nil, fmt.Errorf("%w: account %s not found on engine", ErrNotFoundOnEngine, addr)
+	return "", nil, false
 }
 
 // CreateAccount 在当前引擎版本（Stalwart 1.3）创建 User 类型邮箱账号。

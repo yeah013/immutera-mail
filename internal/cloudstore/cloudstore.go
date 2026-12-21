@@ -215,6 +215,14 @@ func (s *S3) PutFile(ctx context.Context, key, localPath, sha256Hex, ctype strin
 		return err
 	}
 	defer f.Close()
+	if size <= 0 {
+		if st, err := f.Stat(); err == nil && st.Size() > 0 {
+			size = st.Size()
+		}
+	}
+	if size <= 0 {
+		return errors.New("s3 put: empty object or unknown size")
+	}
 	u, cp := s.objectURL(key)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), f)
 	if err != nil {

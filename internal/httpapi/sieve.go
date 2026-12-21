@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -213,7 +214,8 @@ func (s *Server) handleFiltersSave(w http.ResponseWriter, r *http.Request, actor
 			apiError(w, err)
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "SIEVE_REJECTED", "过滤规则未能写入邮件引擎："+err.Error())
+		log.Printf("[sieve] 写入过滤规则失败: %v", err)
+		writeErr(w, http.StatusBadGateway, "SIEVE_REJECTED", "过滤规则未能写入邮件引擎，请检查规则内容或稍后重试")
 		return
 	}
 	a := strings.ToLower(strings.TrimSpace(actor))
@@ -319,7 +321,8 @@ func (s *Server) handleVacationSave(w http.ResponseWriter, r *http.Request, acto
 			apiError(w, err)
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "VACATION_REJECTED", "休假自动回复未能写入邮件引擎："+err.Error())
+		log.Printf("[sieve] 写入休假设置失败: %v", err)
+		writeErr(w, http.StatusBadGateway, "VACATION_REJECTED", "休假自动回复未能写入邮件引擎，请稍后重试")
 		return
 	}
 	cfg := s.registry.SetVacation(strings.ToLower(strings.TrimSpace(actor)), store.VacationConfig{

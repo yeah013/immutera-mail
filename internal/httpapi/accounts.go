@@ -189,10 +189,6 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, acto
 		s.denyTenant(w)
 		return
 	}
-	if !s.canManageAddress(actor, addr) {
-		s.denyTenant(w)
-		return
-	}
 	var in accountPatchReq
 	if !decodeJSON(w, r, &in) {
 		return
