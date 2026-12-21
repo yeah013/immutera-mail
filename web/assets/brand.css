@@ -685,9 +685,10 @@ table.grid .err { color: var(--ink-3); font-size: 11.5px; margin-top: 3px; }
 }
 .mr-actions { display: flex; align-items: center; gap: 6px; }
 .mr-toolbar .btn.tiny { height: 30px; gap: 5px; }
-.mr-scroll { flex: 1; overflow: auto; min-height: 0; padding: 26px 34px 40px; }
+.mr-scroll { flex: 1; overflow: auto; min-height: 0; padding: 16px 20px 24px; }
 .mr-article {
-  max-width: 780px; margin: 0 auto; padding: 26px 30px;
+  width: 100%; max-width: none; min-height: 100%; box-sizing: border-box;
+  margin: 0; padding: 24px 30px 32px;
   background: var(--surface); border: 1px solid var(--line);
   border-radius: var(--r-md); box-shadow: var(--shadow-1);
 }
@@ -707,7 +708,7 @@ table.grid .err { color: var(--ink-3); font-size: 11.5px; margin-top: 3px; }
 a.mr-att { text-decoration: none; color: inherit; cursor: pointer; }
 a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6); }
 .mr-att em { font-style: normal; font-size: 11px; color: var(--ink-3); }
-.mr-body { font-size: 14px; line-height: 1.9; color: var(--ink); }
+.mr-body { font-size: 15px; line-height: 1.95; color: var(--ink); }
 .mr-text { font-family: inherit; white-space: pre-wrap; word-break: break-word; }
 .mr-html table { max-width: 100%; border-collapse: collapse; }
 .mr-html a { color: var(--brand); text-decoration: underline; }
@@ -1319,6 +1320,29 @@ a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6)
 .undo-bar .btn.primary { background: #fff; color: #14201f; border-color: #fff; font-weight: 700; }
 .undo-bar .btn.primary:hover { background: #e2e8f0; }
 
+/* 邮箱设置页（过滤规则 / 休假回复） */
+.mailsetup { max-width: 1080px; margin: 0 auto; }
+.mailsetup-tabs { display: flex; gap: 4px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
+.mailsetup-tab {
+  padding: 10px 18px; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px;
+  background: none; color: var(--ink-3); font-family: inherit; font-size: 13.5px; cursor: pointer;
+}
+.mailsetup-tab:hover { color: var(--ink); }
+.mailsetup-tab.active { color: var(--brand); border-bottom-color: var(--brand); font-weight: 600; }
+.ms-panel {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--shadow-1); overflow: hidden;
+}
+.ms-panel-head { padding: 18px 20px 14px; border-bottom: 1px solid var(--line); }
+.ms-panel-head h3 { font-family: var(--serif); font-size: 17px; margin-bottom: 6px; }
+.ms-panel-head .sub { margin: 0; font-size: 12.5px; line-height: 1.7; color: var(--ink-3); }
+.ms-tag {
+  display: inline-block; margin-left: 6px; padding: 2px 7px; border-radius: 999px;
+  background: var(--brand-soft); color: var(--brand); font-family: inherit; font-size: 10.5px; font-weight: 500; vertical-align: 2px;
+}
+.ms-panel .p7-modal-body { max-height: none; overflow: visible; padding: 18px 20px; }
+.ms-vacation-body .vac-form { max-width: 720px; }
+
 /* 弹窗（过滤规则 / 休假回复） */
 .p7-modal-mask {
   position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center;
@@ -1392,6 +1416,8 @@ a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6)
 @media (max-width: 720px) {
   .compose { height: 94vh; width: 100vw; max-width: 100vw; }
   .compose-sched { flex-direction: column; align-items: stretch; }
+  .mailsetup-tabs { overflow-x: auto; }
+  .mailsetup-tab { white-space: nowrap; }
   .flt-actions { grid-template-columns: 1fr; }
   .flt-cond { flex-wrap: wrap; }
   .flt-cond .c-select { flex: 1 1 100%; }

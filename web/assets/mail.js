@@ -199,10 +199,6 @@ export async function renderMail(root, ctx) {
           <div id="mb-shared-note" class="mb-shared-note" hidden></div>
         </div>
         <button class="btn primary block" id="m-compose">${ICON.edit}<span>写信</span></button>
-        <div class="mb-tools">
-          <button class="btn ghost tiny" id="m-filters" title="可视化 Sieve 服务端过滤规则">过滤规则</button>
-          <button class="btn ghost tiny" id="m-vacation" title="休假自动回复 Out of Office">休假回复</button>
-        </div>
         <div class="mb-list" id="mb-list"></div>
         <div class="mb-foot">邮件由网关会话代为收发</div>
       </aside>
@@ -230,16 +226,6 @@ export async function renderMail(root, ctx) {
     closeFolderDrawer(root);
     if (!canCompose()) { ctx.toast(state.sharedRole === 'reply' ? '当前为可回复权限，请在邮件工具栏中回复或转发' : '当前共享邮箱为只读权限，不能写信', 'warn'); return; }
     openCompose(root, ctx, {});
-  });
-  root.querySelector('#m-filters').addEventListener('click', () => {
-    closeFolderDrawer(root);
-    if (state.shared) { ctx.toast('请切换到个人邮箱后配置过滤规则（共享邮箱暂不支持）', 'warn'); return; }
-    openFiltersModal(root, ctx);
-  });
-  root.querySelector('#m-vacation').addEventListener('click', () => {
-    closeFolderDrawer(root);
-    if (state.shared) { ctx.toast('请切换到个人邮箱后配置休假回复（共享邮箱暂不支持）', 'warn'); return; }
-    openVacationModal(root, ctx);
   });
   root.querySelector('#m-refresh').addEventListener('click', () => refresh(root, ctx));
   root.querySelector('#m-pick').addEventListener('click', () => {
@@ -1443,30 +1429,22 @@ export function teardownMail() {
   state.detail = null;
   state.messages = [];
 }
-/* ---------------- 第 7 期：过滤规则与休假自动回复弹窗 ---------------- */
-function closeP7Modal() {
-  document.querySelectorAll('.p7-modal-mask').forEach((x) => x.remove());
-}
-
-function openFiltersModal(root, ctx) {
-  closeP7Modal();
-  const mask = document.createElement('div');
-  mask.className = 'p7-modal-mask';
-  mask.innerHTML = `<div class="p7-modal" role="dialog" aria-label="过滤规则">
-    <div class="sm-audit-head">
-      <h3>服务端过滤规则 · Sieve</h3>
-      <button class="compose-x" id="flt-x" aria-label="关闭">${ICON.close}</button>
+/* ---------------- 第 7 期：邮箱设置（过滤规则与休假自动回复） ---------------- */
+function mountFiltersPanel(host, ctx) {
+  host.innerHTML = `<div class="ms-panel">
+    <div class="ms-panel-head">
+      <div>
+        <h3>过滤规则 <span class="ms-tag">Sieve</span></h3>
+        <p class="sub">规则保存在邮件引擎（Sieve 脚本 <code>immutera-rules</code>），对新收到的邮件生效；可在邮件中按发件人、收件人、主题或正文自动归档、打标签、加星标或转发。</p>
+      </div>
     </div>
     <div class="p7-modal-body" id="flt-body"><div class="ml-skeleton"></div><div class="ml-skeleton"></div></div>
     <div class="p7-modal-foot">
       <button class="btn ghost" id="flt-add" type="button">＋ 添加规则</button>
-      <span class="muted">规则保存在邮件引擎（Sieve 脚本 <code>immutera-rules</code>），对新收到的邮件生效</span>
+      <span class="muted">修改后点击右侧保存，同步到邮件引擎后立即生效</span>
       <button class="btn primary" id="flt-save" type="button">保存并生效</button>
     </div>
   </div>`;
-  document.body.appendChild(mask);
-  mask.addEventListener('mousedown', (e) => { if (e.target === mask) closeP7Modal(); });
-  mask.querySelector('#flt-x').addEventListener('click', closeP7Modal);
 
   const fieldOpts = [
     ['any', '任意位置（发件人/收件人/主题/正文）'], ['from', '发件人'], ['to', '收件人/抄送'], ['subject', '主题'], ['body', '正文'],
@@ -1494,7 +1472,7 @@ function openFiltersModal(root, ctx) {
     </div>
   </div>`;
 
-  const bodyEl = mask.querySelector('#flt-body');
+  const bodyEl = host.querySelector('#flt-body');
   const collect = () => Array.from(bodyEl.querySelectorAll('.flt-rule')).map((el, i) => ({
     id: el.dataset.id || '',
     enabled: el.querySelector('.f-enabled').checked,
@@ -1521,13 +1499,13 @@ function openFiltersModal(root, ctx) {
     const del = e.target.closest('.flt-del');
     if (del) del.closest('.flt-rule').remove();
   });
-  mask.querySelector('#flt-add').addEventListener('click', () => {
+  host.querySelector('#flt-add').addEventListener('click', () => {
     const empty = bodyEl.querySelector('.ml-empty');
     if (empty) bodyEl.innerHTML = '';
     bodyEl.insertAdjacentHTML('beforeend', rowHtml({ enabled: true, field: 'any' }));
     bodyEl.lastElementChild?.querySelector('.f-contains')?.focus();
   });
-  mask.querySelector('#flt-save').addEventListener('click', async () => {
+  host.querySelector('#flt-save').addEventListener('click', async () => {
     const rules = collect();
     for (const r of rules) {
       if (!r.contains) { ctx.toast(`规则「${r.name}」的匹配关键词不能为空`, 'warn'); return; }
@@ -1535,12 +1513,12 @@ function openFiltersModal(root, ctx) {
         ctx.toast(`规则「${r.name}」至少设置一个动作（移动/标签/星标/已读/转发）`, 'warn'); return;
       }
     }
-    const btn = mask.querySelector('#flt-save');
+    const btn = host.querySelector('#flt-save');
     btn.disabled = true; btn.textContent = '同步到邮件引擎…';
     try {
       const r = await ctx.api('/mail/filters', { method: 'PUT', body: JSON.stringify({ rules }) });
       ctx.toast(`过滤规则已保存并生效（启用 ${r.enabled_count} 条 / 共 ${(r.rules || []).length} 条）`, 'ok');
-      closeP7Modal();
+      mountFiltersPanel(host, ctx);
     } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; btn.textContent = '保存并生效'; }
   });
 }
@@ -1553,25 +1531,21 @@ function isoToLocalInput(iso) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function openVacationModal(root, ctx) {
-  closeP7Modal();
-  const mask = document.createElement('div');
-  mask.className = 'p7-modal-mask';
-  mask.innerHTML = `<div class="p7-modal narrow" role="dialog" aria-label="休假自动回复">
-    <div class="sm-audit-head">
-      <h3>休假自动回复 · Out of Office</h3>
-      <button class="compose-x" id="vac-x" aria-label="关闭">${ICON.close}</button>
+function mountVacationPanel(host, ctx) {
+  host.innerHTML = `<div class="ms-panel">
+    <div class="ms-panel-head">
+      <div>
+        <h3>休假自动回复 <span class="ms-tag">Out of Office</span></h3>
+        <p class="sub">由邮件引擎 VacationResponse 自动回复，仅在设定时间段内对来信生效；留空开始/结束时间则立即生效或长期有效。</p>
+      </div>
     </div>
-    <div class="p7-modal-body" id="vac-body"><div class="ml-skeleton"></div><div class="ml-skeleton"></div></div>
+    <div class="p7-modal-body ms-vacation-body" id="vac-body"><div class="ml-skeleton"></div><div class="ml-skeleton"></div></div>
     <div class="p7-modal-foot">
-      <span class="muted">由邮件引擎 VacationResponse 自动回复，仅在设定时间段内对来信生效</span>
+      <span class="muted">开启后，符合条件的来信将收到下面这段自动回复</span>
       <button class="btn primary" id="vac-save" type="button">保存并生效</button>
     </div>
   </div>`;
-  document.body.appendChild(mask);
-  mask.addEventListener('mousedown', (e) => { if (e.target === mask) closeP7Modal(); });
-  mask.querySelector('#vac-x').addEventListener('click', closeP7Modal);
-  const bodyEl = mask.querySelector('#vac-body');
+  const bodyEl = host.querySelector('#vac-body');
 
   ctx.api('/mail/vacation').then((v) => {
     bodyEl.innerHTML = `<div class="vac-form">
@@ -1581,34 +1555,66 @@ function openVacationModal(root, ctx) {
         <input id="vac-subject" class="c-input" maxlength="200" placeholder="例如：休假中，将在 12 月 28 日返岗" value="${esc(v.subject || '')}">
       </label>
       <label class="field"><span>自动回复正文</span>
-        <textarea id="vac-text" rows="6" placeholder="您好，我正在休假，将于 X 月 X 日返岗，紧急事务请联系 xxx@ysdv.cn。">${esc(v.text_body || '')}</textarea>
+        <textarea id="vac-text" rows="7" placeholder="您好，我正在休假，将于 X 月 X 日返岗，紧急事务请联系 xxx@ysdv.cn。">${esc(v.text_body || '')}</textarea>
       </label>
       <div class="vac-dates">
         <label class="field"><span>开始时间（可选，留空=立即生效）</span><input id="vac-from" type="datetime-local" class="c-input" value="${esc(isoToLocalInput(v.from_date || ''))}"></label>
         <label class="field"><span>结束时间（可选，留空=长期生效）</span><input id="vac-to" type="datetime-local" class="c-input" value="${esc(isoToLocalInput(v.to_date || ''))}"></label>
       </div>
-      <div class="compose-sig-hint" id="vac-updated">${v.updated_at ? '上次更新：' + esc(fmtFullTime(v.updated_at)) : '尚未在管理端保存过配置'}</div>
+      <div class="compose-sig-hint" id="vac-updated">${v.updated_at ? '上次更新：' + esc(fmtFullTime(v.updated_at)) : '尚未保存过休假配置'}</div>
     </div>`;
   }).catch((e) => {
     bodyEl.innerHTML = `<div class="ml-empty"><b>读取休假配置失败</b><span>${esc(e.message)}</span></div>`;
   });
 
-  mask.querySelector('#vac-save').addEventListener('click', async () => {
-    const enabled = mask.querySelector('#vac-enabled')?.checked || false;
-    const subject = mask.querySelector('#vac-subject')?.value.trim() || '';
-    const text_body = mask.querySelector('#vac-text')?.value || '';
-    const fromRaw = mask.querySelector('#vac-from')?.value || '';
-    const toRaw = mask.querySelector('#vac-to')?.value || '';
+  host.querySelector('#vac-save').addEventListener('click', async () => {
+    const enabled = host.querySelector('#vac-enabled')?.checked || false;
+    const subject = host.querySelector('#vac-subject')?.value.trim() || '';
+    const text_body = host.querySelector('#vac-text')?.value || '';
+    const fromRaw = host.querySelector('#vac-from')?.value || '';
+    const toRaw = host.querySelector('#vac-to')?.value || '';
     if (enabled && !text_body.trim()) { ctx.toast('启用休假自动回复时正文不能为空', 'warn'); return; }
     const from_date = fromRaw ? new Date(fromRaw).toISOString() : '';
     const to_date = toRaw ? new Date(toRaw).toISOString() : '';
     if (from_date && to_date && new Date(to_date) <= new Date(from_date)) { ctx.toast('结束时间必须晚于开始时间', 'warn'); return; }
-    const btn = mask.querySelector('#vac-save');
+    const btn = host.querySelector('#vac-save');
     btn.disabled = true; btn.textContent = '写入邮件引擎…';
     try {
       await ctx.api('/mail/vacation', { method: 'PUT', body: JSON.stringify({ enabled, subject, text_body, from_date, to_date }) });
       ctx.toast(enabled ? '休假自动回复已启用' : '休假自动回复已关闭', 'ok');
-      closeP7Modal();
+      mountVacationPanel(host, ctx);
     } catch (e) { ctx.toast(e.message, 'bad'); btn.disabled = false; btn.textContent = '保存并生效'; }
   });
+}
+
+export async function renderMailSettings(root, ctx) {
+  const address = ctx.session?.address || '';
+  root.innerHTML = `
+    <div class="mailsetup">
+      <div class="page-head">
+        <div>
+          <h2>邮箱设置</h2>
+          <p class="sub">${address ? `个人邮箱 ${esc(address)} · ` : ''}过滤规则、休假自动回复等低频功能统一收在这里，邮箱主界面更清爽</p>
+        </div>
+      </div>
+      <div class="mailsetup-tabs" role="tablist" aria-label="邮箱设置分类">
+        <button class="mailsetup-tab active" type="button" role="tab" aria-selected="true" data-tab="filters">过滤规则</button>
+        <button class="mailsetup-tab" type="button" role="tab" aria-selected="false" data-tab="vacation">休假回复</button>
+      </div>
+      <div id="ms-body"></div>
+    </div>`;
+  const body = root.querySelector('#ms-body');
+  const show = (tab) => {
+    root.querySelectorAll('.mailsetup-tab').forEach((b) => {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    if (tab === 'vacation') mountVacationPanel(body, ctx);
+    else mountFiltersPanel(body, ctx);
+  };
+  root.querySelectorAll('.mailsetup-tab').forEach((b) => {
+    b.addEventListener('click', () => show(b.dataset.tab));
+  });
+  show('filters');
 }

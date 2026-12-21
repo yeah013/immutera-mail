@@ -5,11 +5,11 @@ import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
   renderTemplates, renderWebhooks, renderTenants, renderSecurity, renderArchive, renderDLP, renderCrypto,
-} from './admin.js?v=1.9.4';
-import { renderMail, teardownMail } from './mail.js?v=1.9.4';
-import { renderContacts } from './contacts.js?v=1.9.4';
-import { renderCalendar } from './calendar.js?v=1.9.4';
-import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.9.4';
+} from './admin.js?v=1.9.5';
+import { renderMail, renderMailSettings, teardownMail } from './mail.js?v=1.9.5';
+import { renderContacts } from './contacts.js?v=1.9.5';
+import { renderCalendar } from './calendar.js?v=1.9.5';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.9.5';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -127,7 +127,7 @@ function renderOffline(err) {
         <div class="sub">已从本机缓存打开应用外壳。邮件内容不会离线缓存在设备上，恢复网络后即可重新连接。</div>
         <div class="offline-err">${esc(err && err.status ? err.message : '无法连接服务器，请检查网络后重试')}</div>
         <button class="btn primary block" id="offline-retry" type="button">重新连接</button>
-        <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.4</span></div>
+        <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.5</span></div>
       </div>
     </div>`;
   app.querySelector('#offline-retry').addEventListener('click', () => location.reload());
@@ -184,7 +184,7 @@ function renderLogin() {
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
           <div id="sso-box" class="sso-box" hidden></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.4</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.5</span></div>
         </div>
       </main>
     </div>`;
@@ -303,7 +303,7 @@ function renderMFA(challengeId, address = '') {
             <button class="btn block" type="submit" id="mfa-submit">验 证</button>
           </form>
           <div class="meta-row" style="margin-top:12px"><a href="/#/login" id="mfa-back" style="color:var(--brand);text-decoration:none">使用其他账号重新登录</a></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.4</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.5</span></div>
         </div>
       </main>
     </div>`;
@@ -359,7 +359,8 @@ const VIEWS = {
   dlp: { label: 'DLP 与审批', icon: ICON.dlp, title: 'DLP 与外发审批', admin: true, render: renderDLP },
   crypto: { label: '加密与认证', icon: ICON.crypto, title: '加密与认证', admin: true, render: renderCrypto },
   security: { label: '安全中心', icon: ICON.shield, title: '安全中心', render: renderSecurity },
-  settings: { label: '设置', icon: ICON.gear, title: '设置', admin: true, render: renderSettings },
+  mailsettings: { label: '邮箱设置', icon: ICON.template, title: '邮箱设置', render: renderMailSettings },
+  settings: { label: '系统设置', icon: ICON.gear, title: '系统设置', admin: true, render: renderSettings },
 };
 
 let shellState = { address: '', view: 'mail', isAdmin: false, isSuper: false, isAuditor: false, tenantId: '', tenantName: '', isTenantAdmin: false };
@@ -402,21 +403,22 @@ function renderShell(address, isAdmin = false, session = {}) {
   const navItem = ([key, v]) => `
     <button class="nav-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`;
   const primaryItems = NAV_PRIMARY.filter((key) => allowedMap.has(key)).map((key) => navItem([key, VIEWS[key]])).join('');
+  const FOOTER_VIEWS = ['mailsettings', 'settings'];
+  const footerItems = FOOTER_VIEWS.filter((key) => allowedMap.has(key)).map((key) => navItem([key, VIEWS[key]])).join('');
   const groupedKeys = new Set();
   const navGroups = NAV_GROUPS.map((g) => {
     const entries = g.views.filter((key) => allowedMap.has(key)).map((key) => [key, VIEWS[key]]);
     entries.forEach(([key]) => groupedKeys.add(key));
     return entries.length ? { ...g, entries } : null;
   }).filter(Boolean);
-  const leftoverItems = allowed.filter(([key]) => !NAV_PRIMARY.includes(key) && key !== 'settings' && !groupedKeys.has(key));
+  const leftoverItems = allowed.filter(([key]) => !NAV_PRIMARY.includes(key) && !FOOTER_VIEWS.includes(key) && !groupedKeys.has(key));
   if (leftoverItems.length) navGroups.push({ id: 'more', label: '更多功能', icon: ICON.grid, entries: leftoverItems });
   const groupsHtml = navGroups.map((g) => `
     <div class="nav-group" data-group="${g.id}">
       <button class="nav-item nav-group-toggle" type="button" aria-expanded="false" aria-controls="nav-group-${g.id}">${g.icon}<span>${g.label}</span><span class="nav-caret" aria-hidden="true"></span></button>
       <div class="nav-group-menu" id="nav-group-${g.id}" hidden>${g.entries.map(navItem).join('')}</div>
     </div>`).join('');
-  const settingsItem = allowedMap.has('settings') ? navItem(['settings', VIEWS.settings]) : '';
-  const items = primaryItems + groupsHtml + settingsItem;
+  const items = primaryItems + groupsHtml + footerItems;
   const extraItems = allowed.filter(([key]) => !MOBILE_PRIMARY.includes(key)).map(([key, v]) => `
     <button class="mob-more-item" data-view="${key}">${v.icon}<span>${v.label}</span></button>`).join('');
 
@@ -465,7 +467,7 @@ function renderShell(address, isAdmin = false, session = {}) {
           <div class="mob-more-row"><span>配色主题</span>${themeDots()}</div>
           <button class="btn block" id="mob-pwa-btn">${ICON.bell}<span>安装 App 与通知</span></button>
           <button class="btn ghost block mob-logout" id="mob-logout">${ICON.logout}<span>退出登录</span></button>
-          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.9.4</span></div>
+          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.9.5</span></div>
         </div>
       </section>
       <div class="toasts" id="toasts"></div>
