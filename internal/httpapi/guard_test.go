@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,7 +60,15 @@ func TestVerifyAndRevocation(t *testing.T) {
 	if _, _, ok := s.verifyRaw(tok); !ok {
 		t.Fatal("verifyRaw should ignore the revocation list")
 	}
-	tampered := tok[:len(tok)-2] + "xx"
+	dot := strings.IndexByte(tok, '.')
+	if dot < 0 || dot+1 >= len(tok) {
+		t.Fatalf("malformed token: %q", tok)
+	}
+	repl := byte('A')
+	if tok[dot+1] == 'A' {
+		repl = 'B'
+	}
+	tampered := tok[:dot+1] + string(repl) + tok[dot+2:]
 	if _, _, ok := s.verify(tampered); ok {
 		t.Fatal("tampered token must be rejected")
 	}
