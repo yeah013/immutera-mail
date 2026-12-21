@@ -51,9 +51,14 @@ stages:
           echo "Downloading build artifact..."
           curl -fsSL --retry 3 -o /tmp/bundle.tgz "${BUILD_ARTIFACT}"
           rm -rf /tmp/bundle && mkdir -p /tmp/bundle
-          tar -xzf /tmp/bundle.tgz -C /tmp/bundle
-          RELEASE=$(find /tmp/bundle -name release.tgz -type f | head -n1)
-          if [ -z "$RELEASE" ]; then echo "release.tgz not found"; exit 1; fi
+          RELEASE=""
+          if tar -tzf /tmp/bundle.tgz | grep -Eq '^(\./)?(dist/)?release\.tgz$'; then
+            tar -xzf /tmp/bundle.tgz -C /tmp/bundle
+            RELEASE=$(find /tmp/bundle -name release.tgz -type f | head -n1)
+          elif tar -tzf /tmp/bundle.tgz | grep -q 'immutera-mail-gateway'; then
+            RELEASE=/tmp/bundle.tgz
+          fi
+          if [ -z "$RELEASE" ]; then echo "release.tgz not found in artifact"; exit 1; fi
           echo "Deploying $(tar -tzf "$RELEASE" | head -5)..."
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           if [ -n "${IM_DEPLOY_KEY_B64:-}" ]; then
