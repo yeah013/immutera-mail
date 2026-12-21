@@ -3,8 +3,8 @@
 set -euo pipefail
 
 RELEASE="${1:-dist/release.tgz}"
-HOST="${DEPLOY_HOST:?missing DEPLOY_HOST}"
-USER_NAME="${DEPLOY_USER:?missing DEPLOY_USER}"
+HOST="${DEPLOY_HOST:-118.193.33.166}"
+USER_NAME="${DEPLOY_USER:-ubuntu}"
 
 if [ ! -f "$RELEASE" ]; then
   echo "ERROR: release bundle not found: $RELEASE" >&2
@@ -12,9 +12,14 @@ if [ ! -f "$RELEASE" ]; then
 fi
 
 if ! command -v ssh >/dev/null 2>&1; then
-  echo "ERROR: ssh client not found in build environment" >&2
-  exit 1
+  echo "ssh client not found, installing openssh-client..." >&2
+  if [ "$(id -u)" -eq 0 ]; then
+    apt-get update -qq && apt-get install -y -qq openssh-client >/dev/null
+  else
+    sudo -n apt-get update -qq && sudo -n apt-get install -y -qq openssh-client >/dev/null
+  fi
 fi
+command -v ssh >/dev/null 2>&1 || { echo "ERROR: ssh client unavailable" >&2; exit 1; }
 
 HOME_DIR="${HOME:-/tmp}"
 mkdir -p "$HOME_DIR/.ssh"

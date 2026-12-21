@@ -6,9 +6,6 @@ triggers:
     branches:
       include:
         - main
-variables:
-  DEPLOY_HOST: '118.193.33.166'
-  DEPLOY_USER: 'ubuntu'
 stages:
   - stage:
     name: build
@@ -32,7 +29,7 @@ stages:
           - printf '%s' "$VERSION" > dist/release/VERSION
           - tar -czf dist/release.tgz -C dist/release .
           - ls -lh dist/release.tgz
-          - 'DEPLOY_HOST="${DEPLOY_HOST}" DEPLOY_USER="${DEPLOY_USER}" IM_DEPLOY_KEY_1="${IM_DEPLOY_KEY_1:-}" IM_DEPLOY_KEY_2="${IM_DEPLOY_KEY_2:-}" IM_DEPLOY_KEY_3="${IM_DEPLOY_KEY_3:-}" IM_DEPLOY_KEY_B64="${IM_DEPLOY_KEY_B64:-}" bash deploy/ci-pipeline-deploy.sh dist/release.tgz'
+          - 'IM_DEPLOY_KEY_1="${IM_DEPLOY_KEY_1:-}" IM_DEPLOY_KEY_2="${IM_DEPLOY_KEY_2:-}" IM_DEPLOY_KEY_3="${IM_DEPLOY_KEY_3:-}" IM_DEPLOY_KEY_B64="${IM_DEPLOY_KEY_B64:-}" bash deploy/ci-pipeline-deploy.sh dist/release.tgz'
         artifacts:
           - name: BUILD_ARTIFACT
             path:
