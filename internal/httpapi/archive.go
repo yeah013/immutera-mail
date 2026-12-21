@@ -607,6 +607,18 @@ func (s *Server) runArchiveRetention(ctx context.Context) {
 	}
 }
 
+// csvSafeCell 防止表格软件把以公式前缀开头的字段当作公式执行。
+func csvSafeCell(v string) string {
+	if v == "" {
+		return v
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
+}
+
 // ---------- HTTP 接口 ----------
 
 func parseArchiveFilter(r *http.Request) (archive.Filter, error) {
@@ -757,7 +769,12 @@ func (s *Server) handleArchiveSync(w http.ResponseWriter, r *http.Request, actor
 	var body struct {
 		TenantID string `json:"tenant_id"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&body)
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "BAD_JSON", "请求体格式不正确")
+			return
+		}
+	}
 	tenantID := sc.TenantID
 	if sc.Super {
 		tenantID = strings.TrimSpace(body.TenantID)
@@ -1038,11 +1055,15 @@ func (s *Server) handleArchiveExport(w http.ResponseWriter, r *http.Request, act
 		_ = cw.Write([]string{"id", "tenant_id", "account", "direction", "received_at", "archived_at",
 			"subject", "from", "to", "cc", "size_bytes", "has_attachment", "legal_hold", "raw_sha256", "rfc_message_id"})
 		for _, rec := range records {
-			_ = cw.Write([]string{rec.ID, rec.TenantID, rec.Account, rec.Direction,
+			row := []string{rec.ID, rec.TenantID, rec.Account, rec.Direction,
 				rec.ReceivedAt.Format(time.RFC3339), rec.ArchivedAt.Format(time.RFC3339),
 				rec.Subject, strings.Join(rec.From, "; "), strings.Join(rec.To, "; "), strings.Join(rec.Cc, "; "),
 				strconv.FormatInt(rec.Size, 10), strconv.FormatBool(rec.HasAttachment), strconv.FormatBool(rec.LegalHold),
-				rec.RawSHA256, rec.RFCMessageID})
+				rec.RawSHA256, rec.RFCMessageID}
+			for i := range row {
+				row[i] = csvSafeCell(row[i])
+			}
+			_ = cw.Write(row)
 		}
 		cw.Flush()
 	case "json":

@@ -461,7 +461,7 @@ func (s *Server) handlePushSubscribe(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 	addr := strings.ToLower(strings.TrimSpace(actor))
-	pwd, ok := s.creds.Get(addr)
+	pwd, ok := s.vaultSecret(r, addr)
 	if !ok || strings.TrimSpace(pwd) == "" {
 		writeErr(w, http.StatusUnauthorized, "RELOGIN_REQUIRED", "登录凭据已过期，请重新登录后再开启通知")
 		return

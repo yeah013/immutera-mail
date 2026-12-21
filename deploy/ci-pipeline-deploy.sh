@@ -86,7 +86,7 @@ fi
 echo "[ci] deploying $(du -h "$RELEASE" | cut -f1) bundle to ${USER_NAME}@${HOST}..."
 ssh -i "$KEY" \
   -o BatchMode=yes \
-  -o StrictHostKeyChecking=no \
+  -o StrictHostKeyChecking=accept-new \
   -o UserKnownHostsFile=/dev/null \
   -o IdentitiesOnly=yes \
   -o ConnectTimeout=20 \

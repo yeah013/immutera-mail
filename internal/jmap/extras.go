@@ -215,11 +215,8 @@ func (m *MailService) CancelSubmission(ctx context.Context, id string) error {
 	if msg := setErrorDetail(upd[0].Args, "notUpdated"); msg != "" {
 		return fmt.Errorf("%w: %s", ErrConflict, msg)
 	}
-	if emailID != "" {
-		_, _ = m.User.do(ctx, using, [][]any{{"Email/set", map[string]any{
-			"accountId": m.AccountID, "destroy": []string{emailID},
-		}, "d"}})
-	}
+	// 只取消 FUTURERELEASE 提交，不销毁邮件本体：撤回定时发送后保留原邮件供用户编辑重发。
+	_ = emailID
 	return nil
 }
 

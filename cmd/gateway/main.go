@@ -28,6 +28,8 @@ func main() {
 		Addr:              cfg.Listen,
 		Handler:           httpapi.New(cfg, webDir).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		WriteTimeout:      15 * time.Minute,
 		IdleTimeout:       90 * time.Second,
 	}
 

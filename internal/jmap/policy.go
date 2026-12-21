@@ -14,6 +14,9 @@ const dayMillis = 24 * 60 * 60 * 1000
 // dailyLimit<=0 时删除该账号的规则。引擎超限时会把投递延迟到下一周期，不会丢信。
 func (a *Admin) SyncAccountThrottle(ctx context.Context, addr string, dailyLimit int) error {
 	addr = strings.ToLower(strings.TrimSpace(addr))
+	if strings.Contains(addr, "'") {
+		return fmt.Errorf("%w: 账号地址包含不支持的字符", ErrBadPayload)
+	}
 	desc := accountThrottlePrefix + addr
 	_, res, err := a.call(ctx, methodCall{
 		name: "x:MtaOutboundThrottle/get",

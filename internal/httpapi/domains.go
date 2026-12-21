@@ -52,6 +52,18 @@ func (s *Server) actor(r *http.Request) (string, bool) {
 	return addr, true
 }
 
+// vaultSecret 优先按当前会话票据取凭据，避免同账号多设备互相覆盖；兼容测试的按地址注入。
+func (s *Server) vaultSecret(r *http.Request, address string) (string, bool) {
+	if r != nil {
+		if c, err := r.Cookie(sessionCookie); err == nil {
+			if pwd, ok := s.creds.GetSession(c.Value); ok {
+				return pwd, true
+			}
+		}
+	}
+	return s.creds.Get(address)
+}
+
 // apiError 把内部错误映射为稳定的状态码与错误码，前端据此展示。
 func apiError(w http.ResponseWriter, err error) {
 	var fe *validate.FieldError

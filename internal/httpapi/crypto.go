@@ -126,10 +126,11 @@ func (s *Server) handleCryptoOverview(w http.ResponseWriter, r *http.Request, ac
 		})
 	}
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i]["address"].(string) < accounts[j]["address"].(string) })
+	contacts := s.registry.ListCryptoContacts(tid)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tenant_id": tid, "identities": views, "contacts": s.registry.ListCryptoContacts(),
+		"tenant_id": tid, "identities": views, "contacts": contacts,
 		"accounts": accounts, "modes": validCryptoModes,
-		"stats": map[string]any{"identities": len(ids), "smime_ready": smimeReady, "pgp_ready": pgpReady, "contacts": len(s.registry.ListCryptoContacts())},
+		"stats": map[string]any{"identities": len(ids), "smime_ready": smimeReady, "pgp_ready": pgpReady, "contacts": len(contacts)},
 		"transport": map[string]any{
 			"force_https": s.cfg.ForceHTTPS, "mta_sts_mode": s.cfg.MTASTSMode,
 			"mta_sts_mx": s.cfg.MTASTSMX, "mta_sts_max_age": s.cfg.MTASTSMaxAge,
@@ -446,8 +447,10 @@ func (s *Server) handleCryptoContactPut(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusForbidden, "FORBIDDEN", "仅管理员可以维护联系人公钥/证书")
 		return
 	}
+	sc := s.adminScope(actor)
 	var in struct {
 		Email    string `json:"email"`
+		TenantID string `json:"tenant_id"`
 		Protocol string `json:"protocol"`
 		Material string `json:"material"`
 	}
@@ -463,7 +466,14 @@ func (s *Server) handleCryptoContactPut(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
-	contact := store.CryptoContact{Email: email, Protocol: proto, Material: strings.TrimSpace(in.Material), UpdatedBy: actor}
+	tid := strings.TrimSpace(sc.TenantID)
+	if sc.Super {
+		tid = strings.TrimSpace(in.TenantID)
+		if tid == "" {
+			tid = "default"
+		}
+	}
+	contact := store.CryptoContact{Email: email, TenantID: tid, Protocol: proto, Material: strings.TrimSpace(in.Material), UpdatedBy: actor}
 	switch proto {
 	case "smime":
 		_, info, err := mailcrypto.ParseSMIMECertificate(in.Material)
@@ -506,7 +516,15 @@ func (s *Server) handleCryptoContactDelete(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(r.PathValue("email")))
-	s.registry.DeleteCryptoContact(email)
+	sc := s.adminScope(actor)
+	tid := strings.TrimSpace(sc.TenantID)
+	if sc.Super {
+		tid = strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+		if tid == "" {
+			tid = "default"
+		}
+	}
+	s.registry.DeleteCryptoContact(tid, email)
 	s.registry.AppendAudit(store.Audit{Actor: actor, Action: "crypto.contact_delete", Target: email, Result: "ok"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -545,12 +563,12 @@ func (s *Server) loadPGPIdentity(addr string) (*mailcrypto.PGPIdentity, error) {
 	return ident, nil
 }
 
-func (s *Server) lookupSMIMECert(email string) (*x509.Certificate, error) {
+func (s *Server) lookupSMIMECert(tenantID, email string) (*x509.Certificate, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	var pemText string
 	if id, ok := s.registry.GetCryptoIdentity(email); ok && id.SMIME != nil {
 		pemText = id.SMIME.CertPEM
-	} else if c, ok := s.registry.GetCryptoContact(email); ok && c.Protocol == "smime" {
+	} else if c, ok := s.registry.GetCryptoContact(tenantID, email); ok && c.Protocol == "smime" {
 		pemText = c.Material
 	}
 	if strings.TrimSpace(pemText) == "" {
@@ -566,12 +584,12 @@ func (s *Server) lookupSMIMECert(email string) (*x509.Certificate, error) {
 	return cert, nil
 }
 
-func (s *Server) lookupPGPEntity(email string) (*pgp.Entity, error) {
+func (s *Server) lookupPGPEntity(tenantID, email string) (*pgp.Entity, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	var armorText string
 	if id, ok := s.registry.GetCryptoIdentity(email); ok && id.PGP != nil {
 		armorText = id.PGP.PublicArmor
-	} else if c, ok := s.registry.GetCryptoContact(email); ok && c.Protocol == "pgp" {
+	} else if c, ok := s.registry.GetCryptoContact(tenantID, email); ok && c.Protocol == "pgp" {
 		armorText = c.Material
 	}
 	if strings.TrimSpace(armorText) == "" {
@@ -636,6 +654,7 @@ func (s *Server) buildCryptoRaw(ctx context.Context, svc *jmap.MailService, mail
 		return nil, errors.New("未指定加密方式")
 	}
 	opts := mailcrypto.Options{Protocol: proto, Sign: sign, Encrypt: encrypt}
+	tenantID := s.registry.TenantOfAddress(actor)
 	switch proto {
 	case "smime":
 		if sign {
@@ -654,7 +673,7 @@ func (s *Server) buildCryptoRaw(ctx context.Context, svc *jmap.MailService, mail
 					continue
 				}
 				seen[email] = true
-				cert, err := s.lookupSMIMECert(email)
+				cert, err := s.lookupSMIMECert(tenantID, email)
 				if err != nil {
 					return nil, err
 				}
@@ -678,7 +697,7 @@ func (s *Server) buildCryptoRaw(ctx context.Context, svc *jmap.MailService, mail
 					continue
 				}
 				seen[email] = true
-				ent, err := s.lookupPGPEntity(email)
+				ent, err := s.lookupPGPEntity(tenantID, email)
 				if err != nil {
 					return nil, err
 				}
@@ -765,7 +784,7 @@ func (s *Server) handleMailDecrypt(w http.ResponseWriter, r *http.Request, actor
 			addPub(idt.PGP.PublicArmor)
 		}
 	}
-	for _, c := range s.registry.ListCryptoContacts() {
+	for _, c := range s.registry.ListCryptoContacts(s.registry.TenantOfAddress(actor)) {
 		if c.Protocol == "pgp" {
 			addPub(c.Material)
 		}

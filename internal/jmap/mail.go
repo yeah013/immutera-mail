@@ -516,7 +516,14 @@ func (m *MailService) ThreadEmails(ctx context.Context, threadID string) ([]Mess
 		items[i].ThreadID = threadID
 		items[i].ThreadCount = len(items)
 	}
-	sort.SliceStable(items, func(i, j int) bool { return items[i].ReceivedAt < items[j].ReceivedAt })
+	sort.SliceStable(items, func(i, j int) bool {
+		ti, oki := parseSortTimestamp(items[i].ReceivedAt)
+		tj, okj := parseSortTimestamp(items[j].ReceivedAt)
+		if oki && okj && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return items[i].ReceivedAt < items[j].ReceivedAt
+	})
 	return items, nil
 }
 
@@ -1123,4 +1130,17 @@ func expandTemplate(tmpl string, vars map[string]string) (string, error) {
 		return "", ErrBadPayload
 	}
 	return u.String(), nil
+}
+
+// parseSortTimestamp 按真实时间解析 RFC3339 时间戳，避免不同时区偏移字符串按字典序误排。
+func parseSortTimestamp(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
 }

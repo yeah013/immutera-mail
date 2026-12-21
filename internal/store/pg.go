@@ -39,32 +39,48 @@ CREATE TABLE IF NOT EXISTS immutera_mail_registry (
 	return db, nil
 }
 
-func (r *Registry) loadDB() ([]byte, bool, error) {
+var errSnapshotConflict = errors.New("registry snapshot revision conflict")
+
+func (r *Registry) loadDB() ([]byte, int64, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	var raw []byte
-	err := r.db.QueryRowContext(ctx, `SELECT data FROM immutera_mail_registry WHERE id = 1`).Scan(&raw)
+	var revision int64
+	err := r.db.QueryRowContext(ctx, `SELECT data, revision FROM immutera_mail_registry WHERE id = 1`).Scan(&raw, &revision)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
-	return raw, true, nil
+	return raw, revision, true, nil
 }
 
-func (r *Registry) saveDB(raw []byte) error {
+func (r *Registry) saveDB(raw []byte, expectedRevision int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	_, err := r.db.ExecContext(ctx, `
+	if expectedRevision <= 0 {
+		res, err := r.db.ExecContext(ctx, `
 INSERT INTO immutera_mail_registry (id, data, revision, updated_at)
 VALUES (1, $1::jsonb, 1, now())
-ON CONFLICT (id) DO UPDATE
-SET data = EXCLUDED.data,
-    revision = immutera_mail_registry.revision + 1,
-    updated_at = now()`, string(raw))
+ON CONFLICT (id) DO NOTHING`, string(raw))
+		if err != nil {
+			return fmt.Errorf("save snapshot: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return fmt.Errorf("%w: snapshot already created by another instance", errSnapshotConflict)
+		}
+		return nil
+	}
+	res, err := r.db.ExecContext(ctx, `
+UPDATE immutera_mail_registry
+SET data = $1::jsonb, revision = revision + 1, updated_at = now()
+WHERE id = 1 AND revision = $2`, string(raw), expectedRevision)
 	if err != nil {
 		return fmt.Errorf("save snapshot: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("%w: expected revision %d", errSnapshotConflict, expectedRevision)
 	}
 	return nil
 }

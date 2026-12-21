@@ -2,6 +2,7 @@
 package config
 
 import (
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -9,7 +10,7 @@ import (
 
 // Config 是网关的最小配置集。引擎地址为空时网关仍可启动，只提供静态前端与健康检查。
 type Config struct {
-	Listen    string // 监听地址，如 :8443
+	Listen    string // 监听地址，如 127.0.0.1:18444
 	EngineURL string // 邮件引擎根地址，如 http://127.0.0.1:8080
 	Brand     string // 品牌标识：决定前端读取的品牌包
 	Version   string // 构建版本
@@ -69,18 +70,18 @@ type Config struct {
 
 func Load() Config {
 	return Config{
-		Listen:                 env("IM_LISTEN", ":8443"),
+		Listen:                 env("IM_LISTEN", "127.0.0.1:18444"),
 		EngineURL:              strings.TrimRight(env("IM_ENGINE_URL", ""), "/"),
 		Brand:                  env("IM_BRAND", "immutera"),
-		Version:                env("IM_VERSION", "0.6.0-m2"),
+		Version:                env("IM_VERSION", "1.9.1"),
 		Secret:                 env("IM_SECRET", ""),
 		EngineAccount:          env("IM_ENGINE_ACCOUNT", ""),
 		EngineUser:             env("IM_ENGINE_USER", ""),
 		EnginePass:             env("IM_ENGINE_PASS", ""),
-		StateFile:              env("IM_STATE_FILE", ""),
+		StateFile:              env("IM_STATE_FILE", "/var/lib/immutera-mail/registry.json"),
 		DBURL:                  strings.TrimSpace(env("IM_DB_URL", "")),
-		DevMode:                env("IM_DEV", "") == "1",
-		CloudDir:               env("IM_CLOUD_DIR", ""),
+		DevMode:                envBool("IM_DEV", false),
+		CloudDir:               env("IM_CLOUD_DIR", "/var/lib/immutera-mail/cloud"),
 		CloudMaxBytes:          int64(envInt("IM_CLOUD_MAX_BYTES", 2<<30)),
 		CloudTTLHours:          envInt("IM_CLOUD_TTL_HOURS", 168),
 		PublicURL:              strings.TrimRight(env("IM_PUBLIC_URL", ""), "/"),
@@ -90,25 +91,25 @@ func Load() Config {
 		S3Bucket:               env("IM_S3_BUCKET", ""),
 		S3AccessKey:            env("IM_S3_ACCESS_KEY", ""),
 		S3SecretKey:            env("IM_S3_SECRET_KEY", ""),
-		S3PathStyle:            env("IM_S3_PATH_STYLE", "1") != "0",
+		S3PathStyle:            envBool("IM_S3_PATH_STYLE", true),
 		VAPIDPublicKey:         strings.TrimSpace(env("IM_VAPID_PUBLIC_KEY", "")),
 		VAPIDPrivateKey:        strings.TrimSpace(env("IM_VAPID_PRIVATE_KEY", "")),
 		VAPIDSubject:           strings.TrimSpace(env("IM_VAPID_SUBJECT", "mailto:noreply@ysdv.cn")),
 		VAPIDKeyFile:           strings.TrimSpace(env("IM_VAPID_KEY_FILE", "")),
 		PushPollSeconds:        envInt("IM_PUSH_POLL_SECONDS", 8),
-		PushAllowInsecure:      env("IM_PUSH_ALLOW_INSECURE", "") == "1",
+		PushAllowInsecure:      envBool("IM_PUSH_ALLOW_INSECURE", false),
 		OIDCIssuer:             strings.TrimRight(strings.TrimSpace(env("IM_OIDC_ISSUER", "")), "/"),
 		OIDCClientID:           strings.TrimSpace(env("IM_OIDC_CLIENT_ID", "")),
 		OIDCClientSecret:       env("IM_OIDC_CLIENT_SECRET", ""),
 		OIDCRedirectURL:        strings.TrimRight(strings.TrimSpace(env("IM_OIDC_REDIRECT_URL", "")), "/"),
 		OIDCScopes:             strings.TrimSpace(env("IM_OIDC_SCOPES", "openid email profile")),
 		OIDCLabel:              env("IM_OIDC_LABEL", "企业 SSO 登录"),
-		ForceHTTPS:             env("IM_FORCE_HTTPS", "") == "1",
+		ForceHTTPS:             envBool("IM_FORCE_HTTPS", false),
 		MTASTSMode:             strings.TrimSpace(env("IM_MTA_STS_MODE", "testing")),
 		MTASTSMX:               strings.TrimSpace(env("IM_MTA_STS_MX", "")),
 		MTASTSMaxAge:           envInt("IM_MTA_STS_MAX_AGE", 86400),
-		ArchiveEnabled:         env("IM_ARCHIVE_ENABLED", "1") != "0",
-		ArchiveDir:             env("IM_ARCHIVE_DIR", "archive-data"),
+		ArchiveEnabled:         envBool("IM_ARCHIVE_ENABLED", true),
+		ArchiveDir:             env("IM_ARCHIVE_DIR", "/var/lib/immutera-mail/archive"),
 		ArchivePollSeconds:     envInt("IM_ARCHIVE_POLL_SECONDS", 20),
 		ArchiveRetentionYears:  envInt("IM_ARCHIVE_RETENTION_YEARS", 5),
 		ArchiveMaxMessageBytes: int64(envInt("IM_ARCHIVE_MAX_MESSAGE_BYTES", 64<<20)),
@@ -120,6 +121,19 @@ func env(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func envBool(k string, def bool) bool {
+	raw, ok := os.LookupEnv(k)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return def
+	}
+	v, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		log.Printf("[config] %s=%q 不是有效布尔值，按默认值 %v 处理", k, raw, def)
+		return def
+	}
+	return v
 }
 
 func envInt(k string, def int) int {

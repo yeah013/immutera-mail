@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -317,6 +318,7 @@ type Registry struct {
 	dlpApprovals     []*DLPApproval
 	cryptoIdentities map[string]*CryptoIdentity
 	cryptoContacts   map[string]*CryptoContact
+	revision         int64 // PostgreSQL 快照版本号，用于乐观锁防止多实例互相覆盖
 }
 
 type persistedState struct {
@@ -390,10 +392,11 @@ func NewWithDB(auditMax int, statePath, dbURL string) *Registry {
 		}
 	}
 	if r.db != nil {
-		raw, ok, err := r.loadDB()
+		raw, rev, ok, err := r.loadDB()
 		if err != nil {
 			log.Printf("[store] 读取 PostgreSQL 快照失败: %v", err)
 		} else if ok {
+			r.revision = rev
 			if err := r.decodeState(raw); err != nil {
 				log.Printf("[store] PostgreSQL 快照损坏，已忽略: %v", err)
 			} else {
@@ -435,7 +438,12 @@ func (r *Registry) load() bool {
 		return false
 	}
 	if err := r.decodeState(raw); err != nil {
-		log.Printf("[store] 状态文件损坏，已忽略: %v", err)
+		backup := fmt.Sprintf("%s.corrupt-%d", r.path, time.Now().Unix())
+		if renameErr := os.Rename(r.path, backup); renameErr != nil {
+			log.Printf("[store] 状态文件损坏且备份失败: decode=%v rename=%v", err, renameErr)
+		} else {
+			log.Printf("[store] 状态文件损坏，原文件已备份至 %s: %v", backup, err)
+		}
 		return false
 	}
 	return true
@@ -607,7 +615,8 @@ func (r *Registry) decodeState(raw []byte) error {
 		if c.Email == "" {
 			continue
 		}
-		r.cryptoContacts[c.Email] = &c
+		c.TenantID = normalizeTenantID(c.TenantID)
+		r.cryptoContacts[cryptoContactKey(c.TenantID, c.Email)] = &c
 	}
 	return nil
 }
@@ -717,7 +726,9 @@ func (r *Registry) saveLocked() {
 		st.CryptoIdentities = append(st.CryptoIdentities, cloneCryptoIdentity(*id))
 	}
 	for _, c := range r.cryptoContacts {
-		st.CryptoContacts = append(st.CryptoContacts, cloneCryptoContact(*c))
+		cc := cloneCryptoContact(*c)
+		cc.TenantID = normalizeTenantID(cc.TenantID)
+		st.CryptoContacts = append(st.CryptoContacts, cc)
 	}
 	sort.Slice(st.DLPApprovals, func(i, j int) bool { return st.DLPApprovals[i].CreatedAt.Before(st.DLPApprovals[j].CreatedAt) })
 	sort.Slice(st.Tenants, func(i, j int) bool { return st.Tenants[i].ID < st.Tenants[j].ID })
@@ -732,14 +743,24 @@ func (r *Registry) saveLocked() {
 	sort.Slice(st.PushAccounts, func(i, j int) bool { return st.PushAccounts[i].Address < st.PushAccounts[j].Address })
 	sort.Slice(st.AccountSecurity, func(i, j int) bool { return st.AccountSecurity[i].Address < st.AccountSecurity[j].Address })
 	sort.Slice(st.CryptoIdentities, func(i, j int) bool { return st.CryptoIdentities[i].Address < st.CryptoIdentities[j].Address })
-	sort.Slice(st.CryptoContacts, func(i, j int) bool { return st.CryptoContacts[i].Email < st.CryptoContacts[j].Email })
+	sort.Slice(st.CryptoContacts, func(i, j int) bool {
+		if st.CryptoContacts[i].TenantID == st.CryptoContacts[j].TenantID {
+			return st.CryptoContacts[i].Email < st.CryptoContacts[j].Email
+		}
+		return st.CryptoContacts[i].TenantID < st.CryptoContacts[j].TenantID
+	})
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		log.Printf("[store] 序列化状态失败: %v", err)
 		return
 	}
 	if r.db != nil {
-		if err := r.saveDB(raw); err == nil {
+		if err := r.saveDB(raw, r.revision); err == nil {
+			r.revision++
+			return
+		} else if errors.Is(err, errSnapshotConflict) {
+			// 乐观锁冲突：说明另一实例已更新快照，拒绝用旧状态覆盖，也不回退写本地文件。
+			log.Printf("[store] PostgreSQL 快照版本冲突，本次写入已放弃: %v", err)
 			return
 		} else {
 			log.Printf("[store] 写入 PostgreSQL 失败，回退状态文件: %v", err)
@@ -982,6 +1003,14 @@ func (r *Registry) DeleteAccount(addr string) error {
 	}
 	delete(r.accounts, key)
 	delete(r.sendCounts, key)
+	delete(r.sieveRules, key)
+	delete(r.vacations, key)
+	delete(r.pushAccounts, key)
+	for id, ps := range r.pushSubs {
+		if strings.ToLower(strings.TrimSpace(ps.Address)) == key {
+			delete(r.pushSubs, id)
+		}
+	}
 	r.saveLocked()
 	return nil
 }

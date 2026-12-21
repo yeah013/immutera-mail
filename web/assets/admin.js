@@ -2768,6 +2768,9 @@ export async function renderArchive(root, ctx) {
         </div>
       </div>
       <form id="ar-search-form" class="ar-filter">
+        ${ctx.session?.isSuper ? `<label class="field"><span>租户 ID</span>
+          <input id="ar-tenant" class="input" placeholder="全部租户" autocomplete="off">
+        </label>` : ''}
         <label class="field" style="grid-column:span 2"><span>全文关键词</span>
           <input id="ar-q" class="input" placeholder="主题、正文、收发件人、附件名" autocomplete="off">
         </label>

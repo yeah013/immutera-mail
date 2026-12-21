@@ -456,8 +456,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		if addr, exp, ok := s.verifyRaw(c.Value); ok {
-			s.creds.Delete(addr)
+		if _, exp, ok := s.verifyRaw(c.Value); ok {
+			s.creds.DeleteSession(c.Value)
 			s.revoked.Revoke(c.Value, exp)
 		}
 	}

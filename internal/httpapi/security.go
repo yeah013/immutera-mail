@@ -74,7 +74,7 @@ func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
 func hashPassword(password string) string {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
-		salt = []byte("immutera-mail-salt-fallback")
+		panic("cannot read secure random for password salt: " + err.Error())
 	}
 	sum := pbkdf2SHA256([]byte(password), salt, passwordHashIterations, 32)
 	return fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", passwordHashIterations, base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(sum))
@@ -290,8 +290,8 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, addr, engi
 		return nil, http.StatusForbidden, "TENANT_SUSPENDED", "所属组织已停用，请联系平台管理员"
 	}
 	s.limiter.Reset(keys...)
-	s.creds.Put(addr, engineSecret, 12*time.Hour)
 	token := s.sign(addr, 12*time.Hour)
+	s.creds.PutSession(token, addr, engineSecret, 12*time.Hour)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    token,

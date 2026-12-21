@@ -476,16 +476,28 @@ func (s *Server) handleDLPOverview(w http.ResponseWriter, r *http.Request, actor
 		return
 	}
 	policy := s.registry.GetDLPPolicy(tid)
-	approvals := s.registry.ListDLPApprovals(tid, "")
+	allApprovals := s.registry.ListDLPApprovals(tid, "")
 	pending := 0
-	for _, a := range approvals {
+	pendingList := make([]store.DLPApproval, 0)
+	for _, a := range allApprovals {
 		if a.Status == "pending" {
 			pending++
+			pendingList = append(pendingList, a)
 		}
 	}
-	// 审批列表只回传最近 100 条，避免登记簿快照过大。
-	if len(approvals) > 100 {
-		approvals = approvals[:100]
+	// 所有待审批单始终返回，已处理记录仅保留最近 100 条。
+	approvals := make([]store.DLPApproval, 0, len(pendingList)+100)
+	approvals = append(approvals, pendingList...)
+	shownDecided := 0
+	for _, a := range allApprovals {
+		if a.Status == "pending" {
+			continue
+		}
+		if shownDecided >= 100 {
+			break
+		}
+		approvals = append(approvals, a)
+		shownDecided++
 	}
 	resp := map[string]any{
 		"tenant_id":                 tid,
@@ -497,7 +509,7 @@ func (s *Server) handleDLPOverview(w http.ResponseWriter, r *http.Request, actor
 		"approvals":                 approvals,
 		"presets":                   dlpPresetList,
 		"stats": map[string]any{
-			"total_approvals":   len(approvals),
+			"total_approvals":   len(allApprovals),
 			"pending_approvals": pending,
 			"rules":             len(policy.Rules),
 		},

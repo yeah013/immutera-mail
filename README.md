@@ -20,7 +20,7 @@
 数据流：
 
 ```
-浏览器 ──HTTPS──> gateway(Go, :8443) ──/jmap 反代──> engine(独立进程, :8080)
+浏览器 ──HTTPS──> gateway(Go, 127.0.0.1:18444) ──/jmap 反代──> engine(独立进程, :8080)
                       │                                  │
                       ├── 静态前端 web/                   ├── SMTP 25 / submission 587
                       ├── 会话与 RBAC                     ├── IMAP 143/993  POP3 110/995
@@ -136,11 +136,11 @@ export IM_ENGINE_URL=http://127.0.0.1:8080
 export IM_ENGINE_ACCOUNT=b
 export IM_ENGINE_USER=admin@example.com      # 引擎管理员账号（管理侧 JMAP 对象鉴权）
 export IM_ENGINE_PASS='替换为引擎管理员密码'  # 只通过环境变量注入，禁止写入仓库
-export IM_LISTEN=:8443
+export IM_LISTEN=127.0.0.1:18444
 export IM_BRAND=immutera
 go run ./cmd/gateway
 
-# 3) 打开 http://127.0.0.1:8443
+# 3) 打开 http://127.0.0.1:18444
 ```
 
 健康检查：`GET /healthz` 返回引擎可达性与版本。JMAP 反代：`/jmap/*` 与 `/api/*`（引擎管理 API 走 JMAP 对象）。

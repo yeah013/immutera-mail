@@ -58,7 +58,7 @@ func (a *mailAccess) requireCompose(w http.ResponseWriter) bool {
 func (s *Server) openMailbox(w http.ResponseWriter, r *http.Request, actor string) (*mailAccess, bool) {
 	mb := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mb")))
 	if mb == "" || mb == strings.ToLower(strings.TrimSpace(actor)) {
-		pwd, ok := s.creds.Get(actor)
+		pwd, ok := s.vaultSecret(r, actor)
 		if !ok {
 			writeErr(w, http.StatusUnauthorized, "SESSION_STALE", "会话凭据已失效，请重新登录")
 			return nil, false

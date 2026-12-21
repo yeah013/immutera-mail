@@ -1108,10 +1108,8 @@ func decodeEntityLayer(raw []byte, smime *SMIMEIdentity, pgpPriv *PGPIdentity, p
 		if err != nil {
 			return nil, fmt.Errorf("PGP 读取明文失败：%v", err)
 		}
-		res.Encrypted = true
-		if md.IsEncrypted {
-			res.Encrypted = true
-		}
+		// 仅公开密钥加密的消息 md.IsEncrypted 才为 true；纯签名消息不应误标为加密。
+		res.Encrypted = md.IsEncrypted
 		// openpgp.Encrypt 里若内联签名会有 SignedBy；我们采用 PGP/MIME 外层签名，内层可能是 multipart/signed
 		if md.IsSigned {
 			res.Signed = true

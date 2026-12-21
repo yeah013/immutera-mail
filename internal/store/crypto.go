@@ -37,6 +37,7 @@ type CryptoIdentity struct {
 // CryptoContact 是通讯录级别的收件人公钥/证书（用于给尚未配置账号身份的外部收件人加密）。
 type CryptoContact struct {
 	Email     string                `json:"email"`
+	TenantID  string                `json:"tenant_id,omitempty"`
 	Protocol  string                `json:"protocol"` // smime | pgp
 	Material  string                `json:"material"` // PEM 证书或 PGP ASCII armor 公钥
 	SMIMEInfo *mailcrypto.SMIMEInfo `json:"smime_info,omitempty"`
@@ -133,9 +134,13 @@ func (r *Registry) ListCryptoIdentities(tenantID string) []CryptoIdentity {
 	return out
 }
 
-// GetCryptoContact 读取通讯录收件人公钥/证书。
-func (r *Registry) GetCryptoContact(email string) (CryptoContact, bool) {
-	key := strings.ToLower(strings.TrimSpace(email))
+func cryptoContactKey(tenantID, email string) string {
+	return normalizeTenantID(tenantID) + "\x00" + strings.ToLower(strings.TrimSpace(email))
+}
+
+// GetCryptoContact 读取指定租户通讯录收件人公钥/证书，防止跨租户替换公钥。
+func (r *Registry) GetCryptoContact(tenantID, email string) (CryptoContact, bool) {
+	key := cryptoContactKey(tenantID, email)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if c, ok := r.cryptoContacts[key]; ok && c != nil {
@@ -144,37 +149,46 @@ func (r *Registry) GetCryptoContact(email string) (CryptoContact, bool) {
 	return CryptoContact{}, false
 }
 
-// SaveCryptoContact 保存通讯录公钥/证书。
+// SaveCryptoContact 保存通讯录公钥/证书（按租户隔离）。
 func (r *Registry) SaveCryptoContact(c CryptoContact) CryptoContact {
 	c.Email = strings.ToLower(strings.TrimSpace(c.Email))
+	c.TenantID = normalizeTenantID(c.TenantID)
 	c.Protocol = strings.ToLower(strings.TrimSpace(c.Protocol))
 	c.UpdatedAt = time.Now().UTC()
 	cp := cloneCryptoContact(c)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.cryptoContacts[cp.Email] = &cp
+	r.cryptoContacts[cryptoContactKey(cp.TenantID, cp.Email)] = &cp
 	r.saveLocked()
 	return cloneCryptoContact(cp)
 }
 
-// DeleteCryptoContact 删除通讯录公钥/证书。
-func (r *Registry) DeleteCryptoContact(email string) {
-	key := strings.ToLower(strings.TrimSpace(email))
+// DeleteCryptoContact 删除指定租户通讯录公钥/证书。
+func (r *Registry) DeleteCryptoContact(tenantID, email string) {
+	key := cryptoContactKey(tenantID, email)
 	r.mu.Lock()
 	delete(r.cryptoContacts, key)
 	r.saveLocked()
 	r.mu.Unlock()
 }
 
-// ListCryptoContacts 列出所有通讯录公钥/证书（按邮箱排序）。
-func (r *Registry) ListCryptoContacts() []CryptoContact {
+// ListCryptoContacts 列出通讯录公钥/证书（按邮箱排序）；tenantID 为空或 all 时返回全部。
+func (r *Registry) ListCryptoContacts(tenantID string) []CryptoContact {
+	tid := strings.TrimSpace(tenantID)
+	if tid != "" && tid != "all" {
+		tid = normalizeTenantID(tid)
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]CryptoContact, 0, len(r.cryptoContacts))
 	for _, c := range r.cryptoContacts {
-		if c != nil {
-			out = append(out, cloneCryptoContact(*c))
+		if c == nil {
+			continue
 		}
+		if tid != "" && tid != "all" && normalizeTenantID(c.TenantID) != tid {
+			continue
+		}
+		out = append(out, cloneCryptoContact(*c))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })
 	return out
