@@ -6,6 +6,8 @@
 
 **在线演示**：[https://mail.ysdv.cn/](https://mail.ysdv.cn/)（演示账号 `admin@mail.ysdv.cn`，密码 `admin`，登录页已自动预填；演示模式只读，所有修改仅模拟、不会保存）
 
+**演示视频**：[https://yx.ysdv.cn/assets/demo.mp4](https://yx.ysdv.cn/assets/demo.mp4)（2 分 55 秒，无旁白、内置中文字幕，完整走一遍登录 → 收件箱 → 写信 → 后台 → 部署方式）
+
 **产品官网**：[https://yx.ysdv.cn/](https://yx.ysdv.cn/) · **当前版本：v1.10.0** · **开源许可：AGPL-3.0-only** · **运行时：Go 1.23+ / PostgreSQL（可选）/ Stalwart 邮件引擎（独立进程）**
 
 ---
@@ -51,7 +53,7 @@
 
 ## 2. 界面预览
 
-> 以下截图取自 v1.10.0 在线演示环境（演示账号 `admin@mail.ysdv.cn`）；域名、账号、邮件与登录记录仅用于功能展示，演示模式下的修改不会保存，也不包含真实客户邮件正文或生产密钥。
+> 以下截图取自 v1.10.0 界面：部分来自本地 mock 引擎（示例账号 `admin@immutera.example`），部分来自在线演示环境（`admin@mail.ysdv.cn`）；域名、账号、邮件与登录记录均为功能演示数据，不包含真实客户邮件正文或生产密钥。在线演示为只读模拟，修改不会保存。
 
 ### 2.1 登录页
 
