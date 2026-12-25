@@ -1690,4 +1690,6 @@ a.mr-att:hover { border-color: var(--ink-2); background: var(--paper-2, #f3efe6)
 .demo-banner b { color: #5f3a00; }
 .demo-banner[hidden] { display: none; }
 @media (max-width: 720px) { .demo-banner { padding: 8px 12px; font-size: 12px; text-align: left; } }
-
+/* 登录页页脚：源代码链接（AGPL-3.0 第 13 条源码提供入口） */
+.foot a { color: var(--brand); text-decoration: none; }
+.foot a:hover { text-decoration: underline; }

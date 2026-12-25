@@ -4,6 +4,8 @@
 
 ![立言邮登录页](docs/screenshot-login.png)
 
+**在线演示**：[https://mail.ysdv.cn/](https://mail.ysdv.cn/)（演示账号 `admin@mail.ysdv.cn`，密码 `admin`，登录页已自动预填；演示模式只读，所有修改仅模拟、不会保存）
+
 **产品官网**：[https://yx.ysdv.cn/](https://yx.ysdv.cn/) · **当前版本：v1.10.0** · **开源许可：AGPL-3.0-only** · **运行时：Go 1.23+ / PostgreSQL（可选）/ Stalwart 邮件引擎（独立进程）**
 
 ---
@@ -49,7 +51,7 @@
 
 ## 2. 界面预览
 
-> 以下截图来自 v1.10.0 真实界面，使用 `*.example` 虚构演示数据，不代表任何真实客户或生产数据。
+> 以下截图取自 v1.10.0 在线演示环境（演示账号 `admin@mail.ysdv.cn`）；域名、账号、邮件与登录记录仅用于功能展示，演示模式下的修改不会保存，也不包含真实客户邮件正文或生产密钥。
 
 ### 2.1 登录页
 
@@ -103,11 +105,21 @@
 
 ![安全中心](docs/screenshot-security.png)
 
+### 2.9 归档与 eDiscovery
+
+旁路归档把邮件原文按只追加方式写入归档目录，支持按发件人、收件人、时间范围、关键词与保留策略检索；管理台提供归档检索、命中统计、原文导出与审计留痕，并与在线权限、租户范围保持一致。
+
+![归档与 eDiscovery](docs/screenshot-archive.png)
+
 ---
 
 ## 3. 架构设计
 
 ### 3.1 进程与数据流
+
+![立言邮架构总览](docs/architecture.png)
+
+上图展示协议入口、控制面、引擎、数据存储与许可边界；下面的文字图给出同一套部署的请求与数据流向。
 
 ```
 浏览器 / PWA / 客户端
@@ -499,6 +511,18 @@ SECURITY.md               安全披露流程
 - 证书与域名：HTTPS 证书过期会影响登录、PWA 与 Web Push；建议启用自动续期并监控到期时间。
 - 超大附件与归档会持续占用磁盘，建议对 `/var/lib/immutera-mail` 设置容量告警与清理策略。
 
+### 10.4 推广渠道统计
+
+官网与演示入口支持 `?from=<渠道>` 参数（如 `?from=v2ex`、`?from=juejin`），参数只接受 `^[a-z0-9_-]{1,24}$`：官网会把来源暂存在会话中并透传到“在线演示”链接，登录页在提交登录时把来源带到 `POST /api/v1/session?from=<渠道>`。Nginx 默认 `main` 日志格式的 `$request` 会记录查询串，可用脚本汇总各渠道效果：
+
+```bash
+python3 scripts/channel_stats.py /var/log/nginx/access.log
+# 需要连同已轮转日志一起统计时，把日志文件按顺序传入即可
+python3 scripts/channel_stats.py /var/log/nginx/access.log /var/log/nginx/access.log.1
+```
+
+输出每个渠道的页面访问数、登录成功/失败数与登录率，也支持 `--json`。口径说明：官网与在线演示共用同一份默认 access log 且默认格式不含 Host，`GET /?from=` 合并计为页面访问；`POST /api/v1/session?from=` 是更可靠的演示登录转化指标。
+
 ---
 
 ## 11. 数据迁移
@@ -540,9 +564,10 @@ SECURITY.md               安全披露流程
 
 | 平台 | 地址 |
 |---|---|
+| 在线演示 | <https://mail.ysdv.cn/>（只读模拟，账号密码已预填） |
 | 产品官网 | <https://yx.ysdv.cn/> |
-| Gitee（主仓库） | <https://gitee.com/l-zhiyuan/immutera-mail> |
-| GitHub | <https://github.com/yeah013/immutera-mail> |
+| Gitee（主仓库，公开） | <https://gitee.com/l-zhiyuan/immutera-mail> |
+| GitHub（当前为私有仓库） | <https://github.com/yeah013/immutera-mail> |
 | GitCode 镜像 | <https://gitcode.com/yeah013/immutera-mail> |
 | AtomGit 镜像 | <https://atomgit.com/yeah013/immutera-mail> |
 

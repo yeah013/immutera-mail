@@ -5,11 +5,11 @@ import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
   renderTemplates, renderWebhooks, renderTenants, renderSecurity, renderArchive, renderDLP, renderCrypto,
-} from './admin.js?v=1.10.1';
-import { renderMail, renderMailSettings, teardownMail } from './mail.js?v=1.10.1';
-import { renderContacts } from './contacts.js?v=1.10.1';
-import { renderCalendar } from './calendar.js?v=1.10.1';
-import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.10.1';
+} from './admin.js?v=1.10.2';
+import { renderMail, renderMailSettings, teardownMail } from './mail.js?v=1.10.2';
+import { renderContacts } from './contacts.js?v=1.10.2';
+import { renderCalendar } from './calendar.js?v=1.10.2';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.10.2';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -79,6 +79,21 @@ app.addEventListener('click', (e) => {
 });
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/* 渠道标记：只接受短白名单字符，随登录请求带给网关/Nginx，用于统计各来源的演示登录量；不参与鉴权。 */
+function promoSource() {
+  try {
+    const raw = (new URLSearchParams(location.search).get('from') || '').trim().toLowerCase();
+    if (/^[a-z0-9_-]{1,24}$/.test(raw)) {
+      sessionStorage.setItem('im_promo_from', raw);
+      return raw;
+    }
+    const saved = sessionStorage.getItem('im_promo_from') || '';
+    return /^[a-z0-9_-]{1,24}$/.test(saved) ? saved : '';
+  } catch {
+    return '';
+  }
+}
 
 /* ---------------- 在线演示模式 ----------------
    演示会话由后端签发并强制只读；前端的写操作在这里直接模拟成功，
@@ -166,7 +181,7 @@ function renderOffline(err) {
         <div class="sub">已从本机缓存打开应用外壳。邮件内容不会离线缓存在设备上，恢复网络后即可重新连接。</div>
         <div class="offline-err">${esc(err && err.status ? err.message : '无法连接服务器，请检查网络后重试')}</div>
         <button class="btn primary block" id="offline-retry" type="button">重新连接</button>
-        <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span></div>
+        <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span> · <a href="https://gitee.com/l-zhiyuan/immutera-mail" target="_blank" rel="noopener">源代码</a></div>
       </div>
     </div>`;
   app.querySelector('#offline-retry').addEventListener('click', () => location.reload());
@@ -223,7 +238,7 @@ function renderLogin() {
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
           <div id="sso-box" class="sso-box" hidden></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span> · <a href="https://gitee.com/l-zhiyuan/immutera-mail" target="_blank" rel="noopener">源代码</a></div>
         </div>
       </main>
     </div>`;
@@ -259,7 +274,8 @@ function renderLogin() {
     submit.disabled = true;
     submit.classList.add('loading');
     try {
-      const s = await api('/session', {
+      const src = promoSource();
+      const s = await api('/session' + (src ? '?from=' + encodeURIComponent(src) : ''), {
         method: 'POST',
         body: JSON.stringify({ address: addr.value.trim(), password: pwd.value }),
       });
@@ -314,7 +330,7 @@ function renderLogin() {
         const hint = app.querySelector('.meta-row > span');
         if (hint) hint.textContent = '演示模式 · 所有修改不会保存';
         app.querySelectorAll('.foot').forEach((el) => {
-          el.innerHTML = 'Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span> · 在线演示';
+          el.innerHTML = 'Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span> · 在线演示 · <a href="https://gitee.com/l-zhiyuan/immutera-mail" target="_blank" rel="noopener">源代码</a>';
         });
       }
       const r = await fetch('/healthz');
@@ -357,7 +373,7 @@ function renderMFA(challengeId, address = '') {
             <button class="btn block" type="submit" id="mfa-submit">验 证</button>
           </form>
           <div class="meta-row" style="margin-top:12px"><a href="/#/login" id="mfa-back" style="color:var(--brand);text-decoration:none">使用其他账号重新登录</a></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span> · <a href="https://gitee.com/l-zhiyuan/immutera-mail" target="_blank" rel="noopener">源代码</a></div>
         </div>
       </main>
     </div>`;
