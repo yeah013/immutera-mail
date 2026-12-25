@@ -5,11 +5,11 @@ import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
   renderTemplates, renderWebhooks, renderTenants, renderSecurity, renderArchive, renderDLP, renderCrypto,
-} from './admin.js?v=1.9.7';
-import { renderMail, renderMailSettings, teardownMail } from './mail.js?v=1.9.7';
-import { renderContacts } from './contacts.js?v=1.9.7';
-import { renderCalendar } from './calendar.js?v=1.9.7';
-import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.9.7';
+} from './admin.js?v=1.10.0';
+import { renderMail, renderMailSettings, teardownMail } from './mail.js?v=1.10.0';
+import { renderContacts } from './contacts.js?v=1.10.0';
+import { renderCalendar } from './calendar.js?v=1.10.0';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.10.0';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -127,7 +127,7 @@ function renderOffline(err) {
         <div class="sub">已从本机缓存打开应用外壳。邮件内容不会离线缓存在设备上，恢复网络后即可重新连接。</div>
         <div class="offline-err">${esc(err && err.status ? err.message : '无法连接服务器，请检查网络后重试')}</div>
         <button class="btn primary block" id="offline-retry" type="button">重新连接</button>
-        <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.7</span></div>
+        <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span></div>
       </div>
     </div>`;
   app.querySelector('#offline-retry').addEventListener('click', () => location.reload());
@@ -184,7 +184,7 @@ function renderLogin() {
             <button class="btn block" type="submit" id="submit">登 录</button>
           </form>
           <div id="sso-box" class="sso-box" hidden></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.7</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span></div>
         </div>
       </main>
     </div>`;
@@ -303,7 +303,7 @@ function renderMFA(challengeId, address = '') {
             <button class="btn block" type="submit" id="mfa-submit">验 证</button>
           </form>
           <div class="meta-row" style="margin-top:12px"><a href="/#/login" id="mfa-back" style="color:var(--brand);text-decoration:none">使用其他账号重新登录</a></div>
-          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.9.7</span></div>
+          <div class="foot">Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span></div>
         </div>
       </main>
     </div>`;
@@ -467,7 +467,7 @@ function renderShell(address, isAdmin = false, session = {}) {
           <div class="mob-more-row"><span>配色主题</span>${themeDots()}</div>
           <button class="btn block" id="mob-pwa-btn">${ICON.bell}<span>安装 App 与通知</span></button>
           <button class="btn ghost block mob-logout" id="mob-logout">${ICON.logout}<span>退出登录</span></button>
-          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.9.7</span></div>
+          <div class="mob-more-foot">立言邮 · Immutera Mail <span>v1.10.0</span></div>
         </div>
       </section>
       <div class="toasts" id="toasts"></div>

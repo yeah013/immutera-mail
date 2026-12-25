@@ -73,7 +73,7 @@ func Load() Config {
 		Listen:                 env("IM_LISTEN", "127.0.0.1:18444"),
 		EngineURL:              strings.TrimRight(env("IM_ENGINE_URL", ""), "/"),
 		Brand:                  env("IM_BRAND", "immutera"),
-		Version:                env("IM_VERSION", "1.9.7"),
+		Version:                env("IM_VERSION", "1.10.0"),
 		Secret:                 env("IM_SECRET", ""),
 		EngineAccount:          env("IM_ENGINE_ACCOUNT", ""),
 		EngineUser:             env("IM_ENGINE_USER", ""),
