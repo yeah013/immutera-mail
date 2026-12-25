@@ -54,6 +54,10 @@ func (s *Server) actor(r *http.Request) (string, bool) {
 
 // vaultSecret 优先按当前会话票据取凭据，避免同账号多设备互相覆盖；兼容测试的按地址注入。
 func (s *Server) vaultSecret(r *http.Request, address string) (string, bool) {
+	// 演示会话不落任何用户凭据，统一使用实例自身的引擎凭据做只读查询。
+	if s.isDemoCookie(r) {
+		return s.cfg.EnginePass, s.cfg.EnginePass != ""
+	}
 	if r != nil {
 		if c, err := r.Cookie(sessionCookie); err == nil {
 			if pwd, ok := s.creds.GetSession(c.Value); ok {

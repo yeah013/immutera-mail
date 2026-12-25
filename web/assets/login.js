@@ -5,11 +5,11 @@ import {
   renderOverview, renderDomains, renderAccounts, renderMailingLists, renderAudit, renderSettings,
   renderQueue, renderRelay, renderSharedMailboxes, renderDepartments, renderDirectory,
   renderTemplates, renderWebhooks, renderTenants, renderSecurity, renderArchive, renderDLP, renderCrypto,
-} from './admin.js?v=1.10.0';
-import { renderMail, renderMailSettings, teardownMail } from './mail.js?v=1.10.0';
-import { renderContacts } from './contacts.js?v=1.10.0';
-import { renderCalendar } from './calendar.js?v=1.10.0';
-import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.10.0';
+} from './admin.js?v=1.10.1';
+import { renderMail, renderMailSettings, teardownMail } from './mail.js?v=1.10.1';
+import { renderContacts } from './contacts.js?v=1.10.1';
+import { renderCalendar } from './calendar.js?v=1.10.1';
+import { initPWA, syncPushSubscription, logoutCleanup, openPWAPanel } from './pwa.js?v=1.10.1';
 
 const app = document.getElementById('app');
 const LAST_ADDR = 'im_last_addr';
@@ -80,7 +80,46 @@ app.addEventListener('click', (e) => {
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+/* ---------------- 在线演示模式 ----------------
+   演示会话由后端签发并强制只读；前端的写操作在这里直接模拟成功，
+   不发送到服务器，刷新即恢复初始状态，避免公共访客改动演示环境。 */
+const DEMO = { active: false };
+function demoMockResponse(path) {
+  const now = Date.now();
+  const base = {
+    ok: true, status: 'ok', demo: true, simulated: true,
+    id: 'demo-' + now, sync_state: 'synced',
+    repaired: 0, failed: 0, synced: 1, created: 1, updated: 0, skipped: 0,
+    submission_id: 'demo-sub-' + now, undo_seconds: 0,
+  };
+  if (path.includes('/mail/drafts')) return { ...base, id: 'demo-draft-' + now, mailbox_id: 'drafts' };
+  if (path.includes('/mail/send')) return { ...base, submission_id: 'demo-sub-' + now, undo_seconds: 0 };
+  if (path.includes('/mail/submissions/')) return { ...base, state: 'canceled' };
+  if (path.includes('/mail/filters')) return { ...base, rules: [] };
+  if (path.includes('/mail/vacation')) return { ...base, enabled: false };
+  if (path.includes('/security/mfa/setup')) return {
+    ...base,
+    secret: 'JBSWY3DPEHPK3PXP',
+    otpauth_uri: 'otpauth://totp/Immutera%20Mail%20Demo:admin?secret=JBSWY3DPEHPK3PXP&issuer=Immutera',
+  };
+  if (path.includes('/security/mfa/enable')) return { ...base, recovery_codes: ['DEMO-1111-2222', 'DEMO-3333-4444'] };
+  if (path.includes('/relay/test')) return { ...base, reachable: true, latency_ms: 8 };
+  if (path.includes('/webhooks/') && path.endsWith('/test')) return { ...base, status_code: 200 };
+  if (path.includes('/directory/scim/token')) return { ...base, token: 'demo-scim-token' };
+  if (path.includes('/tenants')) return { ...base, id: 'demo-tenant', tenant_id: 'demo-tenant' };
+  if (path.includes('/accounts/') && path.includes('/password')) return { ...base, ok: true };
+  return base;
+}
+
 async function api(path, opts = {}) {
+  if (DEMO.active) {
+    const method = String(opts.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD' && path !== '/session' && path !== '/session/mfa') {
+      toast('演示模式：操作已模拟，不会保存', 'ok');
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      return demoMockResponse(path);
+    }
+  }
   const res = await fetch('/api/v1' + path, {
     headers: { 'Content-Type': 'application/json' },
     ...opts,
@@ -260,9 +299,24 @@ function renderLogin() {
     history.replaceState({}, '', location.pathname + (qs ? `?${qs}` : '') + (location.hash || '#/login'));
   }
 
-  // 引擎可达性：只做提示，不阻断登录
+  // 引擎可达性：只做提示，不阻断登录；公开演示模式会下发固定演示账号并在表单中预填
   api('/meta')
     .then(async (m) => {
+      if (m && m.demo_login) {
+        const a = app.querySelector('#addr');
+        const p = app.querySelector('#pwd');
+        const rm = app.querySelector('#remember');
+        if (a) a.value = m.demo_login.address || '';
+        if (p) p.value = m.demo_login.password || '';
+        if (rm) rm.checked = true;
+        const sub = app.querySelector('.card .sub');
+        if (sub) sub.textContent = '在线演示 · 演示账号和密码已预填，点击登录即可体验';
+        const hint = app.querySelector('.meta-row > span');
+        if (hint) hint.textContent = '演示模式 · 所有修改不会保存';
+        app.querySelectorAll('.foot').forEach((el) => {
+          el.innerHTML = 'Immutera Mail · 立言邮 <span style="opacity:.5">v1.10.0</span> · 在线演示';
+        });
+      }
       const r = await fetch('/healthz');
       const h = await r.json().catch(() => ({}));
       const el = app.querySelector('#engine-state');
@@ -363,7 +417,7 @@ const VIEWS = {
   settings: { label: '系统设置', icon: ICON.gear, title: '系统设置', admin: true, render: renderSettings },
 };
 
-let shellState = { address: '', view: 'mail', isAdmin: false, isSuper: false, isAuditor: false, tenantId: '', tenantName: '', isTenantAdmin: false };
+let shellState = { address: '', view: 'mail', isAdmin: false, isSuper: false, isAuditor: false, tenantId: '', tenantName: '', isTenantAdmin: false, demo: false };
 
 function currentView() {
   const raw = (location.hash || '').replace(/^#\/?/, '').trim();
@@ -385,6 +439,8 @@ async function doLogout() {
   // 共享设备退出前关闭本设备推送订阅，避免下一位使用者收到上一位的新邮件提醒
   await logoutCleanup(ctx);
   try { await fetch('/api/v1/session', { method: 'DELETE' }); } catch {}
+  DEMO.active = false;
+  shellState.demo = false;
   renderLogin();
 }
 
@@ -392,6 +448,8 @@ function renderShell(address, isAdmin = false, session = {}) {
   document.title = `${address} · 立言邮`;
   shellState.address = address;
   shellState.isAdmin = !!isAdmin;
+  shellState.demo = !!session.demo;
+  DEMO.active = shellState.demo;
   shellState.isSuper = !!session.is_super_admin;
   shellState.isTenantAdmin = !!session.is_tenant_admin;
   shellState.isAuditor = !!session.is_auditor;
@@ -436,6 +494,9 @@ function renderShell(address, isAdmin = false, session = {}) {
         </div>
       </nav>
       <div class="main">
+        <div class="demo-banner" id="demo-banner"${shellState.demo ? '' : ' hidden'}>
+          <b>在线演示模式</b> · 可点击体验各项功能；为保护演示环境，所有修改仅模拟展示、不会保存，刷新页面即恢复初始状态。
+        </div>
         <div class="net-banner" id="net-banner" hidden>当前网络已断开，恢复后将自动重新连接</div>
         <div class="topbar">
           <h3 id="view-title">${VIEWS[shellState.view]?.title || VIEWS.mail.title}</h3>
@@ -606,3 +667,4 @@ function refreshChip() {
     })
     .catch(() => {});
 }
+

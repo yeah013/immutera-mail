@@ -349,7 +349,7 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	mux.Handle("/", s.static())
-	return logRequests(securityHeaders(s.enforceHTTPS(sameOriginWrites(mux))))
+	return logRequests(securityHeaders(s.enforceHTTPS(sameOriginWrites(s.demoReadOnly(mux)))))
 }
 
 // ---------- 健康与元信息 ----------
@@ -373,12 +373,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"product": "Immutera Mail",
 		"brand":   s.cfg.Brand,
 		"version": s.cfg.Version,
 		"engine":  s.cfg.EngineURL != "",
-	})
+	}
+	if s.cfg.DemoMode {
+		out["demo"] = true
+		out["demo_login"] = map[string]string{
+			"address":  s.cfg.DemoUser,
+			"password": s.cfg.DemoPass,
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ---------- 会话 ----------
@@ -409,6 +417,20 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if left, blocked := s.limiter.Blocked(keys...); blocked {
 		w.Header().Set("Retry-After", strconv.Itoa(RetryAfterSeconds(left)))
 		writeErr(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", "登录尝试过于频繁，请稍后再试")
+		return
+	}
+
+	// 公开演示模式：只接受固定演示凭据，签发带 demo 标记的只读会话；
+	// 真实管理员密码不会被弱口令替代，也不会因为演示登录进入真实后台。
+	if s.cfg.DemoMode {
+		demoUser := strings.ToLower(strings.TrimSpace(s.cfg.DemoUser))
+		if in.Address == demoUser && in.Password == s.cfg.DemoPass {
+			s.limiter.Reset(keys...)
+			s.issueDemoSession(w, r, in.Address)
+			return
+		}
+		s.limiter.Fail(keys...)
+		writeErr(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "演示模式仅支持使用页面预填的演示账号登录")
 		return
 	}
 
@@ -463,6 +485,37 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (s *Server) issueDemoSession(w http.ResponseWriter, r *http.Request, addr string) {
+	engineSecret := s.cfg.EnginePass
+	sess, err := s.engine.Authenticate(r.Context(), addr, engineSecret)
+	if err != nil {
+		if errors.Is(err, jmap.ErrUnreachable) {
+			log.Printf("[demo] 引擎不可达: %v", err)
+			writeErr(w, http.StatusServiceUnavailable, "ENGINE_UNAVAILABLE", "邮件引擎暂不可用，请稍后重试")
+			return
+		}
+		log.Printf("[demo] 演示会话引擎认证失败: %v", err)
+		writeErr(w, http.StatusBadGateway, "DEMO_ENGINE_UNAVAILABLE", "演示邮箱暂不可用，请稍后重试")
+		return
+	}
+	token := s.signDemo(addr, 12*time.Hour)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   requestSecure(r),
+		MaxAge:   int((12 * time.Hour).Seconds()),
+	})
+	out := s.sessionInfo(addr)
+	out["address"] = addr
+	out["state"] = sess.State
+	out["apiUrl"] = sess.APIURL
+	out["demo"] = true
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		if _, exp, ok := s.verifyRaw(c.Value); ok {
@@ -495,6 +548,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	out := s.sessionInfo(addr)
 	out["address"] = addr
 	out["expiresAt"] = exp.Unix()
+	out["demo"] = s.isDemoCookie(r)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -570,6 +624,85 @@ func (s *Server) verifyRawIat(v string) (string, time.Time, int64, bool) {
 		}
 	}
 	return f[0], time.Unix(exp, 0), iat, true
+}
+
+// signDemo 签发带 demo 标记的会话票据；该标记参与 HMAC，客户端无法伪造或篡改。
+func (s *Server) signDemo(address string, ttl time.Duration) string {
+	now := time.Now()
+	exp := now.Add(ttl).Unix()
+	iat := now.Unix()
+	nonce := make([]byte, 9)
+	if _, err := rand.Read(nonce); err != nil {
+		panic("cannot init demo nonce: " + err.Error())
+	}
+	payload := address + "|" + strconv.FormatInt(exp, 10) + "|" + strconv.FormatInt(iat, 10) + "|" +
+		base64.RawURLEncoding.EncodeToString(nonce) + "|demo"
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." +
+		base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// isDemoCookie 判断请求是否携带有效的演示会话票据。
+func (s *Server) isDemoCookie(r *http.Request) bool {
+	if r == nil || !s.cfg.DemoMode {
+		return false
+	}
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return false
+	}
+	return s.isDemoToken(c.Value)
+}
+
+func (s *Server) isDemoToken(v string) bool {
+	parts := strings.SplitN(v, ".", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write(payload)
+	if !hmac.Equal(sig, mac.Sum(nil)) {
+		return false
+	}
+	f := strings.Split(string(payload), "|")
+	if len(f) < 5 || f[4] != "demo" {
+		return false
+	}
+	exp, err := strconv.ParseInt(f[1], 10, 64)
+	if err != nil || time.Now().After(time.Unix(exp, 0)) {
+		return false
+	}
+	return true
+}
+
+// demoReadOnly 是演示会话的服务端硬闸门：任何写方法落到网关或 JMAP 都会 403，绝不写库/发信。
+func (s *Server) demoReadOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/api/v1/session" && r.Method == http.MethodDelete {
+			next.ServeHTTP(w, r)
+			return
+		}
+		p := r.URL.Path
+		if !s.isDemoCookie(r) || !(strings.HasPrefix(p, "/api/") || p == "/jmap" || strings.HasPrefix(p, "/jmap/") || p == "/.well-known/jmap") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeErr(w, http.StatusForbidden, "DEMO_READONLY", "演示模式仅支持浏览与模拟操作，修改不会保存")
+	})
 }
 
 // ---------- 反代 ----------

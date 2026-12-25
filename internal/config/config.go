@@ -66,6 +66,10 @@ type Config struct {
 	ArchivePollSeconds     int
 	ArchiveRetentionYears  int
 	ArchiveMaxMessageBytes int64
+	// 公开演示模式：只允许固定演示凭据登录，演示会话禁止所有写操作（前端模拟，后端拒绝落库）。
+	DemoMode bool
+	DemoUser string
+	DemoPass string
 }
 
 func Load() Config {
@@ -113,6 +117,9 @@ func Load() Config {
 		ArchivePollSeconds:     envInt("IM_ARCHIVE_POLL_SECONDS", 20),
 		ArchiveRetentionYears:  envInt("IM_ARCHIVE_RETENTION_YEARS", 5),
 		ArchiveMaxMessageBytes: int64(envInt("IM_ARCHIVE_MAX_MESSAGE_BYTES", 64<<20)),
+		DemoMode:               envBool("IM_DEMO_MODE", false),
+		DemoUser:               strings.ToLower(strings.TrimSpace(env("IM_DEMO_USER", "admin@mail.ysdv.cn"))),
+		DemoPass:               env("IM_DEMO_PASS", "admin"),
 	}
 }
 
