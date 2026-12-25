@@ -4,7 +4,7 @@
 
 ![立言邮登录页](docs/screenshot-login.png)
 
-**当前版本：v1.10.0** · **开源许可：AGPL-3.0-only** · **运行时：Go 1.23+ / PostgreSQL（可选）/ Stalwart 邮件引擎（独立进程）**
+**产品官网**：[https://yx.ysdv.cn/](https://yx.ysdv.cn/) · **当前版本：v1.10.0** · **开源许可：AGPL-3.0-only** · **运行时：Go 1.23+ / PostgreSQL（可选）/ Stalwart 邮件引擎（独立进程）**
 
 ---
 
@@ -540,6 +540,7 @@ SECURITY.md               安全披露流程
 
 | 平台 | 地址 |
 |---|---|
+| 产品官网 | <https://yx.ysdv.cn/> |
 | Gitee（主仓库） | <https://gitee.com/l-zhiyuan/immutera-mail> |
 | GitHub | <https://github.com/yeah013/immutera-mail> |
 | GitCode 镜像 | <https://gitcode.com/yeah013/immutera-mail> |
