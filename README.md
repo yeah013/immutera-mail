@@ -1,209 +1,550 @@
 # Immutera Mail · 立言邮
 
-> 白标邮件系统：独立邮件引擎 + Go 控制面 + 自研 Webmail，品牌、界面、权限与审计全部自有。
-> 交付形态为单一租户可私有化部署，面向政企内网与自有品牌邮件服务。
+> **自托管、白标、可私有化的企业邮件系统**：独立邮件引擎 + Go 控制面 + 自研 Webmail，把协议栈交给工业级引擎，把品牌、权限、审计与业务集成握在自己手里。
 
-**一句话定位**：把工业级邮件协议栈交给引擎，把品牌、权限、审计与业务集成握在自己手里。
+![立言邮登录页](docs/screenshot-login.png)
+
+**当前版本：v1.10.0** · **开源许可：AGPL-3.0-only** · **运行时：Go 1.23+ / PostgreSQL（可选）/ Stalwart 邮件引擎（独立进程）**
 
 ---
 
-## 1. 为什么是这套架构
+## 目录
+
+- [1. 项目定位](#1-项目定位)
+- [2. 界面预览](#2-界面预览)
+- [3. 架构设计](#3-架构设计)
+- [4. 核心能力](#4-核心能力)
+- [5. 版本演进](#5-版本演进)
+- [6. 快速开始](#6-快速开始)
+- [7. 配置参考](#7-配置参考)
+- [8. API 与集成](#8-api-与集成)
+- [9. 目录结构](#9-目录结构)
+- [10. 部署与运维](#10-部署与运维)
+- [11. 数据迁移](#11-数据迁移)
+- [12. 贡献与安全](#12-贡献与安全)
+- [13. 许可与合规](#13-许可与合规)
+- [14. 源码仓库](#14-源码仓库)
+
+---
+
+## 1. 项目定位
+
+立言邮（Immutera Mail）面向**政企内网、行业客户、自有品牌邮件服务商**与**希望掌握数据主权的团队**。它不是一套从零重写的 SMTP 服务，而是把成熟的邮件协议栈与自研控制面、Webmail、管理后台清晰分层：
+
+| 层次 | 选型 | 职责 |
+|---|---|---|
+| 邮件协议引擎 | 独立进程的 Stalwart（Rust） | SMTP / IMAP / POP3 / JMAP / CalDAV / CardDAV / Sieve / ACME / MTA-STS 等协议能力；邮件存储、投递队列、DKIM 签名 |
+| 控制面 | Go 单二进制（`cmd/gateway`） | 登录会话、RBAC、多租户、域名/账号/共享邮箱、审计、配额、归档、DLP、加密、Webhook、PWA 推送 |
+| Webmail 与管理台 | 原生 ESM + CSS，无前端构建步骤 | 白标登录页、三栏邮件、写信抽屉、通讯录、日历、管理台、移动端单栏与 PWA |
+| 部署形态 | systemd 双进程，无容器依赖 | 单机可审计、可离线机房部署；Nginx 终止 TLS，网关仅监听 `127.0.0.1` |
+
+**设计原则**
+
+- **边界清晰**：控制面不链接、不修改引擎源码，只通过 JMAP / HTTP 管理 API 调用引擎；双方许可与升级节奏相互隔离。
+- **品牌自有**：登录页、邮件界面、管理台、邮件模板与统一签名档均可白标；不携带上游 UI 资产。
+- **数据可控**：邮件、归档、登记簿、云附件与推送密钥均可落在自有服务器与自有 PostgreSQL。
+- **交付克制**：核心功能不依赖 Docker、不依赖外部 SaaS；Webmail 无 Node 构建链，升级只需替换二进制与静态资源。
+
+---
+
+## 2. 界面预览
+
+> 以下截图来自 v1.10.0 真实界面，使用 `*.example` 虚构演示数据，不代表任何真实客户或生产数据。
+
+### 2.1 登录页
+
+左侧品牌叙事区与右侧登录卡片；支持多套配色主题、记住账号、企业 SSO 入口与 MFA 二次验证；底部实时显示邮件引擎连通状态。
+
+![登录页](docs/screenshot-login.png)
+
+### 2.2 邮件三栏视图
+
+收件箱、邮件列表与阅读区同屏呈现：未读/星标/附件/标签标记、会话聚合、全文搜索、批量选择、HTML 正文白名单清洗与附件下载。
+
+![邮件三栏视图](docs/screenshot-mail.png)
+
+### 2.3 写信与投递控制
+
+写信抽屉支持模板、S/MIME 与 OpenPGP 签名/加密模式、普通附件、超大附件中转站、定时发送与 15 秒延迟撤回窗口；停止输入后自动保存草稿。
+
+![写信抽屉](docs/screenshot-compose.png)
+
+### 2.4 移动端与 PWA
+
+宽度 ≤ 760 px 时自动切换为单栏阅读；支持添加到主屏幕、离线应用外壳与新邮件 Web Push 通知，不缓存邮件正文与附件。
+
+<p>
+  <img src="docs/screenshot-mail-mobile.png" alt="移动端阅读视图" width="360">
+</p>
+
+### 2.5 管理概览
+
+集中查看域名数、账号数、待同步项与引擎状态；登记簿与引擎不一致时可按提示重试同步。
+
+![管理概览](docs/screenshot-overview.png)
+
+### 2.6 域名管理与 DNS 记录
+
+登记域名后自动生成 MX、SPF、DKIM、DMARC、MTA-STS 与 TLS-RPT 记录指引；DKIM 公钥自动从引擎读取，MX 优先级与邮件服务器拆分为独立字段，逐项可复制，兼容 Cloudflare 等域名服务商表单。
+
+![域名管理](docs/screenshot-domains.png)
+
+![DNS 记录抽屉](docs/screenshot-domains-dns.png)
+
+### 2.7 账号管理
+
+账号列表展示别名、部门、容量、外发风控、同步状态与风险标记；支持重置密码、远程擦除、重置 MFA、离职交接与恢复、停用与删除。
+
+![账号管理](docs/screenshot-accounts.png)
+
+### 2.8 安全中心
+
+集中管理 TOTP 二次验证、客户端专用密码、已绑定通知设备、登录记录与异常告警，以及企业 HTTPS / HSTS / MTA-STS / OIDC 合规核查。
+
+![安全中心](docs/screenshot-security.png)
+
+---
+
+## 3. 架构设计
+
+### 3.1 进程与数据流
+
+```
+浏览器 / PWA / 客户端
+        │  HTTPS (443)
+        ▼
+   Nginx 反向代理（TLS 终止、HSTS、请求体上限）
+        │
+        ▼
+┌─────────────────────────────────────────────────────────────┐
+│ immutera-mail-gateway（Go 控制面，127.0.0.1:18444）          │
+│  · 静态 Webmail 与白标资源        · 会话 / MFA / OIDC / RBAC │
+│  · 域名 / 账号 / 共享邮箱 / 租户  · 归档 / DLP / 加密 / 审计 │
+│  · Webhook / Web Push / 超大附件  · PostgreSQL 登记簿快照    │
+└───────────────┬─────────────────────────────┬───────────────┘
+                │ JMAP / 管理 API (HTTP)       │ PostgreSQL（可选）
+                ▼                             ▼
+┌───────────────────────────────┐   ┌───────────────────────────────┐
+│ immutera-mail-engine（Stalwart）│   │ immutera_mail_registry（JSONB）│
+│ SMTP / IMAP / POP3 / JMAP      │   │ 域名、账号、租户、模板、审计等   │
+│ CalDAV / CardDAV / Sieve       │   └───────────────────────────────┘
+│ 邮件存储 · 投递队列 · DKIM      │
+└───────────────────────────────┘
+```
+
+### 3.2 关键设计决策
 
 | 决策 | 结论 | 理由 |
 |---|---|---|
-| 协议引擎 | **独立进程的邮件引擎**（Rust，单二进制，见 `NOTICE.md`） | SMTP/IMAP/POP3/JMAP/CalDAV/CardDAV/Sieve/ACME/MTA-STS 全内置，经过第三方渗透测试，schema 已冻结 |
-| 控制面 | **Go**（本仓库 `cmd/gateway`） | 与 Immutera CMS 同栈，部署为单二进制；负责认证、会话、品牌、审计、配额、业务集成 |
-| Webmail | **自研前端**（本仓库 `web/`） | 白标所需：品牌可换、界面可改、不携带上游 UI 资产 |
-| 边界 | 进程隔离，协议调用 | 控制面**不链接**引擎代码，只通过 JMAP / LMTP / HTTP 调用，隔离双方许可与升级节奏 |
-| 部署 | systemd 双进程，不用 Docker | 政企机房常见：单机、无容器运行时、需可审计的进程清单 |
+| 协议引擎 | 独立进程的 Stalwart（Rust，单二进制） | 协议覆盖完整、成熟度高；引擎侧 schema 稳定，升级不影响控制面接口 |
+| 控制面 | Go 单二进制 | 与 Immutera CMS 同栈；静态编译、部署简单；并发处理会话、归档、DLP 与推送轮询 |
+| Webmail | 自研原生 ESM / CSS | 可完全白标、不引入前端构建链；静态资源由网关直接托管 |
+| 进程边界 | 只通过 JMAP / HTTP 调用 | 控制面不包含引擎源码或二进制；隔离 AGPL 与商业许可边界 |
+| 持久化 | JSON 文件 + PostgreSQL JSONB 快照 | 小规模可零依赖运行；配置 `IM_DB_URL` 后自动迁移到 PostgreSQL 并异步合并落盘 |
+| 前端安全 | 同源写入校验、会话票据、HTML 白名单清洗 | 降低 CSRF、XSS 与凭据泄漏风险 |
 
-数据流：
+### 3.3 端口与网络
 
-```
-浏览器 ──HTTPS──> gateway(Go, 127.0.0.1:18444) ──/jmap 反代──> engine(独立进程, :8080)
-                      │                                  │
-                      ├── 静态前端 web/                   ├── SMTP 25 / submission 587
-                      ├── 会话与 RBAC                     ├── IMAP 143/993  POP3 110/995
-                      └── 审计与配额                       └── PostgreSQL(元数据) + 本地/S3(Blob)
-```
-
-## 2. 当前状态
-
-| 里程碑 | 内容 | 状态 |
+| 组件 | 端口 | 说明 |
 |---|---|---|
-| M0 | 仓库、品牌、白标前端壳、网关骨架、健康检查与 JMAP 反代 | ✅ 完成 |
-| M1 | 会话与登录走 JMAP（Basic → 会话票据）、域名/账号管理 API | ✅ 完成 |
-| M2 | Webmail 三栏接 JMAP（Email/query + Email/get + Email/set + EmailSubmission/set） | ✅ 完成 |
-| M3 | 数据迁移（旧 IMAP → scripts/migrate_imap.py；地址簿/日历 → CardDAV/CalDAV） | ✅ 完成 |
-| M4 | 审计、配额、品牌包（logo/色板/域名）、安装器与升级通道 | ⏳ 待做 |
+| Nginx / 入口 | `443`（HTTPS） | 对外唯一入口；TLS 1.2+，建议开启 HSTS |
+| Go 网关 | `127.0.0.1:18444` | 只监听回环，由 Nginx 反向代理；健康检查 `GET /healthz` |
+| Stalwart JMAP / 管理 API | 通常 `127.0.0.1:8080` | 仅本机访问，由 `IM_ENGINE_URL` 指定 |
+| 邮件协议端口 | `25 / 465 / 587 / 143 / 993 / 110 / 995 / 4190` | 按引擎实际配置开放；`4190` 为 ManageSieve |
+| PostgreSQL | `5432` | 可选；生产建议只允许本机或内网访问 |
 
-M2 的 Webmail 能力：
+> 公网只需暴露 `443` 与邮件协议端口；管理 API、JMAP 与数据库端口不要直接暴露到公网。
 
-- 文件夹栏：按角色列出收件箱、草稿箱、已发送、归档、垃圾邮件、已删除，带未读角标
-- 邮件列表：时间倒序、未读/星标/附件标记、全文关键词搜索、分页上限 50 封
-- 阅读面板：发件人、收件人、时间、正文（纯文本原样，HTML 经白名单清洗）、附件清单
-- 操作：回复、转发、加星标、标记未读、移入已删除（无回收站时彻底删除）
-- 附件：阅读面板列出附件名称、类型与大小，点击经网关代理下载（网关以当前用户凭据取回，重写下载响应头，只放行常见文档与图片类型）
-- 批量与分页：列表可切换「选择」模式勾选或全选，批量标为已读、删除（一次请求一次引擎调用）；超过一页时底部提供「加载更多」按位续取
-- 写信与附件：收件人/抄送/主题/正文，可添加最多 10 个附件（单个不超过 10 MB），附件清单以胶囊标签展示、可逐个移除，Ctrl/⌘+Enter 发送；浏览器选中的文件先以表单上传到网关（`POST /api/v1/mail/attachments`），网关转存为引擎 Blob（JMAP `uploadUrl`）并在发信时以 `multipart/mixed` 的 `bodyStructure` 引用
-- 草稿自动保存：停止输入约 1.2 秒后自动新建或覆盖草稿，抽屉底部实时显示「未保存 / 保存中… / 草稿已保存 HH:MM:SS」，保存请求串行排队避免并发产生重复草稿；点取消、点关闭、按 Esc 或点遮罩都会先把最新内容落盘并提示「已保存到草稿箱」；草稿箱中打开草稿可点「继续编辑」回填收件人、抄送、主题、正文与附件；发送时先落最新草稿再带同一条草稿投递，成功后该草稿自动移入已发送、不重复留存
+---
 
-二期能力（v0.7.0）：
+## 4. 核心能力
 
-- **会话线程聚合**：邮件列表可切换「会话」模式，按 `threadId` 折叠同一会话并显示会话封数；阅读面板顶部提供会话内邮件切换条
-- **通讯录**：Webmail 新「通讯录」视图，支持搜索、新建、编辑、删除联系人，与 CardDAV 共享同一份地址簿；可从联系人直接「写信」预填收件人
-- **日历**：Webmail 新「日历」视图，提供月历网格、当日议程、新建/编辑/删除日程，与 CalDAV 共享同一份日历
-- **历史邮件迁移工具**：`scripts/migrate_imap.py`（纯 Python 标准库，支持文件夹角色映射、`--map`、`--dry-run`、`--limit` 与按 UID 断点续传），详见 `docs/MIGRATION.md`
-- **账号迁移**：管理员在「账号」页开通目标邮箱后，用迁移脚本复制历史邮件；通讯录/日历通过 CardDAV/CalDAV 客户端同步
+### 4.1 邮件读写与协作
 
-三期能力（v0.8.0）：
+- **三栏 Webmail**：文件夹栏、邮件列表、阅读面板；支持会话线程聚合、全文关键词搜索、按会话折叠与加载更多。
+- **邮件操作**：回复、转发、星标、标记未读、移入已删除、批量已读/删除（单次上限 200 封）。
+- **安全正文渲染**：HTML 邮件经白名单清洗后展示，只保留有限排版标签与 `http/https/mailto` 链接；外链资源、样式与事件属性一律丢弃。
+- **附件**：普通附件单文件 ≤ 10 MB，最多 10 个；下载由网关代理，按当前用户凭据取回并重写响应头。
+- **草稿**：停止输入约 1.2 秒自动保存；关闭或取消时先落盘；草稿箱打开可继续编辑，发送后自动移入已发送且不重复留存。
+- **超大附件**：超过 10 MB 自动转入私有云盘（本地目录或 S3/MinIO），生成带 6 位提取码与有效期的下载页 `/c/{id}`；提取码只存 HMAC 哈希。
+- **模板与统一签名**：管理台维护全局模板与强制企业签名档；经网关发信时由服务端强制追加，客户端无法绕过。
+- **Sieve 过滤与休假回复**：可视化规则（发件人/收件人/主题/正文/任意位置）编译为 Sieve 脚本；支持休假自动回复与生效起止时间。
+- **定时发送与延迟撤回**：支持指定时间发送或 10/15/30 秒延迟窗口；窗口内可通过 `POST /api/v1/mail/submissions/{id}/cancel` 撤回并退回当日外发额度。
+- **通讯录与日历**：与引擎 CardDAV / CalDAV 共用同一份地址簿与日历；联系人可直接写信。
+- **移动端与 PWA**：单栏阅读、底部导航、文件夹抽屉、安装到主屏幕、离线应用外壳与 Web Push 新邮件通知；后台每 8 秒轮询，只推送发件人与主题，不推送正文。
 
-- **发送队列管理**：管理台新增「队列」视图，基于引擎 `x:QueuedMessage` 查看排队邮件、发件人、大小、每个收件人的队列/状态/重试次数/下次重试时间与最近错误；支持单封「立即重试」（永久失败收件人先恢复为 Scheduled 再重排）、「取消投递」、按收件人/发件人/文本筛选，以及「暂停投递 / 恢复投递」（`x:Action` 的 `PauseMtaQueue` / `ResumeMtaQueue`）
-- **外发中继配置**：管理台新增「中继」视图，基于 `x:MtaRoute`（Relay 变体）与 `x:MtaOutboundStrategy` 修改中继主机、端口、SSL/TLS 或 STARTTLS、认证账号与密码，保存后立即生效并可切换为默认外发中继；支持真实 SMTP 连接 + AUTH 测试（不发信、不回显已保存密码）；密码只写入引擎，不落入日志与静态文件
-- **控制面鉴权修复**：管理侧 JMAP 客户端改为携带引擎管理员 Basic 凭据（`IM_ENGINE_USER` / `IM_ENGINE_PASS`），修复域名/账号/队列/中继等 `x:*` 管理对象在真实引擎上返回 401 的问题
-- **新增接口**：`GET /api/v1/queue?q=`、`POST /api/v1/queue/{id}/retry`、`DELETE /api/v1/queue/{id}`、`POST /api/v1/queue/pause`、`POST /api/v1/queue/resume`、`GET|PUT /api/v1/relay`、`POST /api/v1/relay/test`
+### 4.2 管理与投递
 
-体验优化（v0.8.1）：
+- **域名管理**：登记、编辑、删除、重试同步；支持说明、全收地址与域名别名；DNS 记录自动生成，DKIM 公钥自动从引擎读取。
+- **账号管理**：开设、编辑、停用、删除、重置密码、重置 MFA、远程擦除；支持多别名、容量配额、单日外发上限与单封收件人上限。
+- **离职交接**：冻结登录与外发（保留收信与历史邮件）、创建转发规则给接手人、立即吊销全部网页会话；支持一键恢复。
+- **邮件列表与部门动态组**：普通邮件列表支持成员维护；部门与账号归属自动同步为动态邮件组（仅活跃且未转发的账号入组）。
+- **共享邮箱**：`sales@`、`support@` 等多人共用邮箱；角色分只读 / 可回复 / 可代发；成员无需共享密码，发信以共享邮箱名义并记录实际操作人（Sender）。
+- **共享邮箱客户端接入**：展示 IMAP 993 / SMTP 587 / POP3 995 参数，支持客户端专用密码查看、复制与一键重置。
+- **队列管理**：查看排队邮件、收件人状态、重试次数与最近错误；支持立即重试、取消投递、暂停与恢复投递。
+- **外发中继**：配置中继主机、端口、SSL/TLS 或 STARTTLS、认证账号与密码；支持真实 SMTP 连接 + AUTH 测试（不发信、不回显已保存密码）。
+- **目录同步**：CSV 批量导入账号（支持预演校验、自动建部门、一次性初始密码）与 SCIM 2.0 入站（Users / Groups，Bearer Token 鉴权）。
+- **Webhook 联动**：新邮件 JSON POST 到指定 URL，附带 HMAC-SHA256 签名；支持重试与最近 30 条投递记录。
+- **超大附件与状态**：云附件列表、删除；发送提交状态查询与撤回。
 
-- **域名管理 DNS 记录抽屉重构**：由拥挤的三列表格改为卡片列表，完整展示记录值与说明，长 DKIM/TXT 值不再逐字符换行；每条记录的主机记录、记录值均支持一键复制，并提供「复制全部记录」
-- **登记簿持久化**：域名、账号与操作留痕通过 `IM_STATE_FILE` 原子写入磁盘（生产为 `/var/lib/immutera-mail/registry.json`；第 9 期起配置 `IM_DB_URL` 后以 PostgreSQL JSONB 快照为主存储并自动从该文件导入），控制面重启不再丢失域名/账号登记；引擎已存在同名域名时重新登记按幂等处理
+### 4.3 多租户与权限
 
-第 4 期能力（v0.9.0）：
+- **租户模型**：平台管理员、租户管理员、合规审计员与普通账号分层；域名、账号、共享邮箱、模板、Webhook、审计按租户归属隔离。
+- **套餐与配额**：`starter`（1 域名 / 5 账号 / 10 GiB）、`business`（5 / 50 / 100 GiB）、`enterprise`（不限）；超限返回配额错误。
+- **租户生命周期**：创建租户时可同时登记主域名并创建租户管理员；停用租户立即吊销该租户全部会话并阻止登录与新建资源；仍有资源时禁止删除。
+- **租户管理台**：租户列表与用量、开通向导、编辑配额/套餐/负责人、停用/启用/删除。
 
-- **引擎适配底座**：账号/域名管理全面切换到当前 Stalwart 对象 schema（`@type`、`domainId`、`credentials`、`roles`、`permissions`、`quotas.maxDiskQuota`），创建、编辑、停用、删除与待同步重试均按引擎对象编码提交
-- **多域与别名**：域名支持说明、全收地址（catch-all）与域名别名；账号支持多别名（`x:Account` 的 `aliases`），可用于收件与发件身份
-- **邮件列表**：管理台新增「邮件列表」视图，对接引擎 `x:MailingList`，支持 all@、dev@ 等列表地址的创建、成员维护与删除
-- **离职交接**：账号支持「离职交接」一键流程——冻结登录与外发（保留收信与历史邮件）、创建保留副本的自动转发规则给接手人、立即吊销该账号全部网页会话；支持「恢复」解除冻结并清理转发规则
-- **外发风控**：账号支持单日外发封数上限（同步引擎 `x:MtaOutboundThrottle` 按发件人限速，超限延迟投递不丢信）与单封收件人上限（网页发信超限直接拒绝）；每日计数按北京时间自然日持久化
-- **会话与留痕**：会话票据加入签发时间与按账号全端下线机制；操作留痕覆盖域名修改、账号更新、离职交接、恢复与邮件列表操作
-- **新增接口**：`PATCH /api/v1/domains/{name}`、`POST /api/v1/accounts/{address}/offboard`、`POST /api/v1/accounts/{address}/restore`、`GET|POST /api/v1/mailing-lists`、`PUT|DELETE /api/v1/mailing-lists/{id}`；`PATCH /api/v1/accounts/{address}` 新增 `aliases`、`daily_send_limit`、`max_recipients`
+### 4.4 企业身份与接入安全
 
-第 5 期能力（v1.0.0）：
+- **OIDC 单点登录**：支持企业 IdP（授权码 + PKCE）；登录页按配置展示 SSO 入口。
+- **TOTP 二次验证**：登录密码后要求动态验证码；提供恢复码；管理员可重置账号 MFA。
+- **客户端专用密码**：为 IMAP / SMTP / POP3 客户端生成独立密码，避免把网页主密码写入第三方客户端；支持轮换与停用。
+- **登录安全**：按 IP 与 IP+账号双维度限速，失败满 5 次触发指数退避锁定；新 IP 登录告警；记录最近登录与设备信息。
+- **设备与远程擦除**：查看已绑定通知设备；管理员可远程擦除账号设备缓存并吊销全部会话。
+- **传输与域名安全**：强制 HTTPS、HSTS、TLS 1.2+；MTA-STS 策略端点与 TLS-RPT 核查；安全中心展示核查结论。
+- **凭据保护**：引擎管理员凭据只通过环境变量注入；会话邮箱口令暂存进程内存（`internal/vault`），不落盘、不写日志，退出或重启即失效。
+- **Web 安全**：会话 Cookie 同源策略、写请求 Origin 校验（不一致返回 403）、安全响应头、附件下载类型限制、SSRF / 路径校验与 fail-closed 校验。
 
-- **共享邮箱（Shared Mailbox）**：支持 sales@、support@、finance@ 等多人共用邮箱，管理员可在「共享邮箱」视图创建与委派成员，权限分为「只读 / 可回复 / 可代发」；共享邮箱拥有独立加密密码，成员无需共享密码即可登录使用
-- **共享邮箱 Webmail 协作**：普通账号登录后可在邮箱切换器中切换到被委派的共享邮箱，按权限查看、回复或代发邮件；发信时以「共享邮箱名义 + 操作人 Sender」发出，操作留痕动作 `shared_mail.send` 记录实际操作人与所属共享邮箱，管理员可查看发送记录
-- **部门与动态邮件组**：「部门」视图维护部门及部门组地址（如 all@、dev@），成员按账号部门归属自动同步为引擎动态邮件组（仅活跃且未转发的账号入组）；新员工入职/调岗自动进出组，非空部门禁止删除
-- **新增接口**：`GET|POST /api/v1/shared-mailboxes`、`PATCH|DELETE /api/v1/shared-mailboxes/{address}`、`GET /api/v1/shared-mailboxes/mine`、`GET /api/v1/shared-mailboxes/{address}/audit`、`GET|POST /api/v1/departments`、`PATCH|DELETE /api/v1/departments/{name}`、`POST /api/v1/departments/sync`；`GET /api/v1/mailing-lists` 返回动态邮件组（带 `dynamic:true`）
+### 4.5 合规与数据保护
 
-第 6 期能力（v1.1.1）：
+- **只读归档与 eDiscovery**：后台旁路采集普通账号、共享邮箱与内置管理员邮件（跳过草稿，删除邮件仍留存）；PostgreSQL 元数据与全文索引 + SHA-256 内容寻址原始 EML 只追加存储。
+- **检索与导出**：按关键词、账号、方向、日期、附件等条件跨邮箱检索；支持原文下载与 CSV / MBOX / JSON 导出；合规审计员只读角色。
+- **留存与法务保留**：按留存年限自动清理过期且未设法务保留的记录；支持单封与全局法务保留。
+- **DLP 外发防护**：内置身份证号、银行卡号、合同金额、源代码片段等预置规则；支持关键词 / 正则 / 附件类型规则，以及放行、阻断、脱敏、转审批等动作；审批流覆盖申请、审批、取消。
+- **S/MIME 与 OpenPGP**：支持证书/公钥登记、生成密钥、按账号配置默认模式；发信支持签名、加密、签名并加密；收信/阅读支持解密与验签结果展示。
+- **操作留痕**：域名、账号、离职交接、恢复、共享邮箱、租户、DLP、归档等管理动作写入审计记录；支持按租户隔离与管理员查看。
 
-- **共享邮箱直连客户端**：管理台共享邮箱新增「客户端」抽屉，展示 IMAP（993 SSL/TLS）、SMTP（587 STARTTLS）、POP3（995 SSL/TLS）连接参数，可查看/复制客户端密码，并支持一键重置密码（旧密码立即失效）；创建/编辑共享邮箱支持容量配额、单日外发上限与单封收件人上限
-- **共享邮箱独立外发风控**：共享邮箱发信按独立计数消耗每日额度，超限返回 429 `DAILY_SEND_LIMIT`；单封收件人上限独立生效，越限返回 400；管理员重置普通账号密码后即时吊销该账号网页会话
-- **企业目录同步（CSV）**：管理台新增「目录同步」视图，支持按中文/英文表头批量导入账号，自动创建缺失部门并同步动态邮件组；支持预演校验（不落库）、更新已有账号、别名/限额/停用状态设置、未提供密码的新账号生成一次性初始密码（仅展示一次）
-- **SCIM 2.0 入站**：提供 `/scim/v2` 标准的 ServiceProviderConfig / ResourceTypes / Schemas / Users / Groups 接口，使用 Bearer Token（SHA-256 存储）鉴权；支持用户创建/查询/过滤/更新/停用（删除为软停用并保留邮件）、组映射部门与动态邮件组（成员增删、改名迁移、组地址通过 `urn:immutera:mail:groupAddress` 扩展提供），管理台可生成/轮换/停用/启用/撤销令牌并查看最近同步结果
-- **管理面权限加固**：域名、账号、重置密码、邮件列表、共享邮箱、部门、目录同步、概览、审计、队列与中继等管理接口统一要求管理员权限，普通账号访问返回 403
-- **新增接口**：`GET /api/v1/shared-mailboxes/{address}/client-credentials`、`POST /api/v1/shared-mailboxes/{address}/client-password/rotate`、`POST /api/v1/accounts/{address}/password`、`POST /api/v1/directory/import`、`GET|PATCH /api/v1/directory/scim`、`POST|DELETE /api/v1/directory/scim/token`、`/scim/v2/*`
+### 4.6 开放集成
 
+- **REST API**：`/api/v1/*` 覆盖会话、邮件、联系人、日历、管理、归档、DLP、加密、Webhook 与推送。
+- **SCIM 2.0**：`/scim/v2/*` 标准端点，支持 ServiceProviderConfig、ResourceTypes、Schemas、Users 与 Groups。
+- **JMAP 反代**：`/jmap/` 与 `/.well-known/jmap` 由网关校验会话或 Basic 认证后转发到引擎。
+- **标准协议客户端**：IMAP / SMTP / POP3 / CalDAV / CardDAV / ManageSieve 由引擎直接提供。
+- **Webhook**：新邮件事件推送，支持 HMAC 签名与投递记录查询。
 
-第 7 期能力（v1.2.0）：
+---
 
-- **超大附件中转站（Cloud Attachment）**：超过 10 MB 的文件自动（或手动点击「超大附件」）流式上传到私有云盘（默认本地目录 `IM_CLOUD_DIR`，默认单文件上限 2 GiB，可切换 `IM_CLOUD_BACKEND=s3` + `IM_S3_*` 对接 S3/MinIO），生成带 6 位提取码与有效期（默认 168 小时，`IM_CLOUD_TTL_HOURS`）的公开下载页链接 `/c/{id}`，发信时自动把文件名、下载链接、提取码、有效期追加到正文；提取码只存 HMAC 哈希，错误次数由登录限速器按链接+IP 锁定
-- **邮件模板与强制企业签名档**：管理台「模板签名」视图维护全局模板与统一签名档（`templates` / `signature` 登记簿持久化）；Webmail 写信抽屉下拉套用模板；启用签名档后由服务端在发信时强制追加（不重复追加），直连 SMTP 客户端不经过网关不在约束范围
-- **Sieve 服务端过滤规则与休假自动回复**：Webmail 侧边栏「过滤规则」提供可视化规则（发件人/收件人/主题/正文/任意位置包含关键词 → 移动文件夹/打标签/星标/标已读/转发，最多 1 条转发），保存时编译为 Sieve 脚本经 JMAP blob 上传并写入 `immutera-rules`；标签以 `label-<hex>` 关键字写入邮件并在列表/阅读区显示；「休假回复」读写引擎 `VacationResponse` singleton（开关/主题/正文/生效起止时间）
-- **定时发送与延迟撤回**：写信抽屉支持指定时间定时发送，或默认 15 秒（可选 10/15/30 秒或立即）延迟发送；基于引擎 `FUTURERELEASE`（`envelope.mailFrom.parameters.HOLDFOR`）实现，无需网关定时队列；发送后浮条倒计时内可点击「撤回发送」调用 `POST /api/v1/mail/submissions/{id}/cancel` 将 `undoStatus` 置为 `canceled` 并删除已发送副本、退回当日外发额度；超过窗口无法撤回
-- **跨系统联动 Webhook**：管理台「Webhook」视图配置监听邮箱（普通账号需填密码并 AES-GCM 加密保存；共享邮箱复用共享凭据）、接收 URL 与签名密钥；网关每 5 秒轮询启用订阅的收件箱，把新邮件（from/to/cc/subject/preview/text_body/附件摘要）以 JSON POST 推送，附带 `X-Immutera-Event`、`X-Immutera-Delivery`、`X-Immutera-Timestamp`、`X-Immutera-Signature: sha256=HMAC_SHA256(secret, timestamp + "." + rawBody)`；网络错误/5xx 自动重试一次；管理页展示最近 30 条投递记录并支持发送测试通知
-- **新增接口**：`POST|GET /api/v1/cloud/attachments`、`DELETE /api/v1/cloud/attachments/{id}`、`GET|POST /c/{id}`（公开提取页）、`GET /api/v1/mail/templates`、`GET|POST /api/v1/templates`、`PUT|DELETE /api/v1/templates/{id}`、`GET /api/v1/mail/signature`、`GET|PUT /api/v1/signature`、`GET|PUT /api/v1/mail/filters`、`GET|PUT /api/v1/mail/vacation`、`GET /api/v1/mail/submissions/{id}`、`POST /api/v1/mail/submissions/{id}/cancel`、`GET|POST /api/v1/webhooks`、`PUT|DELETE /api/v1/webhooks/{id}`、`POST /api/v1/webhooks/{id}/test`；`POST /api/v1/mail/send` 新增 `cloud_attachments`、`undo_seconds`、`scheduled_at` 字段
-- **部署注意**：nginx 需提高 `client_max_body_size`（建议 `2g`）、关闭 `proxy_request_buffering` 并延长代理读写超时，以支持超大附件流式上传；网关环境变量新增 `IM_CLOUD_DIR`、`IM_CLOUD_MAX_BYTES`、`IM_CLOUD_TTL_HOURS`、`IM_PUBLIC_URL`，可选 `IM_CLOUD_BACKEND=s3` 与 `IM_S3_ENDPOINT/REGION/BUCKET/ACCESS_KEY/SECRET_KEY/PATH_STYLE`
+## 5. 版本演进
 
-第 8 期能力（v1.3.0）：
+| 版本 | 主要能力 |
+|---|---|
+| **v0.5.0** | 仓库骨架、白标登录与壳、三栏 Webmail、JMAP 读写、草稿与附件、基础管理台 |
+| **v0.7.0** | 会话线程、通讯录、日历、IMAP 历史邮件迁移工具 |
+| **v0.8.x** | 发送队列管理、外发中继、DNS 记录抽屉、登记簿持久化 |
+| **v0.9.0** | 引擎 schema 适配、多域与别名、邮件列表、离职交接、外发风控、全端下线 |
+| **v1.0.0** | 共享邮箱委派、部门动态邮件组、操作留痕 |
+| **v1.1.1** | 共享邮箱客户端接入、独立风控、CSV 目录同步、SCIM 2.0、管理面权限加固 |
+| **v1.2.0** | 超大附件中转站、模板与强制签名、Sieve 过滤/休假回复、定时与撤回发送、Webhook |
+| **v1.3.0** | 移动端 PWA、离线应用外壳、Web Push 新邮件通知、单栏 Webmail |
+| **v1.4.0** | PostgreSQL JSONB 登记簿、多租户 SaaS、套餐配额与租户管理台 |
+| **v1.5.0** | OIDC SSO、TOTP、客户端专用密码、登录告警、远程擦除、TLS / MTA-STS 核查 |
+| **v1.6.0** | 企业邮件归档、eDiscovery、审计员角色、法务保留与到期清理 |
+| **v1.7.0** | DLP 外发防护与审批、Gitee Go 自动部署流水线 |
+| **v1.8.0** | S/MIME 与 OpenPGP 端到端加密、签名/加密外发、解密/验签与前端管理 |
+| **v1.9.0–v1.10.0** | 安全审查高危项修复（租户越权、JMAP 鉴权、SSRF、PKCE、fail-closed 等）、登记簿持久化异步化与优雅停机、侧栏分组折叠、邮箱设置页、阅读区铺满、DKIM 自动读取、MX 字段拆分、部署缺陷修复 |
 
-- **移动端 PWA（可安装）**：新增 `manifest.webmanifest`、`sw.js` 与一套 8 位 PNG 图标（192/512/maskable/apple-touch/badge），支持 Android Chrome / Edge 及 iOS 16.4+ Safari「添加到主屏幕」独立窗口运行；应用快捷方式支持直接打开写信（`/?compose=1`）
-- **离线应用外壳**：Service Worker 预缓存应用外壳静态资源（HTML/CSS/JS/图标），断网启动时展示离线提示页；**离线只缓存界面外壳，不缓存 `/api/`、`/jmap/`、`/scim/` 等接口响应，也不缓存任何邮件正文、附件或通讯录数据**
-- **新邮件 Web Push 通知**：网关内置 VAPID（ES256，标准库实现）与 RFC 8291 `aes128gcm` 加密推送，无需额外依赖；登录后可在「App 与通知」面板一键开启，支持多设备订阅（每账号最多 10 台）、发送测试通知与关闭；后台每 8 秒轮询已绑定账号的收件箱，只推送发件人与主题（不推送正文/预览），点击通知直达 Webmail；端点返回 404/410 时自动清理失效订阅
-- **VAPID 密钥持久化**：优先读取 `IM_VAPID_PUBLIC_KEY` / `IM_VAPID_PRIVATE_KEY`；未配置时自动生成并保存到 `<StateFile>.vapid.json`（权限 0600，也可用 `IM_VAPID_KEY_FILE` 指定），重启与多设备订阅保持一致
-- **移动端 Webmail 单栏体验**（≤760px）：底部导航（邮件/通讯录/日历/更多）、「更多」底部面板（全部功能入口、主题切换、App 与通知、退出）、文件夹抽屉、列表 → 阅读 → 返回的单栏切换、写信全屏适配安全区；桌面端布局保持不变
-- **新增接口**：`GET /api/v1/push/config`、`POST /api/v1/push/subscribe`、`POST /api/v1/push/unsubscribe`、`POST /api/v1/push/test`（均需登录）
-- **部署注意**：网关环境变量可选 `IM_VAPID_PUBLIC_KEY`、`IM_VAPID_PRIVATE_KEY`、`IM_VAPID_SUBJECT`（默认 `mailto:noreply@ysdv.cn`）、`IM_VAPID_KEY_FILE`、`IM_PUSH_POLL_SECONDS`（默认 8）；`IM_PUSH_ALLOW_INSECURE` 仅用于本机 `http://127.0.0.1` 冒烟测试，生产保持关闭。网关运行用户需可写状态目录以生成 VAPID 密钥文件；对外必须使用 HTTPS（Web Push 与 Service Worker 的硬性要求）。`sw.js` 由网关设置 `Cache-Control: no-cache` 与 `Service-Worker-Allowed: /`，`.webmanifest` 返回 `application/manifest+json`
+> 当前版本 v1.10.0 已包含上述全部能力；生产部署与接口路径以本仓库源码为准。
 
-第 9 期能力（v1.4.0）：
+---
 
-- **登记簿迁移 PostgreSQL**：新增 `IM_DB_URL`（PostgreSQL 连接串）。配置后网关把域名、账号、共享邮箱、模板、Webhook、租户、签名档与操作留痕整体以 JSONB 单行快照存入 `immutera_mail_registry` 表（`id=1`，含 revision 与 updated_at），每次变更 UPSERT 持久化；首次启用且数据库无快照时自动从 `IM_STATE_FILE` 导入现有 `registry.json`，数据库不可用时回退文件存储。未配置 `IM_DB_URL` 时保持原有 JSON 文件模式兼容
-- **多租户模型**：新增租户实体（ID/slug/名称/状态/套餐/负责人/配额），历史数据自动归入默认租户 `default`（企业版、不限额）；域名归属租户，账号新增 `role`（`admin` 为租户管理员）；共享邮箱、模板、Webhook、审计均带租户归属，签名档由全局改为按租户独立配置（旧签名自动迁移到 `default`）
-- **租户隔离与权限边界**：平台管理员（`IM_ENGINE_USER`）管理全部租户；租户管理员只能管理本租户域名、账号、共享邮箱、模板签名、Webhook、概览与审计，跨租户资源操作返回 403 `TENANT_FORBIDDEN`；部门动态组、目录同步/SCIM、邮件列表、投递队列与外发中继为平台级能力，仅平台管理员可用；共享邮箱成员与离职接手人必须属于同一租户
-- **套餐配额与租户生命周期**：`starter` 1 域名 / 5 账号 / 10 GiB、`business` 5 / 50 / 100 GiB、`enterprise` 不限（0 表示不限）；创建域名、账号和共享邮箱时校验租户状态与数量/存储配额，超限返回 409 `TENANT_QUOTA`；停用租户（`suspended`）立即撤销该租户全部账号会话并阻止登录与新建资源（403 `TENANT_SUSPENDED`），历史邮件不丢失；仍有资源时禁止删除租户（409 `TENANT_IN_USE`）
-- **租户管理台**：管理台新增「租户」视图（仅平台管理员可见），支持租户列表与用量展示、开通向导（可同时登记主域名并创建租户管理员账号，支持跳过引擎推送）、编辑名称/套餐/配额/负责人、停用/启用与删除；账号编辑弹窗新增「租户角色」选择并可设/取消租户管理员（至少保留一名管理员）；登录与会话接口返回 `is_super_admin`、`is_tenant_admin`、`tenant_id`、`tenant_name`，界面显示所属租户与身份
-- **新增接口**：`GET|POST /api/v1/tenants`、`GET|PATCH|DELETE /api/v1/tenants/{id}`（均需平台管理员）；`PATCH /api/v1/accounts/{address}` 与 `POST /api/v1/accounts` 支持 `role`；`GET /api/v1/overview` 增加 `tenant_id`/`is_super` 字段
-- **部署注意**：新增环境变量 `IM_DB_URL`（可选，如 `postgres://immutera_mail:***@127.0.0.1:5432/immutera_mail?sslmode=disable`，建议放在权限 0640 的网关环境文件中）；升级前备份 `/var/lib/immutera-mail/registry.json` 与 PostgreSQL；首次启动自动建表并导入现有登记簿
+## 6. 快速开始
 
-## 3. 快速开始
+### 6.1 前置条件
+
+- Linux x86_64 或 arm64（Windows / macOS 可用于本地开发）
+- Go **1.23+**
+- 独立部署的 Stalwart 邮件引擎（本仓库不包含其源码与二进制，部署与许可见 `NOTICE.md` 与引擎官方文档）
+- PostgreSQL 15+（推荐；不配置时登记簿回退 JSON 文件，归档使用内存仓库，仅适合试用）
+- Nginx 或同类反向代理 + 有效 TLS 证书（生产必需；Web Push 与 Service Worker 要求 HTTPS）
+
+### 6.2 拉取与构建
 
 ```bash
-# 1) 起引擎（示例：单机 systemd 或直接运行二进制）
-# 按引擎自身文档启动邮件引擎（进程名 immutera-mail-engine，配置 /etc/immutera-mail/）
+git clone https://gitee.com/l-zhiyuan/immutera-mail.git
+cd immutera-mail
 
-# 2) 起控制面
-export IM_ENGINE_URL=http://127.0.0.1:8080
-export IM_ENGINE_ACCOUNT=b
-export IM_ENGINE_USER=admin@example.com      # 引擎管理员账号（管理侧 JMAP 对象鉴权）
-export IM_ENGINE_PASS='替换为引擎管理员密码'  # 只通过环境变量注入，禁止写入仓库
-export IM_LISTEN=127.0.0.1:18444
-export IM_BRAND=immutera
+go mod download
+go build -trimpath -ldflags "-s -w" -o bin/immutera-mail-gateway ./cmd/gateway
+```
+
+运行测试与静态检查：
+
+```bash
+go vet ./...
+go test ./...
+```
+
+### 6.3 本地运行
+
+先按引擎官方文档启动 Stalwart，并准备一个引擎管理员账号（用于管理侧 JMAP 对象调用）。随后：
+
+```bash
+cp .env.example .env
+# 按第 7 节填写 .env；至少设置 IM_SECRET、IM_ENGINE_URL、IM_ENGINE_ACCOUNT、
+# IM_ENGINE_USER、IM_ENGINE_PASS、IM_DB_URL
+
+set -a
+. ./.env
+set +a
+
 go run ./cmd/gateway
-
-# 3) 打开 http://127.0.0.1:18444
 ```
 
-健康检查：`GET /healthz` 返回引擎可达性与版本。JMAP 反代：`/jmap/*` 与 `/api/*`（引擎管理 API 走 JMAP 对象）。
+打开 `http://127.0.0.1:18444`，使用引擎管理员邮箱与密码登录后：
 
-邮件接口（均要求已登录）：`GET /api/v1/mail/mailboxes`、`GET /api/v1/mail/messages?mailbox=&q=`、
-`GET|PATCH|DELETE /api/v1/mail/messages/{id}`、`POST /api/v1/mail/send`（可带 `draft_id` 复用草稿并附 `attachments`）、
-`GET /api/v1/mail/attachments/{blobId}?name=&type=`（附件下载）、`POST /api/v1/mail/attachments`（multipart 字段 `file`，单个上限 10 MB，返回 201 与 `blob_id/name/type/size`）、
-`POST /api/v1/mail/drafts`、`PUT|DELETE /api/v1/mail/drafts/{id}`（草稿新建/覆盖/删除，返回 `id` 与 `saved_at`）、`POST /api/v1/mail/batch`（批量已读/删除，单次上限 200 封）；
-`GET /api/v1/mail/messages?collapse=1`（会话折叠，摘要带 `thread_id`/`thread_count`）、`GET /api/v1/mail/threads/{threadId}`（会话内全部邮件摘要）；
-`GET|POST /api/v1/contacts`、`PUT|DELETE /api/v1/contacts/{id}`（通讯录，JMAP Contacts）；
-`GET|POST /api/v1/calendar/events`、`PUT|DELETE /api/v1/calendar/events/{id}`（日历事件，JMAP Calendars）。
+1. 在「邮箱管理 → 域名」登记客户域名，点击「记录」获取 MX / SPF / DKIM / DMARC / MTA-STS 配置；
+2. 在 DNS 服务商完成记录配置并等待生效；
+3. 在「账号」页开设邮箱账号，分配容量、别名与外发限额；
+4. 返回 Webmail 登录新账号，开始收发邮件。
 
-> 草稿与发信校验：主题不超过 400 字、正文不超过 512 KB、地址不超过 254 字符且不得含换行、地址总数不超过 100、附件最多 10 个；超限返回 400 `INVALID_FIELD`，附件超限返回 413 `FILE_TOO_LARGE`。
+健康检查：
 
-安全与稳健性：
-
-- **登录限速**：按账号与来源地址两个维度计连续失败，满 5 次起 30 秒锁定并逐次翻倍（上限 15 分钟），返回 429 与 `Retry-After`。
-- **退出即失效**：会话票据带随机序号，退出登录后进入内存注销名单直至自然过期，旧 Cookie 不能复用。
-- **同源写入校验**：写请求若带 `Origin` 头且与当前主机不一致，直接 403 `CROSS_ORIGIN`。
-- **连接复用**：全部 JMAP 客户端共用一条 HTTP 连接池（空闲 90 秒、单主机 16 条），不再逐请求建连。
-
-> 登录成功后，网关把该会话的邮箱口令暂存在进程内存（`internal/vault`），供后续以用户身份调用 engine 的 JMAP；不落盘、不写日志，退出登录或进程重启即失效。
-
-## 4. 目录
-
-```
-cmd/gateway/          Go 入口（HTTP 服务、静态前端、JMAP 反代）
-internal/config/      环境变量配置
-internal/httpapi/     路由与处理器
-internal/jmap/        引擎会话探测、管理侧与用户侧 JMAP 客户端
-internal/vault/       会话凭据内存保管箱（不落盘、不写日志）
-internal/cloudstore/  第 7 期：超大附件私有存储（本地云盘 / S3-MinIO SigV4）
-internal/httpapi/push.go  第 8 期：VAPID / Web Push 加密推送与新邮件轮询
-internal/store/pg.go  第 9 期：PostgreSQL JSONB 快照持久化（pgx/v5）
-internal/store/tenants.go 第 9 期：多租户存储、用量统计与分租户签名档
-internal/httpapi/tenants.go 第 9 期：租户作用域、套餐配额与租户 CRUD API
-web/                  白标前端（无构建步骤，原生 ESM；含 PWA manifest / Service Worker / 图标与租户管理台）
-docs/BRAND.md         品牌规范：命名、色板、字体、文案语气
-docs/ARCHITECTURE.md  组件、端口、数据流、故障域
-docs/MIGRATION.md     历史邮件与账号迁移指南
-scripts/              运维工具（migrate_imap.py 历史邮件迁移）
-deploy/               systemd unit、nginx 反代示例
+```bash
+curl -fsS http://127.0.0.1:18444/healthz
+# {"engine":{"latency_ms":0,"reachable":true},"status":"ok","version":"1.10.0"}
 ```
 
-## 5. 许可与合规
+### 6.4 systemd 部署
 
-- 本仓库自有代码：**AGPL-3.0-only** 开源（许可全文见 `LICENSE`，版权与第三方组件说明见 `NOTICE.md`）。
-- 商业授权：如不希望遵守 AGPL-3.0 条款（如闭源私有化、OEM、白标交付），可另行取得商业授权，说明见 `COMMERCIAL-LICENSE.md`。
-- 运行时依赖的邮件引擎 Stalwart：**AGPL-3.0 / 商业双许可**（见 `NOTICE.md`）。控制面与其保持独立进程与协议边界，本仓库不包含其源码或二进制；如需集群、SCIM、法务留存等企业能力，须购买 Stalwart Enterprise 许可。
-- 本仓库全部代码为自有实现，未引入任何历史项目或上游 UI 资产（署名见 `NOTICE.md`）；品牌与名称使用规则见 `TRADEMARKS.md`，贡献规则见 `CONTRIBUTING.md`。
-- 通过公网向用户提供服务时，请按 AGPL-3.0 第 13 条在页面显著位置提供对应源代码获取链接。
+仓库提供 `deploy/systemd/immutera-mail-gateway.service` 与 `deploy/nginx/immutera-mail.conf` 模板。典型目录：
 
-## 6. 命名
+```
+/opt/immutera-mail/
+  bin/immutera-mail-gateway
+  web/
+/etc/immutera-mail/gateway.env        # 0640 root:immutera
+/var/lib/immutera-mail/               # registry.json、cloud、archive、vapid-keys.json
+```
 
-- 产品名：**Immutera Mail**
-- 中文名：**立言邮**（取「立言」——写在纸上的话要能立得住）
-- 命名空间：进程 `immutera-mail-gateway` / `immutera-mail-engine`；配置 `/etc/immutera-mail/`；数据 `/var/lib/immutera-mail/`
-- 代码与仓库标识统一 `immutera-mail`，代码内不出现上游产品名
+```bash
+sudo useradd --system --home /var/lib/immutera-mail --shell /usr/sbin/nologin immutera
+sudo install -d -o immutera -g immutera -m 0750 /var/lib/immutera-mail /opt/immutera-mail/web
+sudo install -m 0640 -g immutera .env /etc/immutera-mail/gateway.env
+sudo cp deploy/systemd/immutera-mail-gateway.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now immutera-mail-gateway
+sudo systemctl status immutera-mail-gateway --no-pager
+```
 
+Nginx 部署要点：
 
-## 7. 源码仓库与安全
+- 将 `deploy/nginx/immutera-mail.conf` 中的 `server_name` 与证书路径替换为实际值；
+- 如需启用超大附件（单文件最大 2 GiB），将 `client_max_body_size` 调整为 `2g`，并增加 `proxy_request_buffering off;` 与足够的 `proxy_read_timeout` / `proxy_send_timeout`；
+- 确保反向代理传递 `Host`、`X-Real-IP`、`X-Forwarded-For`、`X-Forwarded-Proto`；
+- 网关的 `IM_PUBLIC_URL` 设置为对外 HTTPS 地址（如 `https://mail.example.com`），用于生成云附件下载链接与 MTA-STS 信息；
+- 开启强制 HTTPS 时设置 `IM_FORCE_HTTPS=1`，并确认代理已正确传递 `X-Forwarded-Proto`，避免重定向循环。
 
-- 源码仓库：<https://gitee.com/l-zhiyuan/immutera-mail>
-- 镜像仓库：<https://gitcode.com/yeah013/immutera-mail>、<https://atomgit.com/yeah013/immutera-mail>
-- 安全问题请勿直接公开提交 Issue，先通过私有渠道联系维护者，详见 `SECURITY.md`。
-- 仓库不包含生产密钥、令牌、客户数据或测试环境之外的配置文件；部署密钥请使用 CI 密钥变量或服务器本地密钥文件。
+---
+
+## 7. 配置参考
+
+全部配置来自环境变量；生产建议放在权限 `0640` 的 `/etc/immutera-mail/gateway.env`，由 systemd 的 `EnvironmentFile` 加载。完整定义见 `internal/config/config.go` 与 `.env.example`。
+
+### 7.1 基础与引擎
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `IM_LISTEN` | `127.0.0.1:18444` | 网关监听地址 |
+| `IM_WEB_DIR` | 可执行文件上级 `web/` | 静态前端目录 |
+| `IM_BRAND` | `immutera` | 品牌标识 |
+| `IM_VERSION` | `1.10.0` | 版本号，显示在登录页与健康检查 |
+| `IM_SECRET` | 随机生成 | 会话签名密钥；生产必须固定，建议 `openssl rand -hex 32` |
+| `IM_DEV` | `false` | 开发模式：放宽静态资源缓存 |
+| `IM_ENGINE_URL` | 空 | 引擎根地址，如 `http://127.0.0.1:8080` |
+| `IM_ENGINE_ACCOUNT` | 空 | 管理侧 JMAP 对象所属 accountId |
+| `IM_ENGINE_USER` / `IM_ENGINE_PASS` | 空 | 引擎管理员凭据（仅环境变量注入，禁止提交仓库） |
+| `IM_PUBLIC_URL` | 按请求推断 | 对外访问基地址，用于云附件链接与 MTA-STS |
+| `IM_FORCE_HTTPS` | `false` | 强制 HTTPS 跳转 |
+
+### 7.2 持久化与目录
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `IM_STATE_FILE` | `/var/lib/immutera-mail/registry.json` | 登记簿 JSON 文件；数据库不可用时回退至此 |
+| `IM_DB_URL` | 空 | PostgreSQL 连接串；启用后登记簿以 JSONB 快照存储，归档使用 PostgreSQL |
+| `IM_CLOUD_BACKEND` | `local` | 超大附件后端：`local` 或 `s3` |
+| `IM_CLOUD_DIR` | `/var/lib/immutera-mail/cloud` | 本地云盘目录 |
+| `IM_CLOUD_MAX_BYTES` | `2147483648`（2 GiB） | 单个超大附件上限 |
+| `IM_CLOUD_TTL_HOURS` | `168`（7 天） | 提取链接有效期 |
+| `IM_S3_ENDPOINT` / `IM_S3_REGION` / `IM_S3_BUCKET` | 空 / `us-east-1` / 空 | S3 / MinIO 配置 |
+| `IM_S3_ACCESS_KEY` / `IM_S3_SECRET_KEY` / `IM_S3_PATH_STYLE` | 空 / 空 / `true` | S3 凭据与路径风格 |
+
+### 7.3 身份安全与推送
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `IM_OIDC_ISSUER` / `IM_OIDC_CLIENT_ID` / `IM_OIDC_CLIENT_SECRET` | 空 | 企业 OIDC 单点登录 |
+| `IM_OIDC_REDIRECT_URL` / `IM_OIDC_SCOPES` / `IM_OIDC_LABEL` | 空 / `openid email profile` / `企业 SSO 登录` | OIDC 回调与展示 |
+| `IM_MTA_STS_MODE` / `IM_MTA_STS_MX` / `IM_MTA_STS_MAX_AGE` | `testing` / 空 / `86400` | MTA-STS 策略 |
+| `IM_VAPID_PUBLIC_KEY` / `IM_VAPID_PRIVATE_KEY` | 自动生成 | Web Push VAPID 密钥；未配置时写入 `IM_VAPID_KEY_FILE`（权限 0600） |
+| `IM_VAPID_SUBJECT` | `mailto:noreply@ysdv.cn` | VAPID 联系地址，建议改为自有地址 |
+| `IM_VAPID_KEY_FILE` | `<StateFile>.vapid.json` | VAPID 密钥文件路径 |
+| `IM_PUSH_POLL_SECONDS` | `8` | 新邮件推送轮询间隔 |
+| `IM_PUSH_ALLOW_INSECURE` | `false` | 仅本机 HTTP 冒烟测试；生产保持关闭 |
+
+### 7.4 归档
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `IM_ARCHIVE_ENABLED` | `true` | 是否启用旁路归档 |
+| `IM_ARCHIVE_DIR` | `/var/lib/immutera-mail/archive` | 原始 EML 只追加存储目录 |
+| `IM_ARCHIVE_POLL_SECONDS` | `20` | 归档采集轮询间隔 |
+| `IM_ARCHIVE_RETENTION_YEARS` | `5` | 默认留存年限 |
+| `IM_ARCHIVE_MAX_MESSAGE_BYTES` | `67108864`（64 MiB） | 单封归档上限 |
+
+> 生产建议配置 `IM_DB_URL` 以启用 PostgreSQL 归档；未配置时归档使用内存实现，重启后数据不保留，仅适合本地验证。
+
+---
+
+## 8. API 与集成
+
+### 8.1 通用约定
+
+- 除 `/healthz`、`/api/v1/meta`、登录与 OIDC 入口外，`/api/v1/*` 与 `/scim/v2/*` 均需要认证；
+- Web 登录使用 HttpOnly 会话 Cookie；写请求需通过同源 Origin 校验；
+- 错误响应统一为：
+
+```json
+{ "error": "可直接展示的中文错误说明", "code": "ERROR_CODE" }
+```
+
+- 常见错误码：`BAD_JSON`、`INVALID_FIELD`、`UNAUTHENTICATED`、`FORBIDDEN`、`CROSS_ORIGIN`、`TOO_MANY_ATTEMPTS`、`ENGINE_UNAVAILABLE`、`FILE_TOO_LARGE`、`DAILY_SEND_LIMIT`、`SHARED_READONLY`、`SHARED_REPLY_ONLY`、`TENANT_FORBIDDEN`、`TENANT_QUOTA`、`TENANT_SUSPENDED`、`TENANT_IN_USE`。
+
+### 8.2 接口分组
+
+| 分组 | 代表端点 | 说明 |
+|---|---|---|
+| 健康与会话 | `GET /healthz`、`GET /api/v1/meta`、`POST /api/v1/session`、`POST /api/v1/session/mfa`、`DELETE /api/v1/session` | 登录、MFA、退出、引擎状态 |
+| 邮件 | `GET /api/v1/mail/mailboxes`、`GET /api/v1/mail/messages`、`GET /api/v1/mail/messages/{id}`、`POST /api/v1/mail/send`、`POST /api/v1/mail/drafts`、`POST /api/v1/mail/batch` | 文件夹、列表、详情、发信、草稿、批量操作 |
+| 附件 | `POST /api/v1/mail/attachments`、`GET /api/v1/mail/attachments/{blobId}`、`POST /api/v1/cloud/attachments`、`GET /c/{id}` | 普通附件与超大附件 |
+| 邮件设置 | `GET /api/v1/mail/templates`、`GET /api/v1/mail/signature`、`GET\|PUT /api/v1/mail/filters`、`GET\|PUT /api/v1/mail/vacation` | 模板、签名、Sieve、休假回复 |
+| 通讯录与日历 | `GET\|POST /api/v1/contacts`、`GET\|POST /api/v1/calendar/events` | 联系人、日程 |
+| 域名与账号 | `GET\|POST /api/v1/domains`、`POST /api/v1/domains/{name}/verify`、`GET\|POST /api/v1/accounts`、`POST /api/v1/accounts/{address}/offboard`、`POST /api/v1/accounts/{address}/restore` | 域名、DNS、账号与离职交接 |
+| 组织与共享 | `/api/v1/shared-mailboxes`、`/api/v1/departments`、`/api/v1/mailing-lists`、`/api/v1/directory/*`、`/scim/v2/*` | 共享邮箱、部门、邮件列表、目录同步 |
+| 投递与集成 | `/api/v1/queue`、`/api/v1/relay`、`/api/v1/webhooks`、`/api/v1/push/*` | 队列、中继、Webhook、Web Push |
+| 租户与审计 | `/api/v1/tenants`、`/api/v1/overview`、`/api/v1/audit` | 多租户、概览、操作留痕 |
+| 安全与合规 | `/api/v1/security/*`、`/api/v1/archive/*`、`/api/v1/dlp/*`、`/api/v1/crypto/*` | 身份安全、归档、DLP、S/MIME 与 OpenPGP |
+
+> 完整路由定义见 `internal/httpapi/router.go`；前端调用示例见 `web/assets/*.js`。
+
+### 8.3 Webhook 签名验证
+
+网关向订阅 URL 发送 `POST` JSON，并附带：
+
+- `X-Immutera-Event`：事件类型（如新邮件）
+- `X-Immutera-Delivery`：投递 ID
+- `X-Immutera-Timestamp`：Unix 时间戳
+- `X-Immutera-Signature: sha256=<hex>`：`HMAC_SHA256(secret, timestamp + "." + rawBody)`
+
+接收方应先验证签名与时间戳窗口，再处理正文。
+
+---
+
+## 9. 目录结构
+
+```
+cmd/gateway/              Go 网关入口、静态资源托管与 JMAP 反代
+internal/config/          环境变量配置
+internal/httpapi/         路由、会话、邮件、管理、安全、归档、DLP、加密与推送处理器
+internal/jmap/            引擎会话探测、管理侧与用户侧 JMAP 客户端
+internal/vault/           会话邮箱口令内存保管箱（不落盘、不写日志）
+internal/store/           登记簿、PostgreSQL JSONB 快照、租户、DLP 与加密存储
+internal/archive/         只读归档、eDiscovery（PostgreSQL / 内存实现）
+internal/mailcrypto/      S/MIME 与 OpenPGP 签名、加密、解密与验签
+internal/cloudstore/      超大附件私有存储（本地 / S3-MinIO SigV4）
+internal/validate/        输入校验
+web/                      白标前端（原生 ESM、CSS、PWA manifest、Service Worker、图标）
+docs/                     架构、品牌、迁移指南与界面截图
+deploy/                   systemd unit、Nginx 反向代理模板、CI 部署脚本
+scripts/                  运维与迁移工具（如 migrate_imap.py）
+.workflow/                Gitee Go 部署流水线
+LICENSE                   AGPL-3.0-only 许可全文
+COMMERCIAL-LICENSE.md     商业授权说明
+NOTICE.md                 版权与第三方组件声明
+TRADEMARKS.md             品牌与名称使用规则
+CONTRIBUTING.md           贡献指南
+SECURITY.md               安全披露流程
+```
+
+---
+
+## 10. 部署与运维
+
+### 10.1 配置与密钥
+
+- `IM_SECRET` 必须固定并纳入密钥管理；留空会在每次启动时随机生成，导致全部会话失效。
+- `IM_ENGINE_PASS`、OIDC Client Secret、S3 密钥、Webhook 签名密钥、归档库连接串均只放在受保护的服务器环境文件或密钥系统中，**不得提交到 Git**。
+- 网关会把 Webhook 账号密码等敏感字段加密保存；仍建议限制 `/var/lib/immutera-mail` 与 `gateway.env` 的文件权限。
+- 生产建议 `gateway.env` 由 `root:immutera` 持有、权限 `0640`；systemd 使用专用低权限用户 `immutera` 运行。
+
+### 10.2 备份
+
+至少备份以下内容：
+
+| 内容 | 位置 | 方式 |
+|---|---|---|
+| 登记簿快照 | PostgreSQL `immutera_mail_registry` 或 `registry.json` | `pg_dump` / 文件快照 |
+| 归档元数据与索引 | PostgreSQL 归档表 | `pg_dump` |
+| 归档原始 EML | `IM_ARCHIVE_DIR` | 目录级备份 |
+| 云附件 | `IM_CLOUD_DIR` 或 S3 桶 | 目录备份 / 对象存储版本化 |
+| VAPID 密钥 | `IM_VAPID_KEY_FILE` | 权限 0600 备份，丢失会导致已订阅设备推送失效 |
+| 邮件数据 | 引擎存储目录与引擎数据库 | 按引擎官方备份方案执行 |
+
+### 10.3 监控与升级
+
+- 存活与依赖检查：`GET /healthz`（返回 503 表示引擎不可达）。
+- 服务日志：`journalctl -u immutera-mail-gateway -f`；引擎日志按引擎部署方式查看。
+- 升级步骤：备份 → 替换 `bin/immutera-mail-gateway` 与 `web/` → `systemctl restart immutera-mail-gateway` → 验证 `/healthz` 与登录。
+- 数据库表结构由网关启动时自动创建/迁移；升级前仍应完成数据库备份。
+- 证书与域名：HTTPS 证书过期会影响登录、PWA 与 Web Push；建议启用自动续期并监控到期时间。
+- 超大附件与归档会持续占用磁盘，建议对 `/var/lib/immutera-mail` 设置容量告警与清理策略。
+
+---
+
+## 11. 数据迁移
+
+历史邮件与账号迁移参见 `docs/MIGRATION.md`，脚本位于 `scripts/migrate_imap.py`：
+
+- 纯 Python 标准库，读取源 IMAP 邮箱并投递到目标邮箱；
+- 支持文件夹角色映射、`--map` 自定义映射、`--dry-run` 预演与 `--limit` 限制；
+- 支持按 UID 断点续传，适合大批量分批迁移；
+- 通讯录与日历通过 CardDAV / CalDAV 客户端同步，与 Webmail 共用同一份数据；
+- 管理员先在「账号」页开通目标邮箱并完成 DNS 配置，再运行迁移脚本。
+
+---
+
+## 12. 贡献与安全
+
+- 提交代码前请阅读 `CONTRIBUTING.md`，并确保 `go vet ./...` 与 `go test ./...` 通过；
+- 前端位于 `web/`，为原生 ESM 与 CSS，无需构建步骤；修改后请手动验证桌面端、移动端与 PWA 离线行为；
+- 请勿在 Issue、PR、测试数据或截图中放入真实邮箱密码、生产 IP、客户邮件正文、密钥或令牌；
+- 安全问题请勿公开提交 Issue，先按 `SECURITY.md` 的私有渠道联系维护者，并附上复现步骤与影响范围；
+- 提交前请确认未引入不兼容许可的第三方代码或资产，第三方组件需同步更新 `NOTICE.md`。
+
+---
+
+## 13. 许可与合规
+
+本项目已采用 **AGPL-3.0-only** 开源，许可与商业授权文档均已落盘：
+
+- **自有代码**：`cmd/`、`internal/`、`web/`、`docs/`、`deploy/`、`scripts/` 等由深圳市优思迪科技有限公司开发的代码与文档，采用 **GNU Affero General Public License v3.0 only（AGPL-3.0-only）**，全文见 `LICENSE`。
+- **商业授权**：如不希望遵守 AGPL-3.0（包括闭源私有化、OEM、白标交付或不愿向网络用户提供对应源代码），可另行取得商业授权，详见 `COMMERCIAL-LICENSE.md`；商业授权以双方签署的书面合同为准。
+- **Stalwart 邮件引擎**：作为独立进程运行，采用 **AGPL-3.0（Community）或商业许可（Enterprise）** 双许可；本仓库不包含、不链接、不修改其源码或二进制。部署或分发引擎时请遵守其许可；如需集群、法务留存等企业能力，须取得 Stalwart 商业许可。
+- **品牌与标识**：“立言邮”“Immutera Mail”等名称、Logo 与品牌标识不在 AGPL-3.0 授权范围内，使用规则见 `TRADEMARKS.md`。
+- **网络服务义务**：通过公网或内网向用户提供修改后的版本时，请按 AGPL-3.0 第 13 条在页面显著位置提供对应源代码获取链接；分发时请保留版权、许可与 `NOTICE.md` 声明。
+- **第三方组件**：Go 依赖与前端实现均为自有或按兼容许可使用，详细署名与边界见 `NOTICE.md`。
+
+---
+
+## 14. 源码仓库
+
+| 平台 | 地址 |
+|---|---|
+| Gitee（主仓库） | <https://gitee.com/l-zhiyuan/immutera-mail> |
+| GitHub | <https://github.com/yeah013/immutera-mail> |
+| GitCode 镜像 | <https://gitcode.com/yeah013/immutera-mail> |
+| AtomGit 镜像 | <https://atomgit.com/yeah013/immutera-mail> |
+
+- 安全问题请勿直接公开提交 Issue，先通过 `SECURITY.md` 的私有渠道联系维护者；
+- 仓库不包含生产密钥、令牌、客户数据或生产环境配置文件；部署密钥请使用 CI 密钥变量或服务器本地密钥文件；
+- 立言邮 · Immutera Mail —— 写在纸上的话，要立得住。
