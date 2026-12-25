@@ -199,3 +199,11 @@ deploy/               systemd unit、nginx 反代示例
 - 中文名：**立言邮**（取「立言」——写在纸上的话要能立得住）
 - 命名空间：进程 `immutera-mail-gateway` / `immutera-mail-engine`；配置 `/etc/immutera-mail/`；数据 `/var/lib/immutera-mail/`
 - 代码与仓库标识统一 `immutera-mail`，代码内不出现上游产品名
+
+
+## 7. 源码仓库与安全
+
+- 源码仓库：<https://gitee.com/l-zhiyuan/immutera-mail>
+- 镜像仓库：<https://gitcode.com/yeah013/immutera-mail>、<https://atomgit.com/yeah013/immutera-mail>
+- 安全问题请勿直接公开提交 Issue，先通过私有渠道联系维护者，详见 `SECURITY.md`。
+- 仓库不包含生产密钥、令牌、客户数据或测试环境之外的配置文件；部署密钥请使用 CI 密钥变量或服务器本地密钥文件。

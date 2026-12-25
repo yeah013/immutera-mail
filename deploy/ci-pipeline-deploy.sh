@@ -3,7 +3,7 @@
 set -eu
 
 RELEASE="${1:-dist/release.tgz}"
-HOST="${DEPLOY_HOST:-118.193.33.166}"
+HOST="${DEPLOY_HOST:-mail.ysdv.cn}"
 USER_NAME="${DEPLOY_USER:-ubuntu}"
 
 if [ ! -f "$RELEASE" ]; then

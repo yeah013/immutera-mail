@@ -16,3 +16,18 @@ files/
 __pycache__/
 *.pyc
 .migrate-imap-state.json
+# 本地/生产敏感配置与密钥（绝不提交）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+gateway.env
+vapid-keys.json
+registry.json
+*.sqlite
+*.db
