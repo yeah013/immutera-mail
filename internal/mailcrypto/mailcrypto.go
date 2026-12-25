@@ -7,6 +7,7 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
@@ -125,13 +126,14 @@ type SMIMEParseResult struct {
 // ---------- S/MIME ----------
 
 func smimeInfoFromCert(cert *x509.Certificate, hasPrivate bool) SMIMEInfo {
+	certSum := sha256.Sum256(cert.Raw)
 	info := SMIMEInfo{
 		CommonName:     cert.Subject.CommonName,
 		Issuer:         cert.Issuer.String(),
 		Serial:         cert.SerialNumber.Text(16),
 		NotBefore:      cert.NotBefore,
 		NotAfter:       cert.NotAfter,
-		Fingerprint:    hex.EncodeToString(cert.Raw),
+		Fingerprint:    hex.EncodeToString(certSum[:]),
 		DaysLeft:       int(time.Until(cert.NotAfter).Hours() / 24),
 		Expired:        time.Now().After(cert.NotAfter),
 		HasPrivateKey:  hasPrivate,
@@ -1154,7 +1156,7 @@ func decodeEntityLayer(raw []byte, smime *SMIMEIdentity, pgpPriv *PGPIdentity, p
 			if err != nil {
 				return nil, fmt.Errorf("PGP 读取明文失败：%v", err)
 			}
-			res.Encrypted = true
+			res.Encrypted = md.IsEncrypted
 			if md.IsSigned {
 				res.Signed = true
 				if md.SignatureError != nil {

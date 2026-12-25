@@ -367,7 +367,7 @@ let shellState = { address: '', view: 'mail', isAdmin: false, isSuper: false, is
 
 function currentView() {
   const raw = (location.hash || '').replace(/^#\/?/, '').trim();
-  const v = VIEWS[raw];
+  const v = Object.hasOwn(VIEWS, raw) ? VIEWS[raw] : null;
   return v && (!v.admin || shellState.isAdmin) && (!v.superOnly || shellState.isSuper) && (!v.archive || shellState.isAdmin || shellState.isAuditor) ? raw : 'mail';
 }
 

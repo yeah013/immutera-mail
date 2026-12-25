@@ -25,3 +25,15 @@ func TestAsyncPersistenceFlushAndCoalesce(t *testing.T) {
 		t.Fatal("account not persisted after Flush")
 	}
 }
+
+func TestAsyncPersistenceFlushReportsWriteFailure(t *testing.T) {
+	// 把状态文件路径指向一个已存在目录，使原子替换必然失败，Flush 应返回错误而不是假装已落盘。
+	dir := t.TempDir()
+	r := newRegistry(100, dir, "", true)
+	if _, err := r.UpsertDomain(Domain{Name: "fail.example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err == nil {
+		t.Fatal("Flush should report persistence failure")
+	}
+}

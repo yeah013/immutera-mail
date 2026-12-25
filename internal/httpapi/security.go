@@ -450,12 +450,17 @@ func (s *Server) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 	method := "mfa"
 	passed := verifyTOTP(secret, in.Code, now)
 	if !passed {
-		if remaining, ok := verifyRecoveryCode(sec.MFARecoveryHashes, in.Code); ok {
+		// 恢复码必须在登记簿写锁内重新校验并消费，避免并发请求用同一恢复码各通过一次。
+		consumed := false
+		s.registry.MutateAccountSecurity(snapshot.Address, func(x *store.AccountSecurity) {
+			if remaining, ok := verifyRecoveryCode(x.MFARecoveryHashes, in.Code); ok {
+				x.MFARecoveryHashes = remaining
+				consumed = true
+			}
+		})
+		if consumed {
 			passed = true
 			method = "recovery"
-			s.registry.MutateAccountSecurity(snapshot.Address, func(x *store.AccountSecurity) {
-				x.MFARecoveryHashes = remaining
-			})
 		}
 	}
 	if !passed {
@@ -763,6 +768,9 @@ func (s *Server) handleClientPasswordEnable(w http.ResponseWriter, r *http.Reque
 		x.ClientPasswordSetAt = time.Now().UTC()
 	})
 	s.syncEngineSecretConsumers(actor, enc)
+	// 引擎密码已切换，吊销旧网页会话并清掉缓存的旧凭据，避免继续用旧密码访问引擎。
+	s.registry.RevokeSessions(actor)
+	s.creds.Delete(actor)
 	s.registry.AppendAudit(store.Audit{Actor: actor, Action: "security.client_password_enable", Target: actor, Result: "ok", Detail: "启用客户端专用密码并轮换引擎凭据"})
 	writeJSON(w, http.StatusOK, s.clientPasswordPayload(r, actor, clientPwd, hint))
 }
@@ -806,6 +814,8 @@ func (s *Server) handleClientPasswordRotate(w http.ResponseWriter, r *http.Reque
 		x.ClientPasswordSetAt = time.Now().UTC()
 	})
 	s.syncEngineSecretConsumers(actor, enc)
+	s.registry.RevokeSessions(actor)
+	s.creds.Delete(actor)
 	s.registry.AppendAudit(store.Audit{Actor: actor, Action: "security.client_password_rotate", Target: actor, Result: "ok", Detail: "重置客户端专用密码"})
 	writeJSON(w, http.StatusOK, s.clientPasswordPayload(r, actor, clientPwd, hint))
 }
@@ -849,6 +859,8 @@ func (s *Server) handleClientPasswordDisable(w http.ResponseWriter, r *http.Requ
 		x.ClientPasswordSetAt = time.Time{}
 	})
 	s.syncEngineSecretConsumers(actor, enc)
+	s.registry.RevokeSessions(actor)
+	s.creds.Delete(actor)
 	s.registry.AppendAudit(store.Audit{Actor: actor, Action: "security.client_password_disable", Target: actor, Result: "ok", Detail: "停用客户端专用密码并恢复主密码登录引擎"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "client_password_enabled": false})
 }

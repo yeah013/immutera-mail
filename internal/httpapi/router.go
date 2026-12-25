@@ -140,10 +140,11 @@ func New(cfg config.Config, webDir string) *Server {
 }
 
 // Flush 等待登记簿已入队的异步持久化快照全部落盘，供网关优雅停机时调用。
-func (s *Server) Flush() {
+func (s *Server) Flush() error {
 	if s != nil && s.registry != nil {
-		s.registry.Flush()
+		return s.registry.Flush()
 	}
+	return nil
 }
 
 // Handler 返回完整路由。
@@ -635,6 +636,10 @@ func (s *Server) proxy() http.Handler {
 func (s *Server) static() http.Handler {
 	fs := http.FileServer(http.Dir(s.webDir))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			writeErr(w, http.StatusNotFound, "NOT_FOUND", "接口不存在")
+			return
+		}
 		p := filepath.Join(s.webDir, filepath.Clean(r.URL.Path))
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			base := filepath.Base(p)
@@ -649,8 +654,8 @@ func (s *Server) static() http.Handler {
 				w.Header().Set("Cache-Control", "no-cache")
 			default:
 				if !s.cfg.DevMode {
-					// 资源带版本查询串时长期缓存；其余交给协商缓存
-					if r.URL.RawQuery != "" {
+					// 仅静态资源带版本查询串时长期缓存；入口 HTML 不允许 immutable，避免 ?utm 等查询串锁死旧页面。
+					if r.URL.RawQuery != "" && strings.ToLower(filepath.Ext(base)) != ".html" {
 						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 					} else {
 						w.Header().Set("Cache-Control", "no-cache")

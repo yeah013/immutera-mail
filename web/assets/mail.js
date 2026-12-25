@@ -41,6 +41,7 @@ const state = {
   sharedRole: '',
   sharedList: [],
   actor: '',
+  listReqSeq: 0,
 };
 
 const ROLE_LABEL = {
@@ -449,6 +450,7 @@ async function loadList(root, ctx) {
   const listEl = root.querySelector('#ml-list');
   const countEl = root.querySelector('#ml-count');
   if (!listEl) return;
+  const seq = ++state.listReqSeq;
   listEl.innerHTML = `<div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div><div class="ml-skeleton"></div>`;
   state.loading = true;
   state.picking = false;
@@ -460,6 +462,7 @@ async function loadList(root, ctx) {
     if (state.collapsed) p.set('collapse', '1');
     data = await mailApi(ctx, '/mail/messages?' + p.toString());
   } catch (e) {
+    if (seq !== state.listReqSeq) return;
     state.loading = false;
     if (e.code === 'SESSION_STALE' || e.status === 401) {
       listEl.innerHTML = `<div class="ml-empty"><b>会话已失效</b><span>${esc(e.message)}</span></div>`;
@@ -470,6 +473,7 @@ async function loadList(root, ctx) {
     syncPickUI(root, ctx);
     return;
   }
+  if (seq !== state.listReqSeq) return;
   state.loading = false;
   state.messages = data.items || [];
   state.total = data.total || 0;
@@ -614,7 +618,16 @@ async function runBatch(root, ctx, action) {
   if (action === 'trash' && !window.confirm(`确定删除选中的 ${ids.length} 封邮件？`)) return;
   try {
     const r = await mailApi(ctx, '/mail/batch', { method: 'POST', body: JSON.stringify({ ids, action }) });
-    ctx.toast(action === 'trash' ? `已删除 ${r.count} 封邮件` : `已将 ${r.count} 封邮件标为已读`);
+    if (action === 'trash') {
+      const moved = r.moved_to_trash || 0;
+      const destroyed = r.destroyed || 0;
+      const msg = moved && destroyed
+        ? `已移入已删除 ${moved} 封，彻底删除 ${destroyed} 封`
+        : destroyed ? `已彻底删除 ${destroyed} 封` : `已移入已删除 ${moved} 封`;
+      ctx.toast(msg);
+    } else {
+      ctx.toast(`已处理 ${r.count} 封邮件`);
+    }
     if (action === 'trash' && state.selected && ids.includes(state.selected)) {
       state.selected = null; state.detail = null;
       renderReaderPlaceholder(root);
@@ -891,10 +904,10 @@ function renderReader(root, ctx, d, thread = []) {
   });
   pane.querySelector('#mr-delete')?.addEventListener('click', async () => {
     try {
-      await mailApi(ctx, '/mail/messages/' + encodeURIComponent(d.id), { method: 'DELETE' });
-      ctx.toast('已移入已删除');
+      const r = await mailApi(ctx, '/mail/messages/' + encodeURIComponent(d.id), { method: 'DELETE' });
+      ctx.toast(r && r.action === 'destroyed' ? '已彻底删除' : '已移入已删除');
       await loadFolders(root, ctx);
-      if (state.mailbox !== 'trash') await loadList(root, ctx);
+      await loadList(root, ctx);
       state.selected = null; state.detail = null;
       renderReaderPlaceholder(root);
       setMobileReading(root, false);
@@ -1211,12 +1224,33 @@ function openCompose(root, ctx, preset = {}) {
     timer = setTimeout(() => { if (!closed) enqueueSave(); }, 1200);
   }
 
+  // waitForUploadsIdle 等待附件上传结束（上线数量归零）或写信窗口被中止，超时返回仍在上传。
+  function waitForUploadsIdle(maxMs) {
+    return new Promise((resolve) => {
+      const start = Date.now();
+      const tick = () => {
+        if (closed || uploading <= 0 || Date.now() - start >= maxMs) return resolve();
+        setTimeout(tick, 50);
+      };
+      tick();
+    });
+  }
+
   async function closeWithSave(notify) {
     if (closed) return;
     clearTimeout(timer);
+    if (uploading > 0) {
+      setStatus('等待附件上传完成…');
+      await waitForUploadsIdle(60000);
+      if (closed) return;
+      if (uploading > 0) {
+        setStatus('附件仍在上传，请稍候');
+        ctx.toast('附件仍在上传，请等待完成后再关闭', 'warn');
+        return;
+      }
+    }
     const hasContent = draftId || !isEmpty(payload());
     if (hasContent) {
-      if (uploading > 0) setStatus('等待附件上传完成…');
       const ok = await enqueueSave();
       if (notify && ok) ctx.toast('已保存到草稿箱');
     }

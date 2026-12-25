@@ -118,7 +118,7 @@ func (a *Admin) call(ctx context.Context, m methodCall) (string, map[string]any,
 	if err := json.Unmarshal(tuple[1], &result); err != nil {
 		return "", nil, fmt.Errorf("%w: missing method result", ErrBadPayload)
 	}
-	if strings.HasSuffix(name, "/error") {
+	if name == "error" || strings.HasSuffix(name, "/error") {
 		return name, result, fmt.Errorf("%w: %v", ErrRejected, result["type"])
 	}
 	return name, result, nil
@@ -312,9 +312,12 @@ func (a *Admin) DKIMRecords(ctx context.Context, domainName string) ([]DKIMRecor
 		if did != id {
 			continue
 		}
+		if item["selector"] == nil || item["publicKey"] == nil {
+			continue
+		}
 		selector := strings.TrimSpace(fmt.Sprint(item["selector"]))
 		pub := strings.TrimSpace(fmt.Sprint(item["publicKey"]))
-		if selector == "" || pub == "" || pub == "<nil>" {
+		if selector == "" || selector == "<nil>" || pub == "" || pub == "<nil>" {
 			continue
 		}
 		keyType := "ed25519"

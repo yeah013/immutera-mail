@@ -385,6 +385,11 @@ func (s *Server) handleSharedMailboxPatch(w http.ResponseWriter, r *http.Request
 			apiError(w, err)
 			return
 		}
+		if extra := *in.QuotaBytes - cur.QuotaBytes; extra > 0 {
+			if !s.checkTenantStorageQuota(w, s.registry.TenantOfActor(addr), extra) {
+				return
+			}
+		}
 		cur.QuotaBytes = *in.QuotaBytes
 		patch["quotas"] = map[string]any{"maxDiskQuota": *in.QuotaBytes}
 	}

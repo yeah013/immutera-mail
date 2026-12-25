@@ -985,18 +985,39 @@ func (s *Server) updateSCIMGroup(w http.ResponseWriter, r *http.Request, cur sto
 
 	deptName := cur.Name
 	if !strings.EqualFold(name, cur.Name) {
-		// 部门改名：同步迁移账号归属。
+		// 部门改名：同步迁移账号归属；任一步失败都回滚，避免留下新旧两个部门或半迁移成员。
+		if _, exists := s.registry.GetDepartment(name); exists {
+			scimError(w, http.StatusConflict, "目标部门名称已存在")
+			return
+		}
 		if _, err := s.registry.UpsertDepartment(store.Department{
 			Name: name, Description: cur.Description, GroupAddress: targetAddr, ExternalID: targetExt,
 		}); err != nil {
 			scimError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		for _, a := range s.registry.AccountsInDepartment(cur.Name) {
-			a.Department = name
-			_, _ = s.registry.UpsertAccount(a)
+		migrated := make([]store.Account, 0)
+		rollback := func() {
+			for _, old := range migrated {
+				_, _ = s.registry.UpsertAccount(old)
+			}
+			_ = s.registry.DeleteDepartment(name)
 		}
-		_ = s.registry.DeleteDepartment(cur.Name)
+		for _, a := range s.registry.AccountsInDepartment(cur.Name) {
+			old := a
+			a.Department = name
+			if _, err := s.registry.UpsertAccount(a); err != nil {
+				rollback()
+				scimError(w, http.StatusInternalServerError, "迁移部门成员失败："+describe(err))
+				return
+			}
+			migrated = append(migrated, old)
+		}
+		if err := s.registry.DeleteDepartment(cur.Name); err != nil {
+			rollback()
+			scimError(w, http.StatusInternalServerError, "删除旧部门失败："+describe(err))
+			return
+		}
 		deptName = name
 	} else {
 		if _, err := s.registry.UpsertDepartment(store.Department{
@@ -1237,13 +1258,14 @@ func (s *Server) handleSCIMGroupDelete(w http.ResponseWriter, r *http.Request) {
 		scimError(w, http.StatusNotFound, "组/部门不存在")
 		return
 	}
-	affected := s.setDepartmentMembers(cur.Name, nil)
+	// 先删引擎侧动态邮件组，失败时本地部门与成员保持不变，避免只清空成员留下半成品。
 	if cur.GroupAddress != "" {
 		if err := s.destroyMailingListByAddress(r.Context(), cur.GroupAddress); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
 			scimError(w, http.StatusBadGateway, "删除动态邮件组失败："+describe(err))
 			return
 		}
 	}
+	affected := s.setDepartmentMembers(cur.Name, nil)
 	if err := s.registry.DeleteDepartment(cur.Name); err != nil {
 		scimError(w, http.StatusInternalServerError, describe(err))
 		return

@@ -136,6 +136,18 @@ func (r *Registry) DeleteTenant(id string) error {
 		}
 	}
 	delete(r.tenants, id)
+	delete(r.signatures, id)
+	delete(r.dlpPolicies, id)
+	for k, c := range r.cryptoContacts {
+		if tenantOrDefault(c.TenantID) == id {
+			delete(r.cryptoContacts, k)
+		}
+	}
+	for k, c := range r.cryptoIdentities {
+		if tenantOrDefault(c.TenantID) == id {
+			delete(r.cryptoIdentities, k)
+		}
+	}
 	r.saveLocked()
 	return nil
 }
@@ -337,7 +349,7 @@ func (r *Registry) ListAuditForTenant(id string, limit int) []Audit {
 func (r *Registry) SetAccountRole(addr, role string) (Account, error) {
 	addr = normalizeAccountKey(addr)
 	role = strings.ToLower(strings.TrimSpace(role))
-	if role != "" && role != "admin" && role != "user" {
+	if role != "" && role != "admin" && role != "user" && role != "auditor" {
 		return Account{}, ErrNotFound
 	}
 	if role == "user" {

@@ -2841,6 +2841,7 @@ export async function renderArchive(root, ctx) {
   let offset = 0;
   let total = 0;
   let items = [];
+  let searchSeq = 0;
 
   const queryString = (extra = {}) => {
     const p = new URLSearchParams();
@@ -2945,13 +2946,16 @@ export async function renderArchive(root, ctx) {
 
   async function search(nextOffset = 0) {
     offset = nextOffset;
+    const seq = ++searchSeq;
     const qs = queryString({ limit: pageSize, offset });
     try {
       const r = await ctx.api(`/archive/search?${qs}`);
+      if (seq !== searchSeq) return; // 已有更新的检索请求，忽略旧响应
       items = r.items || [];
       total = Number(r.total) || 0;
       renderRows();
     } catch (e) {
+      if (seq !== searchSeq) return;
       const tbody = root.querySelector('#ar-tbody');
       if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="muted">检索失败：${esc(e.message)}</td></tr>`;
     }

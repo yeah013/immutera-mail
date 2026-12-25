@@ -261,6 +261,10 @@ func (s *Server) handleMailPatch(w http.ResponseWriter, r *http.Request, actor s
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
+	if !validMailID(id) {
+		writeErr(w, http.StatusBadRequest, "BAD_MAIL_ID", "邮件标识不合法")
+		return
+	}
 	var in mailPatchReq
 	if !decodeJSON(w, r, &in) {
 		return
@@ -325,6 +329,20 @@ func (s *Server) handleMailDelete(w http.ResponseWriter, r *http.Request, actor 
 		return
 	}
 	if trash := resolveMailbox(boxes, "trash"); trash != nil {
+		where, err := svc.MailboxIDsOf(r.Context(), []string{id})
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		if where[id][trash.ID] {
+			// 已在回收站再次删除：彻底销毁，避免只重复 move 而用户误以为已删除。
+			if err := svc.DestroyEmail(r.Context(), id); err != nil {
+				apiError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "action": "destroyed"})
+			return
+		}
 		if err := svc.UpdateEmail(r.Context(), id, map[string]any{
 			"mailboxIds":      map[string]any{trash.ID: true},
 			"keywords/$seen":  true,
@@ -696,6 +714,8 @@ func (s *Server) handleMailBatch(w http.ResponseWriter, r *http.Request, actor s
 	}
 	patch := map[string]any{}
 	destroy := false
+	destroyIDs := []string{}
+	moveIDs := ids
 	switch in.Action {
 	case "mark_read":
 		patch["keywords/$seen"] = true
@@ -712,10 +732,26 @@ func (s *Server) handleMailBatch(w http.ResponseWriter, r *http.Request, actor s
 			return
 		}
 		if trash := resolveMailbox(boxes, "trash"); trash != nil {
+			where, err := svc.MailboxIDsOf(r.Context(), ids)
+			if err != nil {
+				apiError(w, err)
+				return
+			}
+			moveIDs = make([]string, 0, len(ids))
+			for _, id := range ids {
+				if where[id][trash.ID] {
+					destroyIDs = append(destroyIDs, id)
+				} else {
+					moveIDs = append(moveIDs, id)
+				}
+			}
 			patch["mailboxIds"] = map[string]any{trash.ID: true}
 			patch["keywords/$seen"] = true
+			patch["keywords/$draft"] = nil
 		} else {
 			destroy = true
+			destroyIDs = ids
+			moveIDs = nil
 		}
 	default:
 		writeErr(w, http.StatusBadRequest, "UNSUPPORTED_ACTION", "不支持的批量动作")
@@ -725,13 +761,29 @@ func (s *Server) handleMailBatch(w http.ResponseWriter, r *http.Request, actor s
 	if destroy {
 		err = svc.DestroyEmails(r.Context(), ids)
 	} else {
-		err = svc.BatchUpdate(r.Context(), ids, patch)
+		if len(moveIDs) > 0 {
+			if err = svc.BatchUpdate(r.Context(), moveIDs, patch); err != nil {
+				apiError(w, err)
+				return
+			}
+		}
+		if len(destroyIDs) > 0 {
+			if err = svc.DestroyEmails(r.Context(), destroyIDs); err != nil {
+				apiError(w, err)
+				return
+			}
+		}
 	}
 	if err != nil {
 		apiError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(ids), "action": in.Action})
+	resp := map[string]any{"ok": true, "count": len(ids), "action": in.Action}
+	if in.Action == "trash" {
+		resp["destroyed"] = len(destroyIDs)
+		resp["moved_to_trash"] = len(moveIDs)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type mailSendReq struct {

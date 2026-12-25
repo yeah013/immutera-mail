@@ -51,7 +51,9 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("shutdown: %v", err)
 	}
-	apiServer.Flush()
+	if err := apiServer.Flush(); err != nil {
+		log.Printf("flush registry snapshot: %v", err)
+	}
 }
 
 // defaultWebDir 按可执行文件位置推断 web 目录，兼容 go run 与 systemd 部署。

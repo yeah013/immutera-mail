@@ -215,7 +215,7 @@ func (u *User) do(ctx context.Context, using []string, calls [][]any) ([]methodR
 		if len(tuple) >= 3 {
 			_ = json.Unmarshal(tuple[2], &callID)
 		}
-		if strings.HasSuffix(name, "/error") {
+		if name == "error" || strings.HasSuffix(name, "/error") {
 			return nil, fmt.Errorf("%w: %s %v", ErrRejected, name, args["type"])
 		}
 		res = append(res, methodResp{Name: name, Args: args, CallID: callID})
@@ -420,6 +420,42 @@ func (m *MailService) GetSummaries(ctx context.Context, ids []string) ([]Message
 			continue
 		}
 		out = append(out, toSummary(o))
+	}
+	return out, nil
+}
+
+// MailboxIDsOf 批量读取邮件所属邮箱 ID 集合，用于判断邮件是否已在回收站。
+func (m *MailService) MailboxIDsOf(ctx context.Context, ids []string) (map[string]map[string]bool, error) {
+	out := make(map[string]map[string]bool, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	args, err := m.call(ctx, "Email/get", map[string]any{
+		"ids":        ids,
+		"properties": []string{"mailboxIds"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, _ := args["list"].([]any)
+	for _, item := range list {
+		o, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := str(o["id"])
+		if id == "" {
+			continue
+		}
+		boxes := map[string]bool{}
+		if raw, ok := o["mailboxIds"].(map[string]any); ok {
+			for boxID, v := range raw {
+				if v == true {
+					boxes[boxID] = true
+				}
+			}
+		}
+		out[id] = boxes
 	}
 	return out, nil
 }

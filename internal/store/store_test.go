@@ -93,3 +93,23 @@ func TestRegistryPhase4StatePersistence(t *testing.T) {
 		t.Fatal("old session should remain revoked after restart")
 	}
 }
+
+func TestSetAccountRoleAcceptsAuditor(t *testing.T) {
+	r := New(100)
+	if _, err := r.UpsertDomain(Domain{Name: "example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.UpsertAccount(Account{Address: "auditor@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.SetAccountRole("auditor@example.com", "auditor"); err != nil {
+		t.Fatalf("auditor role should be accepted: %v", err)
+	}
+	got, _ := r.GetAccount("auditor@example.com")
+	if got.Role != "auditor" {
+		t.Fatalf("role = %q, want auditor", got.Role)
+	}
+	if _, err := r.SetAccountRole("auditor@example.com", "superuser"); err == nil {
+		t.Fatal("invalid role should be rejected")
+	}
+}

@@ -81,6 +81,10 @@ func (l *Local) PutFile(_ context.Context, key, localPath, _, _ string, _ int64)
 		os.Remove(tmp)
 		return err
 	}
+	// 跨文件系统时复制已完成，删除源临时文件，避免 /tmp 残留完整副本。
+	if err := os.Remove(localPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 

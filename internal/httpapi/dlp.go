@@ -821,6 +821,12 @@ func (s *Server) sendApprovedApproval(ctx context.Context, a store.DLPApproval) 
 				hold = 30 * 24 * time.Hour
 			}
 		}
+	} else if a.UndoSeconds > 0 {
+		sec := a.UndoSeconds
+		if sec > 300 {
+			sec = 300
+		}
+		hold = time.Duration(sec) * time.Second
 	}
 	var res jmap.SendResult
 	var sendErr error

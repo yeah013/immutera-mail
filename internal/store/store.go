@@ -326,6 +326,7 @@ type Registry struct {
 	persistCond  *sync.Cond
 	persistSeq   uint64 // 已入队的最新快照序号
 	persistedSeq uint64 // 已落盘的最新快照序号
+	persistErr   error  // 最近一次落盘失败原因，供 Flush 返回
 }
 
 type persistedState struct {
@@ -409,31 +410,57 @@ func newRegistry(auditMax int, statePath, dbURL string, async bool) *Registry {
 		r.asyncPersist = true
 		r.persistCh = make(chan persistJob, 1)
 	}
+	var dbRaw []byte
+	var dbRev int64
+	dbOK := false
 	if r.db != nil {
-		raw, rev, ok, err := r.loadDB()
+		raw, rev, dbUpdated, ok, err := r.loadDB()
 		if err != nil {
 			log.Printf("[store] 读取 PostgreSQL 快照失败: %v", err)
 		} else if ok {
-			r.revision = rev
-			if err := r.decodeState(raw); err != nil {
-				log.Printf("[store] PostgreSQL 快照损坏，已忽略: %v", err)
-			} else {
-				_, hadDefault := r.tenants[defaultTenantID]
-				r.ensureDefaultTenant()
-				if !hadDefault {
-					r.saveLocked() // 旧快照首次升级：把默认租户与历史数据归属写回数据库
+			dbRaw, dbRev, dbOK = raw, rev, true
+			fileNewer := false
+			if r.path != "" {
+				if st, serr := os.Stat(r.path); serr == nil && st.ModTime().After(dbUpdated) {
+					fileNewer = true
 				}
-				r.startPersistWorker()
-				return r
+			}
+			if fileNewer {
+				// 数据库故障期间写入了本地状态文件，文件比数据库快照更新：优先尝试恢复文件，失败时回退数据库快照。
+				log.Printf("[store] 本地状态文件比 PostgreSQL 快照更新，优先恢复文件并回写数据库")
+				r.revision = rev
+			} else {
+				r.revision = rev
+				if err := r.decodeState(raw); err != nil {
+					log.Printf("[store] PostgreSQL 快照损坏，已忽略: %v", err)
+				} else {
+					_, hadDefault := r.tenants[defaultTenantID]
+					r.ensureDefaultTenant()
+					if !hadDefault {
+						r.saveLocked() // 旧快照首次升级：把默认租户与历史数据归属写回数据库
+					}
+					r.startPersistWorker()
+					return r
+				}
 			}
 		}
 	}
+	fileLoaded := false
 	if r.path != "" {
 		if loaded := r.load(); loaded {
+			fileLoaded = true
 			r.ensureDefaultTenant()
 			if r.db != nil {
 				r.saveLocked() // 首次启用 PostgreSQL：把现有文件快照（含默认租户）导入数据库
 			}
+		}
+	}
+	if !fileLoaded && dbOK {
+		r.revision = dbRev
+		if err := r.decodeState(dbRaw); err == nil {
+			r.ensureDefaultTenant()
+			r.startPersistWorker()
+			return r
 		}
 	}
 	r.ensureDefaultTenant()
@@ -912,9 +939,20 @@ func (r *Registry) DeleteAccount(addr string) error {
 	delete(r.sieveRules, key)
 	delete(r.vacations, key)
 	delete(r.pushAccounts, key)
+	delete(r.cryptoIdentities, key)
 	for id, ps := range r.pushSubs {
 		if strings.ToLower(strings.TrimSpace(ps.Address)) == key {
 			delete(r.pushSubs, id)
+		}
+	}
+	for id, c := range r.cryptoContacts {
+		if strings.ToLower(strings.TrimSpace(c.Email)) == key {
+			delete(r.cryptoContacts, id)
+		}
+	}
+	for id, w := range r.webhooks {
+		if strings.ToLower(strings.TrimSpace(w.Address)) == key {
+			delete(r.webhooks, id)
 		}
 	}
 	r.saveLocked()
@@ -1128,6 +1166,11 @@ func (r *Registry) DeleteSharedMailbox(addr string) error {
 		return ErrNotFound
 	}
 	delete(r.sharedMailboxes, key)
+	for id, w := range r.webhooks {
+		if strings.ToLower(strings.TrimSpace(w.Address)) == key {
+			delete(r.webhooks, id)
+		}
+	}
 	r.saveLocked()
 	return nil
 }

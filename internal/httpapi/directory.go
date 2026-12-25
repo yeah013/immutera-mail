@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -83,6 +84,26 @@ func (s *Server) ensureDirectoryDepartment(name string) (store.Department, error
 }
 
 // applyDirectoryUser 校验并写入一个目录用户；dryRun=true 时只校验并返回拟执行动作。
+// directoryTenantQuotaError 校验目录创建账号是否受租户停用状态与账号/存储配额限制。
+func (s *Server) directoryTenantQuotaError(addr string, addStorage int64) string {
+	tid := s.registry.TenantOfActor(addr)
+	t, ok := s.registry.GetTenant(tid)
+	if !ok {
+		return "所属组织不存在"
+	}
+	if t.Status != "" && t.Status != "active" {
+		return "所属组织已停用，无法新增账号"
+	}
+	u := s.registry.TenantUsage(tid)
+	if t.MaxAccounts > 0 && u.Accounts+u.SharedMailboxes >= t.MaxAccounts {
+		return "已达到组织的账号数量上限，无法新增账号"
+	}
+	if t.MaxStorageBytes > 0 && addStorage > 0 && u.StorageBytes+addStorage > t.MaxStorageBytes {
+		return "已达到组织的存储总配额上限，无法新增账号"
+	}
+	return ""
+}
+
 func (s *Server) applyDirectoryUser(ctx context.Context, actor, source string, in dirUserData, dryRun bool) dirUserResult {
 	res := dirUserResult{Address: strings.TrimSpace(in.Address)}
 	addr, err := validate.Address(in.Address)
@@ -198,6 +219,12 @@ func (s *Server) applyDirectoryUser(ctx context.Context, actor, source string, i
 		pwd = generated
 		res.InitialPassword = generated
 	}
+	if !exists {
+		if msg := s.directoryTenantQuotaError(addr, target.QuotaBytes); msg != "" {
+			res.Action, res.Status, res.Error = "failed", "failed", msg
+			return res
+		}
+	}
 	if dryRun {
 		res.Status = "would_ok"
 		if oldDept != target.Department && oldDept != "" {
@@ -223,6 +250,9 @@ func (s *Server) applyDirectoryUser(ctx context.Context, actor, source string, i
 			_, _ = s.registry.UpsertAccount(target)
 			res.Action, res.Status, res.Error = "failed", "failed", describe(err)
 			return res
+		}
+		if err := s.storeGatewayCredentials(addr, pwd); err != nil {
+			log.Printf("[directory] 登记网关凭据失败 %s: %v", addr, err)
 		}
 		if target.Disabled {
 			if err := s.admin.UpdateAccount(ctx, addr, map[string]any{"permissions": disabledAccountPermissions()}); err != nil && !errors.Is(err, jmap.ErrNoEngine) {
@@ -305,6 +335,12 @@ func (s *Server) applyDirectoryUser(ctx context.Context, actor, source string, i
 				_, _ = s.registry.UpsertAccount(target)
 				res.Action, res.Status, res.Error = "failed", "failed", describe(err)
 				return res
+			}
+			if err := s.storeGatewayCredentials(addr, pwd); err != nil {
+				log.Printf("[directory] 登记网关凭据失败 %s: %v", addr, err)
+			}
+			if sec, ok := s.registry.GetAccountSecurity(addr); ok && sec.EngineSecret != "" {
+				s.syncEngineSecretConsumers(addr, sec.EngineSecret)
 			}
 			s.registry.RevokeSessions(addr)
 			s.creds.Delete(addr)
@@ -557,7 +593,7 @@ func (s *Server) handleDirectoryImport(w http.ResponseWriter, r *http.Request, a
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	results := make([]dirUserResult, 0, len(items))
-	counts := map[string]int{"created": 0, "updated": 0, "failed": 0, "skipped": 0}
+	counts := map[string]int{"created": 0, "updated": 0, "failed": 0}
 	affected := map[string]bool{}
 	for _, item := range items {
 		if strings.TrimSpace(item.Address) == "" {
@@ -598,7 +634,7 @@ func (s *Server) handleDirectoryImport(w http.ResponseWriter, r *http.Request, a
 	writeJSON(w, http.StatusOK, map[string]any{
 		"dry_run": in.DryRun, "total": len(results),
 		"created": counts["created"], "updated": counts["updated"], "failed": counts["failed"],
-		"skipped": counts["skipped"], "items": results, "departments_synced": syncedDepts,
+		"items": results, "departments_synced": syncedDepts,
 	})
 }
 
@@ -653,7 +689,7 @@ func (s *Server) handleDirectorySCIMTokenCreate(w http.ResponseWriter, r *http.R
 	cur.Enabled = true
 	cur.TokenHash = hash
 	cur.TokenHint = hint
-	if in.DefaultDomain != "" || domain == "" {
+	if in.DefaultDomain != "" {
 		cur.DefaultDomain = domain
 	}
 	saved := s.registry.SetDirectorySync(cur)

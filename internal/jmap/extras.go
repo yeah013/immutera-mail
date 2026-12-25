@@ -2,6 +2,7 @@ package jmap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -215,8 +216,12 @@ func (m *MailService) CancelSubmission(ctx context.Context, id string) error {
 	if msg := setErrorDetail(upd[0].Args, "notUpdated"); msg != "" {
 		return fmt.Errorf("%w: %s", ErrConflict, msg)
 	}
-	// 只取消 FUTURERELEASE 提交，不销毁邮件本体：撤回定时发送后保留原邮件供用户编辑重发。
-	_ = emailID
+	// 提交已取消，删除引擎中的已发送副本，避免撤回后邮件仍显示在已发送箱。
+	if emailID != "" {
+		if err := m.DestroyEmail(ctx, emailID); err != nil && !errors.Is(err, ErrNotFoundOnEngine) {
+			return fmt.Errorf("提交已撤回，但删除已发送副本失败: %w", err)
+		}
+	}
 	return nil
 }
 

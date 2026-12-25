@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -157,6 +158,7 @@ func (r *Registry) startPersistWorker() {
 }
 
 // enqueueSnapshotLocked 把最新快照放入容量 1 的队列；worker 忙时只保留最新一份，天然合并突发写入。
+// 调用方持有 Registry 写锁，因而只有一个生产者；队列满时丢弃尚未被 worker 取走的旧快照后再入队。
 func (r *Registry) enqueueSnapshotLocked(st persistedState) {
 	r.persistMu.Lock()
 	r.persistSeq++
@@ -165,17 +167,14 @@ func (r *Registry) enqueueSnapshotLocked(st persistedState) {
 	job := persistJob{seq: seq, state: st}
 	select {
 	case r.persistCh <- job:
+		return
 	default:
-		select {
-		case <-r.persistCh:
-		default:
-		}
-		select {
-		case r.persistCh <- job:
-		default:
-			log.Printf("[store] 异步持久化队列繁忙，快照序号 %d 等待后续合并写入", seq)
-		}
 	}
+	select {
+	case <-r.persistCh:
+	default:
+	}
+	r.persistCh <- job
 }
 
 func (r *Registry) persistLoop(dbRevision int64) {
@@ -190,8 +189,9 @@ func (r *Registry) persistLoop(dbRevision int64) {
 			}
 			break
 		}
-		r.persistSnapshot(job.state, &dbRevision)
+		err := r.persistSnapshot(job.state, &dbRevision)
 		r.persistMu.Lock()
+		r.persistErr = err
 		if job.seq > r.persistedSeq {
 			r.persistedSeq = job.seq
 		}
@@ -200,52 +200,104 @@ func (r *Registry) persistLoop(dbRevision int64) {
 	}
 }
 
-// Flush 等待所有已入队的异步快照完成落盘，用于优雅停机或关键操作后确认持久化。
-func (r *Registry) Flush() {
+// Flush 等待所有已入队的异步快照完成落盘，并返回最后一次落盘失败原因（成功则为 nil）。
+func (r *Registry) Flush() error {
 	if !r.asyncPersist {
-		return
+		return nil
 	}
 	r.persistMu.Lock()
 	for r.persistedSeq < r.persistSeq {
 		r.persistCond.Wait()
 	}
+	err := r.persistErr
 	r.persistMu.Unlock()
+	return err
+}
+
+// writeFileAtomic 写临时文件并 fsync，再原子替换目标文件，最后同步目录项，避免掉电后出现半截快照。
+func writeFileAtomic(path string, raw []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return err
+		}
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // persistSnapshot 将快照序列化并写入数据库或状态文件；不持有 Registry 写锁。
-func (r *Registry) persistSnapshot(st persistedState, revision *int64) {
+// 数据库版本冲突时读取当前 revision 重试一次；数据库失败时回退写状态文件，只有数据库与文件都失败才返回错误。
+func (r *Registry) persistSnapshot(st persistedState, revision *int64) error {
 	raw, err := json.Marshal(st)
 	if err != nil {
 		log.Printf("[store] 序列化状态失败: %v", err)
-		return
+		return fmt.Errorf("marshal snapshot: %w", err)
 	}
+	var dbErr error
 	if r.db != nil {
 		if err := r.saveDB(raw, *revision); err == nil {
 			*revision++
-			return
+			return nil
 		} else if errors.Is(err, errSnapshotConflict) {
-			// 乐观锁冲突：说明另一实例已更新快照，拒绝用旧状态覆盖，也不回退写本地文件。
-			log.Printf("[store] PostgreSQL 快照版本冲突，本次写入已放弃: %v", err)
-			return
+			// 乐观锁冲突：通常是启动时数据库不可用导致本地 revision=0，或数据库快照版本已前进；读取当前版本重试一次。
+			if _, curRev, _, ok, lerr := r.loadDB(); lerr == nil && ok {
+				if err2 := r.saveDB(raw, curRev); err2 == nil {
+					*revision = curRev + 1
+					log.Printf("[store] PostgreSQL 快照版本冲突，已按当前 revision=%d 重试成功", curRev)
+					return nil
+				} else {
+					dbErr = err2
+				}
+			} else if lerr != nil {
+				dbErr = lerr
+			} else {
+				dbErr = err
+			}
+			log.Printf("[store] PostgreSQL 快照写入失败，回退状态文件: %v", dbErr)
 		} else {
+			dbErr = err
 			log.Printf("[store] 写入 PostgreSQL 失败，回退状态文件: %v", err)
 		}
 	}
 	if r.path == "" {
-		return
-	}
-	if dir := filepath.Dir(r.path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			log.Printf("[store] 创建状态目录失败: %v", err)
-			return
+		if dbErr != nil {
+			return dbErr
 		}
+		return nil
 	}
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	if err := writeFileAtomic(r.path, raw, 0o600); err != nil {
 		log.Printf("[store] 写入状态文件失败: %v", err)
-		return
+		if dbErr != nil {
+			return fmt.Errorf("postgres: %v; file: %w", dbErr, err)
+		}
+		return err
 	}
-	if err := os.Rename(tmp, r.path); err != nil {
-		log.Printf("[store] 替换状态文件失败: %v", err)
-	}
+	return nil
 }

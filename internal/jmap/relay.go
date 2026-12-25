@@ -203,11 +203,16 @@ func (a *Admin) SaveRelay(ctx context.Context, in RelayInput) (*RelayConfig, err
 	var relayID, relayName string
 	if existingID != "" {
 		relayID = existingID
+		upd := buildObj(false)
+		if in.Password == "" {
+			// 仅改用户名、不重填密码：用补丁路径更新 auth.username，保留引擎里的既有 secret。
+			upd["auth/username"] = user
+		}
 		_, res, err := a.call(ctx, methodCall{
 			name: "x:MtaRoute/set",
 			args: map[string]any{
 				"accountId": a.AccountID,
-				"update":    map[string]any{existingID: buildObj(false)},
+				"update":    map[string]any{existingID: upd},
 			},
 		})
 		if err != nil {

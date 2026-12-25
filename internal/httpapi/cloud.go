@@ -217,7 +217,7 @@ func (s *Server) handleCloudUpload(w http.ResponseWriter, r *http.Request, actor
 		writeErr(w, http.StatusBadGateway, "STORAGE_ERROR", "对象存储写入失败，请稍后重试")
 		return
 	}
-	tempPath = "" // PutFile 已移走或复制完成
+	// 由 defer 兜底清理：同文件系统时源路径已被移动，Remove 落空无害；跨文件系统时确保不残留。
 	code := randomDigits(6)
 	now := time.Now().UTC()
 	att := store.CloudAttachment{

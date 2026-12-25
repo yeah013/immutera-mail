@@ -41,19 +41,20 @@ CREATE TABLE IF NOT EXISTS immutera_mail_registry (
 
 var errSnapshotConflict = errors.New("registry snapshot revision conflict")
 
-func (r *Registry) loadDB() ([]byte, int64, bool, error) {
+func (r *Registry) loadDB() ([]byte, int64, time.Time, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	var raw []byte
 	var revision int64
-	err := r.db.QueryRowContext(ctx, `SELECT data, revision FROM immutera_mail_registry WHERE id = 1`).Scan(&raw, &revision)
+	var updatedAt time.Time
+	err := r.db.QueryRowContext(ctx, `SELECT data, revision, updated_at FROM immutera_mail_registry WHERE id = 1`).Scan(&raw, &revision, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, 0, false, nil
+		return nil, 0, time.Time{}, false, nil
 	}
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, time.Time{}, false, err
 	}
-	return raw, revision, true, nil
+	return raw, revision, updatedAt, true, nil
 }
 
 func (r *Registry) saveDB(raw []byte, expectedRevision int64) error {
